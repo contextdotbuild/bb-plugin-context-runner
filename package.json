@@ -1,0 +1,45 @@
+{
+  "name": "bb-plugin-context-runner",
+  "version": "1.0.0",
+  "description": "Run Context-approved coding tasks in BB and see thread progress and GitHub pull requests in Context.",
+  "license": "MIT",
+  "repository": "https://github.com/contextdotbuild/bb-plugin-context-runner",
+  "homepage": "https://github.com/contextdotbuild/bb-plugin-context-runner#readme",
+  "bugs": "https://github.com/contextdotbuild/bb-plugin-context-runner/issues",
+  "keywords": ["bb-plugin", "context", "coding-agents", "github", "mcp"],
+  "type": "module",
+  "engines": {
+    "bb": ">=0.46",
+    "bbPluginSdk": ">=0.6.79"
+  },
+  "bb": {
+    "name": "Context Runner",
+    "description": "Run Context-approved coding tasks in BB and see thread progress and GitHub pull requests in Context.",
+    "branding": {
+      "icon": "./icon.svg"
+    },
+    "server": "./server.ts",
+    "app": "./app.tsx",
+    "host": "./host.ts"
+  },
+  "bbMarketplace": {
+    "category": "tasks-and-workflows",
+    "secondaryCategories": ["agents-and-providers"]
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-transform-types --disable-warning=ExperimentalWarning --test test/*.test.ts"
+  },
+  "dependencies": {
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.79",
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "better-sqlite3": "^12.11.1",
+    "typescript": "^5.9.3"
+  }
+}

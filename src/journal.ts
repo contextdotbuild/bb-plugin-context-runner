@@ -1,0 +1,318 @@
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { fingerprint } from "./policy.ts";
+import type { Command, Report, ThreadReport } from "./protocol.ts";
+import { RunnerError } from "./oauth.ts";
+
+type Database = ReturnType<BbPluginApi["storage"]["database"]>;
+type Claim = {
+  id: number;
+  scope: string;
+  signature: string;
+  threadId: string | null;
+  status: Report["status"] | null;
+  retryAllowed: 0 | 1;
+  baseline: number | null;
+  spawnRequested: 0 | 1;
+  attemptToken: string | null;
+  threadObserved: string | null;
+  startTitle: string | null;
+  failureSummary: string | null;
+};
+type Tracking = {
+  threadId: string; taskId: string; projectId: string | null; status: Report["status"]; turn: number;
+  prUrl: string | null; prState: Report["prState"] | null; prRevision: number;
+  commandId: string | null;
+  legacyCommand: 0 | 1;
+  followUpClaimId: number | null; followUpBaseline: number | null; followUpTextHash: string | null;
+};
+
+export class Journal {
+  private db: Database;
+
+  constructor(storage: BbPluginApi["storage"]) {
+    this.db = storage.database();
+    storage.migrate(this.db, [`
+      CREATE TABLE claims (
+        id INTEGER PRIMARY KEY,
+        scope TEXT NOT NULL,
+        signature TEXT NOT NULL,
+        threadId TEXT,
+        status TEXT
+      );
+      CREATE TABLE claim_keys (
+        scope TEXT NOT NULL,
+        key TEXT NOT NULL,
+        claimId INTEGER NOT NULL REFERENCES claims(id),
+        PRIMARY KEY (scope, key)
+      );
+      CREATE TABLE tracking (
+        scope TEXT NOT NULL,
+        threadId TEXT NOT NULL,
+        taskId TEXT NOT NULL,
+        status TEXT NOT NULL,
+        PRIMARY KEY (scope, threadId)
+      );
+      CREATE TABLE reports (
+        id INTEGER PRIMARY KEY,
+        scope TEXT NOT NULL,
+        key TEXT NOT NULL,
+        payload TEXT,
+        UNIQUE (scope, key)
+      );
+    `, `
+      ALTER TABLE claims ADD COLUMN retryAllowed INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE claims ADD COLUMN baseline INTEGER;
+      ALTER TABLE tracking ADD COLUMN projectId TEXT;
+      ALTER TABLE tracking ADD COLUMN turn INTEGER NOT NULL DEFAULT 1;
+      CREATE INDEX tracking_scope_status ON tracking (scope, status);
+    `, `
+      ALTER TABLE tracking ADD COLUMN prUrl TEXT;
+      ALTER TABLE tracking ADD COLUMN prState TEXT;
+      ALTER TABLE tracking ADD COLUMN prRevision INTEGER NOT NULL DEFAULT 0;
+    `, `
+      ALTER TABLE claims ADD COLUMN spawnRequested INTEGER NOT NULL DEFAULT 0;
+    `, `
+      ALTER TABLE claims ADD COLUMN attemptToken TEXT;
+      ALTER TABLE claims ADD COLUMN threadObserved TEXT;
+    `, `
+      UPDATE reports SET payload = json_set(payload, '$.reportId', key)
+      WHERE payload IS NOT NULL
+        AND json_type(payload, '$.outboxId') IS NULL
+        AND json_type(payload, '$.reportId') IS NULL;
+    `, `
+      ALTER TABLE claims ADD COLUMN startTitle TEXT;
+    `, `
+      ALTER TABLE tracking ADD COLUMN followUpClaimId INTEGER REFERENCES claims(id);
+      ALTER TABLE claims ADD COLUMN followUpTextHash TEXT;
+      UPDATE tracking SET followUpClaimId = (
+        SELECT id FROM claims WHERE claims.scope = tracking.scope AND claims.threadId = tracking.threadId
+          AND claims.status = 'running' AND claims.baseline IS NOT NULL
+        ORDER BY id DESC LIMIT 1
+      ) WHERE tracking.status IN ('running', 'waiting_for_input');
+    `, `
+      ALTER TABLE claims ADD COLUMN failureSummary TEXT;
+      ALTER TABLE reports ADD COLUMN projectId TEXT;
+      ALTER TABLE reports ADD COLUMN legacyCommand INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE tracking RENAME TO tracking_old;
+      CREATE TABLE tracking (
+        scope TEXT NOT NULL,
+        threadId TEXT NOT NULL,
+        taskId TEXT NOT NULL,
+        status TEXT NOT NULL,
+        projectId TEXT,
+        turn INTEGER NOT NULL,
+        prUrl TEXT,
+        prState TEXT,
+        prRevision INTEGER NOT NULL DEFAULT 0,
+        followUpClaimId INTEGER REFERENCES claims(id),
+        commandId TEXT,
+        legacyCommand INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (scope, threadId, taskId)
+      );
+      INSERT INTO tracking
+      SELECT old.scope, old.threadId, old.taskId, old.status, old.projectId, old.turn, old.prUrl, old.prState,
+        old.prRevision, old.followUpClaimId, (
+        SELECT substr(keys.key, 8) FROM claim_keys AS keys JOIN claims ON claims.id = keys.claimId
+        WHERE keys.scope = old.scope AND claims.threadId = old.threadId AND keys.key LIKE 'outbox:%'
+          AND claims.status IS NOT NULL
+          AND (old.followUpClaimId IS NULL OR claims.id = old.followUpClaimId)
+        ORDER BY claims.id DESC, keys.rowid LIMIT 1
+      ), 1 FROM tracking_old AS old;
+      DROP TABLE tracking_old;
+      CREATE INDEX tracking_scope_status ON tracking (scope, status);
+      CREATE TABLE directory_advertisements (
+        scope TEXT NOT NULL,
+        threadId TEXT NOT NULL,
+        projectId TEXT NOT NULL,
+        PRIMARY KEY (scope, threadId)
+      );
+    `]);
+  }
+
+  private identity(command: Command) {
+    const keys = [`outbox:${command.outboxId}`, `operation:${command.idempotencyKey}`];
+    const signature = fingerprint(command.kind, command.taskId, command.targetId, command.text,
+      command.workUrl, command.authorName, "externalThreadId" in command ? command.externalThreadId : null);
+    return { keys, signature };
+  }
+
+  lookup(scope: string, command: Command) {
+    const { keys, signature } = this.identity(command);
+    const matches = this.db.prepare(`
+      SELECT DISTINCT claims.* FROM claims JOIN claim_keys ON claims.id = claim_keys.claimId
+      WHERE claim_keys.scope = ? AND claim_keys.key IN (?, ?)
+    `).all(scope, ...keys) as Claim[];
+    const [previous] = matches;
+    if (matches.length > 1 || (previous && previous.signature !== signature) ||
+        (command.kind === "start" && previous && previous.startTitle !== null && previous.startTitle !== (command.title ?? ""))) {
+      throw new RunnerError("Context reused a command identity with different data.");
+    }
+    return previous as Claim | undefined;
+  }
+
+  claim(scope: string, command: Command, baseline: number | null): { claim: Claim; first: boolean } {
+    const { keys, signature } = this.identity(command);
+    return this.db.transaction(() => {
+      const previous = this.lookup(scope, command);
+      // An empty string records an untitled start. NULL represents an older
+      // claim whose title was never tracked, or a command that is not a start.
+      const startTitle = command.kind === "start" ? command.title ?? "" : null;
+      const id = previous?.id ?? Number(this.db.prepare(
+        "INSERT INTO claims (scope, signature, baseline, startTitle) VALUES (?, ?, ?, ?)",
+      ).run(scope, signature, baseline, startTitle).lastInsertRowid);
+      if (previous?.startTitle === null && startTitle !== null) {
+        this.db.prepare("UPDATE claims SET startTitle = ? WHERE id = ?").run(startTitle, id);
+      }
+      const insert = this.db.prepare("INSERT OR IGNORE INTO claim_keys VALUES (?, ?, ?)");
+      for (const key of keys) insert.run(scope, key, id);
+      if (previous?.retryAllowed) this.db.prepare("UPDATE claims SET retryAllowed = 0 WHERE id = ?").run(id);
+      return { claim: previous ?? { id, scope, signature, startTitle, failureSummary: null, status: null, threadId: null, retryAllowed: 0, baseline, spawnRequested: 0, attemptToken: null, threadObserved: null },
+        first: !previous || previous.retryAllowed === 1 };
+    })();
+  }
+
+  prepareSpawn(id: number, attemptToken: string) {
+    return Boolean(this.db.prepare("UPDATE claims SET spawnRequested = 1, attemptToken = ? WHERE id = ? AND threadObserved IS NULL AND status IS NULL")
+      .run(attemptToken, id).changes);
+  }
+
+  admitSpawn(id: number, scope: string, attemptToken: string, threadId: string): boolean {
+    const admitted = this.db.prepare(`
+      UPDATE claims SET threadObserved = ?
+      WHERE id = ? AND scope = ? AND attemptToken = ? AND status IS NULL AND (threadObserved IS NULL OR threadObserved = ?)
+    `).run(threadId, id, scope, attemptToken, threadId);
+    return Boolean(admitted.changes);
+  }
+
+  release(claim: Claim) {
+    this.db.prepare("UPDATE claims SET retryAllowed = 1, spawnRequested = 0, attemptToken = NULL, threadObserved = NULL WHERE id = ?").run(claim.id);
+  }
+
+  complete(claim: Claim, projectId: string, report: ThreadReport & { taskId: string; outboxId: string }, followUpTextHash: string | null, legacyCommand: boolean) {
+    const { taskId, outboxId, externalThreadId: threadId, status } = report;
+    this.db.transaction(() => {
+      this.db.prepare("UPDATE claims SET threadId = ?, status = ?, followUpTextHash = ? WHERE id = ?")
+        .run(threadId, status, followUpTextHash, claim.id);
+      this.db.prepare(`
+        INSERT INTO tracking (scope, threadId, taskId, projectId, status, followUpClaimId, commandId, turn, legacyCommand)
+        VALUES (?, ?, ?, ?, ?, ?, ?, (SELECT coalesce(max(turn), 0) + 1 FROM tracking WHERE scope = ? AND threadId = ?), ?)
+        ON CONFLICT (scope, threadId, taskId) DO UPDATE SET status = excluded.status, projectId = excluded.projectId,
+          followUpClaimId = excluded.followUpClaimId, commandId = excluded.commandId, turn = excluded.turn, legacyCommand = excluded.legacyCommand
+      `).run(claim.scope, threadId, taskId, projectId, status, followUpTextHash === null ? null : claim.id, outboxId, claim.scope, threadId, Number(legacyCommand));
+      this.enqueue(claim.scope, `ack:${outboxId}`, report, projectId);
+    })();
+  }
+
+  failStart(claim: Claim, projectId: string, report: Report & { outboxId: string; summary: string }, rejectedAfterAdmission: boolean) {
+    return this.db.transaction(() => {
+      const recorded = this.db.prepare(`
+        UPDATE claims SET status = 'failed', failureSummary = ?, retryAllowed = 0, attemptToken = NULL, threadObserved = NULL
+        WHERE id = ? AND (threadObserved IS NULL OR ? = 1) AND (status IS NULL OR failureSummary = ?)
+      `).run(report.summary, claim.id, Number(rejectedAfterAdmission), report.summary);
+      if (!recorded.changes) return false;
+      this.enqueue(claim.scope, `ack:${report.outboxId}`, report, projectId);
+      return true;
+    })();
+  }
+
+  tracked(scope: string, threadId: string, taskId?: string): Tracking | undefined {
+    return this.db.prepare(`
+      SELECT tracking.*, claims.baseline AS followUpBaseline, claims.followUpTextHash FROM tracking
+      LEFT JOIN claims ON claims.id = tracking.followUpClaimId
+      WHERE tracking.scope = ? AND tracking.threadId = ? AND (? IS NULL OR tracking.taskId = ?)
+      ORDER BY tracking.turn DESC LIMIT 1
+    `)
+      .get(scope, threadId, taskId ?? null, taskId ?? null) as Tracking | undefined;
+  }
+
+  approvedFollowUps(scope: string, threadId: string, lastClaimId: number) {
+    return this.db.prepare(`
+      SELECT id, followUpTextHash FROM claims
+      WHERE scope = ? AND threadId = ? AND id <= ? AND followUpTextHash IS NOT NULL
+      ORDER BY id DESC LIMIT 100
+    `).all(scope, threadId, lastClaimId) as { id: number; followUpTextHash: string }[];
+  }
+
+  countThreads(scope: string): number {
+    const row = this.db.prepare("SELECT count(DISTINCT threadId) AS count FROM tracking WHERE scope = ?").get(scope) as { count: number };
+    return row.count;
+  }
+
+  recentThreads(scope: string, offset: number) {
+    return this.db.prepare(`
+      SELECT taskId, threadId, status FROM tracking WHERE scope = ?
+      ORDER BY status IN ('running', 'waiting_for_input') DESC, followUpClaimId DESC, rowid DESC
+      LIMIT 100 OFFSET ?
+    `).all(scope, offset) as Pick<Tracking, "taskId" | "threadId" | "status">[];
+  }
+
+  recoverableThreads(scope: string, onlyPullRequests = false): Tracking[] {
+    return this.db.prepare(`
+      SELECT tracking.*, claims.baseline AS followUpBaseline, claims.followUpTextHash FROM tracking
+      LEFT JOIN claims ON claims.id = tracking.followUpClaimId
+      WHERE tracking.scope = ? AND (tracking.status = 'pr_opened' OR (? = 0 AND tracking.status IN ('running', 'idle', 'waiting_for_input')
+        AND tracking.turn = (SELECT max(latest.turn) FROM tracking AS latest WHERE latest.scope = tracking.scope AND latest.threadId = tracking.threadId)))
+    `).all(scope, Number(onlyPullRequests)) as Tracking[];
+  }
+
+  setProject(scope: string, threadId: string, projectId: string) {
+    this.db.prepare("UPDATE tracking SET projectId = ? WHERE scope = ? AND threadId = ? AND projectId IS NULL")
+      .run(projectId, scope, threadId);
+  }
+
+  hasRunning(scope: string): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM tracking WHERE scope = ? AND status = 'running' LIMIT 1").get(scope));
+  }
+
+  enqueue(scope: string, key: string, report: Report, projectId?: string, legacyCommand = false): boolean {
+    return Boolean(this.db.prepare("INSERT OR IGNORE INTO reports (scope, key, payload, projectId, legacyCommand) VALUES (?, ?, ?, ?, ?)")
+      .run(scope, key, JSON.stringify(report), projectId ?? null, Number(legacyCommand)).changes);
+  }
+
+  rememberDirectoryPage(scope: string, threads: readonly { externalThreadId: string; targetId?: string }[]) {
+    const insert = this.db.prepare(`
+      INSERT INTO directory_advertisements (scope, threadId, projectId) VALUES (?, ?, ?)
+      ON CONFLICT (scope, threadId) DO UPDATE SET projectId = excluded.projectId
+      WHERE projectId <> excluded.projectId
+    `);
+    this.db.transaction(() => {
+      for (const thread of threads) {
+        if (thread.targetId) insert.run(scope, thread.externalThreadId, thread.targetId);
+      }
+    })();
+  }
+
+  wasInDirectory(scope: string, threadId: string, projectId: string) {
+    return Boolean(this.db.prepare(
+      "SELECT 1 FROM directory_advertisements WHERE scope = ? AND threadId = ? AND projectId = ?",
+    ).get(scope, threadId, projectId));
+  }
+
+  hasReport(scope: string, key: string): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM reports WHERE scope = ? AND key = ?").get(scope, key));
+  }
+
+  observe(scope: string, key: string, report: Omit<ThreadReport, "reportId"> & { taskId: string }, legacyCommand: boolean, extraKey?: string, wireStatus = report.status) {
+    this.db.transaction(() => {
+      if (!this.enqueue(scope, key, { ...report, reportId: key, status: wireStatus }, undefined, legacyCommand)) return;
+      if (extraKey) this.db.prepare("INSERT OR IGNORE INTO reports (scope, key) VALUES (?, ?)").run(scope, extraKey);
+      this.db.prepare("UPDATE tracking SET status = ? WHERE scope = ? AND threadId = ? AND taskId = ?")
+        .run(report.status, scope, report.externalThreadId, report.taskId);
+      if (report.prUrl && report.prState) {
+        this.db.prepare("UPDATE tracking SET prUrl = ?, prState = ?, prRevision = prRevision + 1 WHERE scope = ? AND threadId = ? AND taskId = ?")
+          .run(report.prUrl, report.prState, scope, report.externalThreadId, report.taskId);
+      }
+    })();
+  }
+
+  pending(scope: string, after: number) {
+    const rows = this.db.prepare(`
+      SELECT id, projectId, legacyCommand, payload FROM reports WHERE scope = ? AND id > ? AND payload IS NOT NULL ORDER BY id LIMIT 100
+    `).all(scope, after) as { id: number; projectId: string | null; legacyCommand: 0 | 1; payload: string }[];
+    return rows.map(({ payload, ...entry }) => ({ ...entry, report: JSON.parse(payload) as Report }));
+  }
+
+  confirm(id: number) {
+    this.db.prepare("UPDATE reports SET payload = NULL WHERE id = ?").run(id);
+  }
+}

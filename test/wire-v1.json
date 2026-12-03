@@ -1,0 +1,75 @@
+{
+  "sync": {
+    "contractVersion": 1,
+    "runnerName": "Example BB",
+    "runnerKind": "bb",
+    "workspaces": [
+      { "id": "proj_test", "name": "Example repo" }
+    ],
+    "openThreads": [
+      {
+        "externalThreadId": "thr_existing",
+        "title": "Existing work",
+        "targetName": "Example repo",
+        "url": "https://example.getbb.app/?thread=thr_existing",
+        "status": "running",
+        "updatedAt": 1796150000000
+      }
+    ],
+    "claimLimit": 10
+  },
+  "commands": {
+    "contractVersion": 1,
+    "connectionId": "connection-1",
+    "runnerName": "Example BB",
+    "commands": [
+      {
+        "outboxId": "outbox-1",
+        "taskId": "task-1",
+        "kind": "start",
+        "targetId": "proj_test",
+        "targetName": "Example repo",
+        "title": "Fix parser recovery",
+        "text": "Update the parser.",
+        "workUrl": "https://staging.context.build/work/example",
+        "authorName": "Test Author",
+        "idempotencyKey": "operation-1"
+      }
+    ]
+  },
+  "report": {
+    "contractVersion": 1,
+    "outboxId": "outbox-1",
+    "taskId": "task-1",
+    "externalThreadId": "thr_new",
+    "externalThreadUrl": "https://example.getbb.app/?thread=thr_new",
+    "status": "running"
+  },
+  "prReport": {
+    "contractVersion": 1,
+    "taskId": "task-1",
+    "reportId": "progress-1",
+    "externalThreadId": "thr_new",
+    "externalThreadUrl": "https://example.getbb.app/?thread=thr_new",
+    "status": "pr_opened",
+    "prUrl": "https://github.com/example/test/pull/14",
+    "prState": "draft"
+  },
+  "refusals": {
+    "disconnected": {
+      "isError": true,
+      "content": [{ "type": "text", "text": "Reconnect the coding runner and try again." }],
+      "structuredContent": { "code": "runner_disconnected" }
+    },
+    "stale": {
+      "isError": true,
+      "content": [{ "type": "text", "text": "The original conversation is no longer available to this runner." }],
+      "structuredContent": { "code": "runner_huddle_unavailable" }
+    },
+    "invalid": {
+      "isError": true,
+      "content": [{ "type": "text", "text": "Supply a reportId for a task update without an outboxId." }],
+      "structuredContent": { "code": "runner_input_invalid" }
+    }
+  }
+}

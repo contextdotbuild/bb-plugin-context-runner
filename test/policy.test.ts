@@ -1,0 +1,85 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { bounded, fingerprint, idleProgress, isObservingTaskStatus, openStatus, projectTargets, repoAllowlist, threadUrl } from "../src/policy.ts";
+
+test("observes running or idle tasks, pending input and opened pull requests", () => {
+  for (const status of ["running", "idle", "waiting_for_input", "pr_opened"] as const) assert.equal(isObservingTaskStatus(status), true);
+  for (const status of ["queued", "done", "failed", "cancelled"] as const) {
+    assert.equal(isObservingTaskStatus(status), false);
+  }
+});
+
+test("observation fingerprints are stable and preserve field boundaries", () => {
+  assert.equal(fingerprint("a", "b"), "0473ef2dc0d324ab659d3580c1134e9d812035905c4781fdd6d529b0c6860e13");
+  assert.notEqual(fingerprint("a", "bc"), fingerprint("ab", "c"));
+});
+
+test("only builds public HTTPS thread URLs and replaces any existing query and fragment", () => {
+  assert.equal(threadUrl("https://example.getbb.app/?stale=1#fragment", "thr_1"), "https://example.getbb.app/?thread=thr_1");
+  assert.equal(threadUrl("https://example.getbb.app/space", "thr_a+b"), "https://example.getbb.app/space?thread=thr_a%2Bb");
+  for (const url of [null, "", "http://example.test", "https://me@example.test", "https://bad:port"]) assert.equal(threadUrl(url, "thr_1"), undefined);
+  assert.equal(threadUrl("https://example.test/" + "a".repeat(2010), "thr_abcdefghijklmno"), undefined);
+});
+
+test("bounds summaries without splitting a surrogate pair", () => {
+  assert.equal(bounded("  abc  ", 2), "ab");
+  assert.equal(bounded("ab😀 ", 3), "ab");
+  assert.equal(bounded("ab😀 ", 4), "ab😀");
+  assert.equal(bounded("a\uD800b", 3), "a\uD800b");
+  assert.deepEqual(idleProgress("  "), { status: "idle" });
+  assert.deepEqual(idleProgress(null), { status: "idle" });
+  assert.deepEqual(idleProgress(null, true), { status: "done" });
+  assert.deepEqual(idleProgress(" Finished. ", true), { status: "done", summary: "Finished." });
+  assert.deepEqual(idleProgress("x".repeat(4001)), { status: "idle", summary: "x".repeat(4000) });
+  assert.deepEqual(idleProgress("Progress\n  Shall I proceed? "), { status: "idle", summary: "Progress\n  Shall I proceed?" });
+  assert.deepEqual(idleProgress("q".repeat(2001) + "?"), { status: "idle", summary: "q".repeat(2001) + "?" });
+  const prUrl = "https://github.com/owner-org/repo.with_underscore/pull/123";
+  assert.deepEqual(idleProgress(`Opened [the PR](${prUrl}).`), { status: "pr_opened", prUrl, prState: "open" });
+  assert.deepEqual(idleProgress(prUrl), { status: "pr_opened", prUrl, prState: "open" });
+  assert.deepEqual(idleProgress(`MERGED\n${prUrl}`), { status: "pr_opened", prUrl, prState: "merged" });
+  assert.deepEqual(idleProgress(`The tests closed successfully on ${prUrl}`), { status: "pr_opened", prUrl, prState: "open" });
+  assert.deepEqual(idleProgress(`I   merged ${prUrl}`), { status: "pr_opened", prUrl, prState: "merged" });
+  assert.deepEqual(idleProgress(`I merged the PR: ${prUrl}`), { status: "pr_opened", prUrl, prState: "merged" });
+  assert.deepEqual(idleProgress(`Closed the PR ${prUrl}`), { status: "pr_opened", prUrl, prState: "closed" });
+  assert.deepEqual(idleProgress(`I opened ${prUrl}`), { status: "pr_opened", prUrl, prState: "open" });
+  assert.deepEqual(idleProgress(`I closed ${prUrl}`), { status: "pr_opened", prUrl, prState: "closed" });
+  assert.deepEqual(idleProgress(`I closed the editor after opening ${prUrl}`), { status: "pr_opened", prUrl, prState: "open" });
+  assert.deepEqual(idleProgress(`Closed ${prUrl}`), { status: "pr_opened", prUrl, prState: "closed" });
+  assert.deepEqual(idleProgress(`Opened ${prUrl}.\nWho should review it?`), { status: "pr_opened", prUrl, prState: "open" });
+  for (const invalid of [prUrl + "x", prUrl.replace("123", "0"), prUrl.replace("github.com", "github.com.example.test")]) {
+    assert.equal(idleProgress(invalid).status, "idle");
+  }
+});
+
+test("maps BB status and pending input into the advertisement", () => {
+  assert.equal(openStatus({ status: "idle", hasPendingInteraction: true }), "waiting_for_input");
+  assert.equal(openStatus({ status: "idle", hasPendingInteraction: false }), "idle");
+  assert.equal(openStatus({ status: "error", hasPendingInteraction: false }), "failed");
+  assert.equal(openStatus({ status: "active", hasPendingInteraction: false }), "running");
+});
+
+test("targets real BB projects, applies the repo allowlist and caps advertisements", () => {
+  const source = { id: "source", path: "/home/example/projects/my-repo", projectId: "proj_1", hostId: "host_1", isDefault: true, createdAt: 0, updatedAt: 0, type: "local_path" as const };
+  const git = { id: "proj_1", name: "Project 1", createdAt: 0, updatedAt: 0, kind: "standard" as const, gitRemoteUrl: "https://github.com/example/test", sources: [source] };
+  const plain = { ...git, id: "proj_2", gitRemoteUrl: null };
+  const all = { ...git, id: "proj_all", name: "All", gitRemoteUrl: "https://github.com/example-org/example-repo",
+    sources: [{ ...source, path: "/home/example/projects" }] };
+  const mixed = { ...all, sources: [source, { ...source, path: "/home/example/projects/" }] };
+  const projects = [
+    git, plain, all, mixed,
+    { ...git, kind: "personal" as const },
+    { ...git, sources: [] },
+  ];
+  const verified = new Set([git.id]);
+  assert.deepEqual(repoAllowlist(" , proj_2, "), ["proj_2"]);
+  assert.deepEqual(projectTargets(projects, [], verified), [git, plain, all, mixed]);
+  assert.deepEqual(projectTargets(projects, ["proj_2"], verified), [plain]);
+  assert.deepEqual(projectTargets(projects, [git.gitRemoteUrl], verified), [git]);
+  assert.deepEqual(projectTargets(projects, [all.gitRemoteUrl], verified), []);
+  assert.deepEqual(projectTargets(projects, [all.id], verified), [all, mixed]);
+  assert.deepEqual(projectTargets(projects, [git.gitRemoteUrl], new Set()), []);
+  assert.deepEqual(projectTargets(projects, ["unrelated"], verified), []);
+  const nested = { ...git, sources: [{ ...source, path: "/mnt/home/example/projects" }] };
+  assert.deepEqual(projectTargets([nested], [], verified), [nested]);
+  assert.equal(projectTargets(Array.from({ length: 101 }, (_, id) => ({ ...git, id: String(id) })), [], verified).length, 100);
+});

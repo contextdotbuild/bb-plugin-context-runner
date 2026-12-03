@@ -1,0 +1,239 @@
+import { z } from "zod";
+import { refresh, request, RunnerError, type Connection, type Fetch } from "./oauth.ts";
+import { reportInput, syncInput, syncResult, type Report } from "./protocol.ts";
+
+const versions = ["2025-11-25", "2025-06-18", "2025-03-26"];
+const rpcBase = { jsonrpc: z.literal("2.0"), id: z.number() };
+const envelope = z.union([
+  z.object({ ...rpcBase, result: z.unknown() }),
+  z.object({ ...rpcBase, error: z.object({ code: z.number().int() }) }),
+]);
+const initialized = z.object({ protocolVersion: z.enum(versions) });
+const toolResult = z.object({
+  isError: z.boolean().optional(), structuredContent: z.unknown().optional(),
+  content: z.array(z.object({ type: z.string(), text: z.string().optional() })).optional(),
+});
+const toolRefusal = z.object({ code: z.string() });
+
+const toolsList = z.object({ tools: z.array(z.object({
+  name: z.string(),
+  inputSchema: z.object({ properties: z.object({
+    openThreads: z.object({ items: z.object({ properties: z.record(z.string(), z.unknown()) }) }).optional(),
+    threadDirectoryPage: z.unknown().optional(),
+  }).optional() }).optional(),
+})), nextCursor: z.string().min(1).optional() });
+
+const reportReceipt = z.object({ contractVersion: z.literal(1), taskId: z.string().min(1) });
+const refusedReport = new Set([
+  "runner_task_unavailable",
+  "runner_report_unavailable",
+  "runner_access_withdrawn",
+  "runner_command_required",
+  "runner_version_unsupported",
+  "runner_tool_unavailable",
+  "runner_huddle_unavailable",
+  "runner_task_status_invalid",
+  "runner_report_conflict",
+  "runner_input_invalid",
+]);
+const runnerMessages = new Map([
+  ["runner_access_withdrawn", "The coding agent or target is no longer enabled for this task."],
+  ["runner_command_required", "Context requires the command that prompted this coding update."],
+  ["runner_report_unavailable", "Context no longer accepts updates for this coding task."],
+  ["runner_task_unavailable", "Report a task or claimed command belonging to this runner."],
+  ["runner_sync_required", "Sync this coding runner before reporting a task."],
+  ["runner_disconnected", "Reconnect the coding runner and try again."],
+  ["runner_huddle_unavailable", "The original conversation is no longer available to this runner."],
+  ["runner_task_status_invalid", "Report the status after the runner picked up the task."],
+  ["runner_report_conflict", "Reuse a report ID only when retrying the same update."],
+  ["runner_input_invalid", "Context rejected invalid runner input."],
+  ["runner_version_unsupported", "Send contractVersion 1."],
+  ["runner_tool_unavailable", "Choose coding_runner_sync or coding_runner_report."],
+]);
+const finishedReportRefusal = "Only an approved follow-up can reopen a finished coding task.";
+const safeRunnerMessages = new Set([...runnerMessages.values(), finishedReportRefusal]);
+const legacyRefusedReport = new Set([
+  finishedReportRefusal,
+  runnerMessages.get("runner_report_unavailable"),
+  runnerMessages.get("runner_task_unavailable"),
+  runnerMessages.get("runner_huddle_unavailable"),
+  runnerMessages.get("runner_task_status_invalid"),
+]);
+const safeInputDiagnostics = new Set([
+  "Supply a taskId or an outboxId.",
+  "Supply a reportId for a task update without an outboxId.",
+  "Check reportId. String must contain at least 1 character(s)",
+  "Check reportId. String must contain at most 256 character(s)",
+  ...["array", "boolean", "null", "number", "object"].map(type => `Check reportId. Expected string, received ${type}`),
+]);
+
+function toolPayload(result: z.infer<typeof toolResult>) {
+  if (result.structuredContent !== undefined) return result.structuredContent;
+  const text = result.content?.find(item => item.type === "text")?.text;
+  try { return text && JSON.parse(text); } catch { return undefined; }
+}
+
+async function rpcPayload(response: Response, id: number): Promise<unknown> {
+  if (!response.headers.get("content-type")?.includes("text/event-stream")) return response.json();
+  const reader = response.body?.pipeThrough(new TextDecoderStream()).getReader();
+  if (!reader) throw new RunnerError("Context returned an empty MCP stream.");
+  let pending = "";
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) throw new RunnerError("Context closed the MCP stream before replying.");
+      pending += value;
+      if (pending.length > 1_048_576) throw new RunnerError("Context MCP stream exceeded the response limit.");
+      const messages = pending.split(/\r?\n\r?\n/);
+      pending = messages.pop() ?? "";
+      for (const message of messages) {
+        const data = message.split(/\r?\n/).filter(line => line.startsWith("data:"))
+          .map(line => line.slice(5).trimStart()).join("\n");
+        if (!data) continue;
+        const parsed = envelope.safeParse(JSON.parse(data));
+        if (parsed.success && parsed.data.id === id) return parsed.data;
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+}
+
+export class McpClient {
+  private sessionId: string | null = null;
+  private version: string | undefined;
+  private nextId = 0;
+
+  constructor(
+    private fetcher: Fetch,
+    private connection: Connection,
+    private save: (connection: Connection) => Promise<void>,
+  ) {}
+
+  private async post(body: object, signal: AbortSignal): Promise<Response> {
+    const send = () => request(this.fetcher, this.connection.runnerUrl, {
+      method: "POST",
+      headers: {
+        "authorization": `Bearer ${this.connection.tokens.access_token}`,
+        "content-type": "application/json",
+        "accept": "application/json, text/event-stream",
+        ...(this.sessionId ? { "mcp-session-id": this.sessionId } : {}),
+        ...(this.version ? { "mcp-protocol-version": this.version } : {}),
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", ...body }),
+    }, signal);
+    let response = await send();
+    if (response.status === 401) {
+      await response.body?.cancel();
+      this.connection = await refresh(this.fetcher, this.connection, signal);
+      await this.save(this.connection);
+      response = await send();
+    }
+    return response;
+  }
+
+  private async rpc(method: string, params: object, signal: AbortSignal, report = false, recoverSession = true): Promise<unknown> {
+    const id = ++this.nextId;
+    const response = await this.post({ id, method, params }, signal);
+    if (response.status === 404 && this.sessionId && recoverSession) {
+      await response.body?.cancel();
+      this.sessionId = null;
+      this.version = undefined;
+      await this.initialize(signal);
+      return this.rpc(method, params, signal, report, false);
+    }
+    if (!response.ok) {
+      await response.body?.cancel();
+      const permanent = [400, 403, 404, 405, 406, 409, 410, 412, 413, 414, 415, 416, 422, 431, 451].includes(response.status);
+      throw new RunnerError(`Context MCP request failed (HTTP ${response.status}).`, report && permanent);
+    }
+    if (method === "initialize") this.sessionId = response.headers.get("mcp-session-id");
+    const payload = await rpcPayload(response, id).catch(error => {
+      if (error instanceof RunnerError) throw error;
+      throw new RunnerError("Context returned an unreadable MCP response.");
+    });
+    const parsed = envelope.safeParse(payload);
+    if (!parsed.success || parsed.data.id !== id) throw new RunnerError("Context returned an invalid MCP response.");
+    if ("error" in parsed.data) {
+      const { code } = parsed.data.error;
+      throw new RunnerError(`Context rejected the MCP request (JSON-RPC ${code}).`, report && [-32600, -32601, -32602].includes(code), String(code));
+    }
+    return parsed.data.result;
+  }
+
+  private async initialize(signal: AbortSignal) {
+    try {
+      const result = initialized.safeParse(await this.rpc("initialize", {
+        protocolVersion: versions[0], capabilities: {}, clientInfo: { name: "BB", version: "0.1.0" },
+      }, signal));
+      if (!result.success) throw new RunnerError("Context did not negotiate a supported MCP version.");
+      this.version = result.data.protocolVersion;
+      const notified = await this.post({ method: "notifications/initialized" }, signal);
+      await notified.body?.cancel();
+      if (!notified.ok) throw new RunnerError("Context did not accept MCP initialization.");
+    } catch (error) {
+      this.sessionId = null;
+      this.version = undefined;
+      throw error;
+    }
+  }
+
+  private async tool(name: string, args: object, signal: AbortSignal) {
+    if (!this.version) await this.initialize(signal);
+    const result = toolResult.safeParse(await this.rpc("tools/call", { name, arguments: args }, signal, name === "coding_runner_report"));
+    if (!result.success) throw new RunnerError(`Context returned an invalid ${name} result.`);
+    if (result.data.isError) {
+      const code = toolRefusal.safeParse(result.data.structuredContent).data?.code;
+      const detail = result.data.content?.find(item => item.type === "text")?.text;
+      let message = code === undefined ? undefined : runnerMessages.get(code);
+      if (detail && (code === undefined ? safeRunnerMessages.has(detail) :
+        code === "runner_input_invalid" && safeInputDiagnostics.has(detail))) message = detail;
+      const definitive = name === "coding_runner_report" &&
+        (code === undefined ? detail !== undefined && legacyRefusedReport.has(detail) : refusedReport.has(code));
+      throw new RunnerError(message ?? `Context rejected ${name}.`, definitive, code);
+    }
+    return result.data;
+  }
+
+  async hasSharingPolicy(signal: AbortSignal) {
+    if (!this.version) await this.initialize(signal);
+    let cursor: string | undefined;
+    const seen = new Set<string>();
+    do {
+      const result = await this.rpc("tools/list", cursor ? { cursor } : {}, signal).catch(error => {
+        if (!cursor && error instanceof RunnerError && error.code === "-32601") return { tools: [] };
+        throw error;
+      });
+      const catalog = toolsList.safeParse(result);
+      if (!catalog.success) throw new RunnerError("Context returned an invalid runner tool directory.");
+      const tool = catalog.data.tools.find(tool => tool.name === "coding_runner_sync");
+      if (tool) {
+        const input = tool.inputSchema?.properties;
+        return Boolean(input?.threadDirectoryPage || input?.openThreads?.items.properties.targetId);
+      }
+      cursor = catalog.data.nextCursor;
+      if (cursor && seen.has(cursor)) throw new RunnerError("Context repeated a runner tool directory page.");
+      if (cursor) seen.add(cursor);
+    } while (cursor);
+    return false;
+  }
+
+  async sync(input: z.input<typeof syncInput>, signal: AbortSignal) {
+    const args = syncInput.safeParse(input);
+    if (!args.success) throw new RunnerError("BB workspace or thread data does not match the Context runner contract.");
+    const result = await this.tool("coding_runner_sync", args.data, signal);
+    const parsed = syncResult.safeParse(toolPayload(result));
+    if (!parsed.success) throw new RunnerError("Context returned an incompatible runner sync response.");
+    return parsed.data;
+  }
+
+  async report(input: Report, signal: AbortSignal) {
+    const args = reportInput.safeParse(input);
+    if (!args.success) throw new RunnerError("BB progress does not match the Context runner contract.", true);
+    const reply = await this.tool("coding_runner_report", args.data, signal);
+    const receipt = reportReceipt.safeParse(toolPayload(reply));
+    if (!receipt.success || (args.data.taskId && receipt.data.taskId !== args.data.taskId)) {
+      throw new RunnerError("Context returned an invalid or mismatched BB report receipt.");
+    }
+  }
+}

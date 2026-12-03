@@ -1,0 +1,54 @@
+import { defineRpcContract } from "@get-bb/plugin-sdk";
+import { z } from "zod";
+import { gitHubPullRequestUrl } from "./protocol.ts";
+
+export const hostContract = defineRpcContract({
+  pullRequestState: {
+    experimental_retryable: true,
+    input: z.strictObject({ url: gitHubPullRequestUrl }),
+    output: z.discriminatedUnion("kind", [
+      z.object({ kind: z.literal("available"), state: z.enum(["draft", "open", "closed", "merged"]) }),
+      z.object({ kind: z.enum(["missing_cli", "auth_required", "timeout", "unavailable"]) }),
+    ]),
+  },
+});
+
+const empty = z.strictObject({});
+const status = z.strictObject({
+  connected: z.boolean(),
+  runnerUrl: z.string().nullable(),
+  runnerName: z.string().nullable(),
+  authorizationPending: z.boolean(),
+  lastSync: z.string().nullable(),
+  lastError: z.string().nullable(),
+  defaultOrigin: z.string().nullable(),
+  advertisedTargets: z.array(z.strictObject({
+    id: z.string(),
+    name: z.string(),
+    description: z.string().optional(),
+  })),
+  trackedThreads: z.array(z.strictObject({
+    taskId: z.string(),
+    externalThreadId: z.string(),
+    title: z.string(),
+    status: z.string(),
+    url: z.string().optional(),
+  })),
+});
+
+export const rpcContract = defineRpcContract({
+  status: { input: empty, output: status },
+  startConnect: {
+    input: z.strictObject({
+      runnerUrl: z.string().min(1).max(2048),
+      runnerName: z.string().max(256).optional(),
+      callbackOrigin: z.string().min(1).max(2048).optional(),
+    }),
+    output: z.strictObject({ authorizeUrl: z.string() }),
+  },
+  syncNow: { input: empty, output: status },
+  disconnect: { input: empty, output: status },
+});
+
+export type RunnerStatus = z.infer<typeof status>;
+export type StartConnect = z.infer<typeof rpcContract.startConnect.input>;

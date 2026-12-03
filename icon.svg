@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <radialGradient id="field" gradientUnits="userSpaceOnUse" cx="512" cy="512" fx="416" fy="416" r="512">
+      <stop offset="0" stop-color="#f0d06b"/>
+      <stop offset="0.6" stop-color="#e7b047"/>
+      <stop offset="1" stop-color="#d9952e"/>
+    </radialGradient>
+    <radialGradient id="cell" gradientUnits="userSpaceOnUse" cx="512" cy="512" fx="464" fy="464" r="307">
+      <stop offset="0" stop-color="#e07a3b"/>
+      <stop offset="1" stop-color="#b63a2a"/>
+    </radialGradient>
+  </defs>
+  <circle cx="512" cy="512" r="500" fill="url(#field)"/>
+  <circle cx="512" cy="512" r="307" fill="url(#cell)" stroke="#fdf6e3" stroke-width="16" stroke-opacity="0.8"/>
+  <circle cx="512" cy="512" r="93" fill="#6f3a12"/>
+  <circle cx="338" cy="707" r="144" fill="#2f8791" stroke="#fdf6e3" stroke-width="16"/>
+</svg>
