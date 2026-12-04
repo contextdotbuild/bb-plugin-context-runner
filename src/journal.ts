@@ -1,6 +1,6 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { fingerprint } from "./policy.ts";
-import type { Command, Report, ThreadReport } from "./protocol.ts";
+import type { ClaimedCommand, Report, ThreadReport } from "./protocol.ts";
 import { RunnerError } from "./oauth.ts";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
@@ -8,6 +8,8 @@ type Claim = {
   id: number;
   scope: string;
   signature: string;
+  optionsSignature: string | null;
+  legacyRunOptionsRefused?: boolean;
   threadId: string | null;
   status: Report["status"] | null;
   retryAllowed: 0 | 1;
@@ -25,6 +27,8 @@ type Tracking = {
   legacyCommand: 0 | 1;
   followUpClaimId: number | null; followUpBaseline: number | null; followUpTextHash: string | null;
 };
+
+const noOptionsSignature = fingerprint(undefined, undefined, undefined, undefined, undefined);
 
 export class Journal {
   private db: Database;
@@ -126,47 +130,60 @@ export class Journal {
         projectId TEXT NOT NULL,
         PRIMARY KEY (scope, threadId)
       );
+    `, `
+      ALTER TABLE claims ADD COLUMN optionsSignature TEXT;
     `]);
   }
 
-  private identity(command: Command) {
+  private identity(command: ClaimedCommand) {
     const keys = [`outbox:${command.outboxId}`, `operation:${command.idempotencyKey}`];
+    const options = command.kind === "start" ? command.options : undefined;
     const signature = fingerprint(command.kind, command.taskId, command.targetId, command.text,
       command.workUrl, command.authorName, "externalThreadId" in command ? command.externalThreadId : null);
-    return { keys, signature };
+    const optionsSignature = fingerprint(options?.providerId, options?.model, options?.reasoningLevel,
+      options?.baseBranch, command.optionRefusal);
+    return { keys, signature, optionsSignature };
   }
 
-  lookup(scope: string, command: Command) {
-    const { keys, signature } = this.identity(command);
+  lookup(scope: string, command: ClaimedCommand) {
+    const { keys, signature, optionsSignature } = this.identity(command);
     const matches = this.db.prepare(`
       SELECT DISTINCT claims.* FROM claims JOIN claim_keys ON claims.id = claim_keys.claimId
       WHERE claim_keys.scope = ? AND claim_keys.key IN (?, ?)
     `).all(scope, ...keys) as Claim[];
     const [previous] = matches;
     if (matches.length > 1 || (previous && previous.signature !== signature) ||
+        (previous && previous.optionsSignature !== null && previous.optionsSignature !== optionsSignature) ||
         (command.kind === "start" && previous && previous.startTitle !== null && previous.startTitle !== (command.title ?? ""))) {
       throw new RunnerError("Context reused a command identity with different data.");
     }
-    return previous as Claim | undefined;
+    if (!previous) return;
+    const legacyRunOptionsRefused = previous.optionsSignature === null &&
+      Boolean(previous.status || previous.spawnRequested) && optionsSignature !== noOptionsSignature;
+    return { ...previous, legacyRunOptionsRefused };
   }
 
-  claim(scope: string, command: Command, baseline: number | null): { claim: Claim; first: boolean } {
-    const { keys, signature } = this.identity(command);
+  claim(scope: string, command: ClaimedCommand, baseline: number | null): { claim: Claim; first: boolean } {
+    const { keys, signature, optionsSignature } = this.identity(command);
     return this.db.transaction(() => {
       const previous = this.lookup(scope, command);
       // An empty string records an untitled start. NULL represents an older
       // claim whose title was never tracked, or a command that is not a start.
       const startTitle = command.kind === "start" ? command.title ?? "" : null;
       const id = previous?.id ?? Number(this.db.prepare(
-        "INSERT INTO claims (scope, signature, baseline, startTitle) VALUES (?, ?, ?, ?)",
-      ).run(scope, signature, baseline, startTitle).lastInsertRowid);
-      if (previous?.startTitle === null && startTitle !== null) {
+        "INSERT INTO claims (scope, signature, baseline, startTitle, optionsSignature) VALUES (?, ?, ?, ?, ?)",
+      ).run(scope, signature, baseline, startTitle, optionsSignature).lastInsertRowid);
+      // Earlier plugin versions did not record options. Only the first replay fills that gap.
+      if (previous?.optionsSignature === null && !previous.legacyRunOptionsRefused) {
+        this.db.prepare("UPDATE claims SET optionsSignature = ? WHERE id = ?").run(optionsSignature, id);
+      }
+      if (previous?.startTitle === null && startTitle !== null && !previous.legacyRunOptionsRefused) {
         this.db.prepare("UPDATE claims SET startTitle = ? WHERE id = ?").run(startTitle, id);
       }
       const insert = this.db.prepare("INSERT OR IGNORE INTO claim_keys VALUES (?, ?, ?)");
       for (const key of keys) insert.run(scope, key, id);
       if (previous?.retryAllowed) this.db.prepare("UPDATE claims SET retryAllowed = 0 WHERE id = ?").run(id);
-      return { claim: previous ?? { id, scope, signature, startTitle, failureSummary: null, status: null, threadId: null, retryAllowed: 0, baseline, spawnRequested: 0, attemptToken: null, threadObserved: null },
+      return { claim: previous ?? { id, scope, signature, optionsSignature, startTitle, failureSummary: null, status: null, threadId: null, retryAllowed: 0, baseline, spawnRequested: 0, attemptToken: null, threadObserved: null },
         first: !previous || previous.retryAllowed === 1 };
     })();
   }
@@ -203,12 +220,13 @@ export class Journal {
     })();
   }
 
-  failStart(claim: Claim, projectId: string, report: Report & { outboxId: string; summary: string }, rejectedAfterAdmission: boolean) {
+  failCommand(claim: Claim, projectId: string, report: Report & { outboxId: string; summary: string }, rejectedAfterAdmission: boolean) {
     return this.db.transaction(() => {
       const recorded = this.db.prepare(`
-        UPDATE claims SET status = 'failed', failureSummary = ?, retryAllowed = 0, attemptToken = NULL, threadObserved = NULL
+        UPDATE claims SET status = 'failed', failureSummary = ?, retryAllowed = 0, attemptToken = NULL,
+          threadObserved = NULL, threadId = coalesce(?, threadId)
         WHERE id = ? AND (threadObserved IS NULL OR ? = 1) AND (status IS NULL OR failureSummary = ?)
-      `).run(report.summary, claim.id, Number(rejectedAfterAdmission), report.summary);
+      `).run(report.summary, report.externalThreadId ?? null, claim.id, Number(rejectedAfterAdmission), report.summary);
       if (!recorded.changes) return false;
       this.enqueue(claim.scope, `ack:${report.outboxId}`, report, projectId);
       return true;
@@ -267,6 +285,17 @@ export class Journal {
   enqueue(scope: string, key: string, report: Report, projectId?: string, legacyCommand = false): boolean {
     return Boolean(this.db.prepare("INSERT OR IGNORE INTO reports (scope, key, payload, projectId, legacyCommand) VALUES (?, ?, ?, ?, ?)")
       .run(scope, key, JSON.stringify(report), projectId ?? null, Number(legacyCommand)).changes);
+  }
+
+  refuseLegacyReplay(scope: string, command: ClaimedCommand, baseline: number | null, report: Report) {
+    return this.db.transaction(() => {
+      this.claim(scope, command, baseline);
+      const key = `ack:${command.outboxId}`;
+      if (this.enqueue(scope, key, report, command.targetId)) return true;
+      // The original acknowledgement can only be changed while it is still pending.
+      return Boolean(this.db.prepare("UPDATE reports SET payload = ? WHERE scope = ? AND key = ? AND payload IS NOT NULL")
+        .run(JSON.stringify(report), scope, key).changes);
+    })();
   }
 
   rememberDirectoryPage(scope: string, threads: readonly { externalThreadId: string; targetId?: string }[]) {
