@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { CODING_AGENT_CONTRACT_VERSION, gitHubPullRequestUrl, reportInput, syncInput, syncResult } from "../src/protocol.ts";
+import { CODING_AGENT_CONTRACT_VERSION, gitHubPullRequestUrl, parseClaimedSync, reportInput, syncInput, syncResult } from "../src/protocol.ts";
 
 export const fixture = JSON.parse(readFileSync(new URL("./wire-v1.json", import.meta.url), "utf8"));
 
@@ -27,6 +27,58 @@ test("wire v1 validates and round-trips Context sync and reports", () => {
     const command = { ...start, kind, externalThreadId: "thr_existing" };
     assert.deepEqual(syncResult.parse({ ...fixture.commands, commands: [command] }).commands[0], command);
     assert.ok(!syncResult.safeParse({ ...fixture.commands, commands: [{ ...command, externalThreadId: undefined }] }).success);
+  }
+});
+
+test("run options round-trip only on start commands and are bounded on sync", () => {
+  const options = { providerId: "custom-provider", model: "vendor/model@v1", reasoningLevel: "xhigh", baseBranch: "release/v1.2" };
+  const start = fixture.commands.commands[0];
+  const input = (options: unknown) => ({ ...fixture.commands, commands: [{ ...start, options }] });
+  assert.deepEqual(syncResult.parse(input(options)).commands[0], { ...start, options });
+  assert.deepEqual(syncResult.parse(input({})).commands[0], { ...start, options: {} });
+  for (const [key, value] of Object.entries(options)) {
+    const partial = { [key]: value };
+    assert.deepEqual(syncResult.parse(input(partial)).commands[0], { ...start, options: partial });
+  }
+  for (const kind of ["message", "cancel"]) {
+    const { title: _title, ...fields } = start;
+    const followUp = { ...fields, kind, externalThreadId: "thr_existing" };
+    assert.ok(!syncResult.safeParse({ ...fixture.commands, commands: [{ ...followUp, options }] }).success);
+    assert.deepEqual(parseClaimedSync({ ...fixture.commands, commands: [{ ...followUp, options }] })?.commands[0],
+      { ...followUp, optionRefusal: "Run options apply only to coding starts." });
+  }
+
+  const model = { id: options.model, providerId: options.providerId, name: "Vendor model",
+    reasoningLevels: ["low", "high", "xhigh"], defaultReasoningLevel: "high" };
+  const runOptions = { models: [model], supportsModel: true, supportsProviderId: true, supportsReasoningLevel: true, supportsBaseBranch: true };
+  assert.deepEqual(syncInput.parse({ ...fixture.sync, runOptions }).runOptions, runOptions);
+  assert.ok(syncInput.safeParse({ ...fixture.sync, runOptions: { supportsBaseBranch: false } }).success);
+  assert.ok(!syncInput.safeParse({ ...fixture.sync, runOptions: { models: Array(33).fill(model) } }).success);
+  assert.ok(!syncInput.safeParse({ ...fixture.sync, runOptions: { models: [{ ...model, name: "x".repeat(121) }] } }).success);
+  assert.ok(!syncInput.safeParse({ ...fixture.sync, runOptions: { models: [{ ...model, reasoningLevels: ["max"] }] } }).success);
+});
+
+test("claimed start run options refuse malformed IDs, reasoning levels and unsafe branch refs", () => {
+  const input = (options: unknown) => ({ ...fixture.commands, commands: [{ ...fixture.commands.commands[0], options }] });
+  assert.ok(syncResult.safeParse(input({ providerId: "p".repeat(120), model: "m".repeat(120), baseBranch: "b".repeat(256) })).success);
+  for (const options of [null, [], "model", { configuration: "unknown" }]) {
+    assert.ok(!syncResult.safeParse(input(options)).success);
+  }
+  for (const field of ["providerId", "model"]) {
+    for (const value of ["", "x".repeat(121), "foo bar", "foo\n", "foo;pwd", 5, null]) {
+      assert.ok(!syncResult.safeParse(input({ [field]: value })).success);
+    }
+  }
+  for (const reasoningLevel of ["low", "medium", "high", "xhigh"]) {
+    assert.ok(syncResult.safeParse(input({ reasoningLevel })).success);
+  }
+  for (const reasoningLevel of ["max", "High", "", null]) {
+    assert.ok(!syncResult.safeParse(input({ reasoningLevel })).success);
+  }
+  for (const baseBranch of ["", "-main", "HEAD", "v1..v2", "/main", "main/", ".hidden", "foo/.hidden",
+    "foo//bar", "foo.lock/bar", "main.", "foo bar", "foo\n", "foo;pwd", "foo$bar",
+    "foo|bar", "foo&bar", "foo^", "foo~1", "foo@{1}", "foo\\bar", "x".repeat(257), null]) {
+    assert.ok(!syncResult.safeParse(input({ baseBranch })).success);
   }
 });
 

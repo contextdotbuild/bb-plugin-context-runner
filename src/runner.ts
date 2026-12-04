@@ -9,7 +9,11 @@ import {
   RunnerError, type Authorization, type Connection, type Fetch,
 } from "./oauth.ts";
 import { bounded, fingerprint, idleProgress, isObservingTaskStatus, openStatus, projectTargets, repoAllowlist, threadUrl, type Progress, type Thread } from "./policy.ts";
-import { CODING_AGENT_CONTRACT_VERSION as version, extendedThreadLimit, httpsUrl, legacyThreadLimit, type Command, type DirectoryRequest, type OpenThread, type Report, type Workspace } from "./protocol.ts";
+import {
+  CODING_AGENT_CONTRACT_VERSION as version, extendedThreadLimit, httpsUrl, legacyThreadLimit,
+  reasoningLevelOption, runOptionId, runOptionModelLimit, runOptionNameLimit,
+  type ClaimedCommand, type Command, type DirectoryRequest, type OpenThread, type Report, type RunOptions, type Workspace,
+} from "./protocol.ts";
 import { hostContract, type RunnerStatus, type StartConnect } from "./rpc.ts";
 import { Secrets } from "./secrets.ts";
 
@@ -69,6 +73,7 @@ type EventQuery = Parameters<BbPluginApi["sdk"]["threads"]["events"]["list"]>[0]
 type PullRequestLookup = z.infer<typeof hostContract.pullRequestState.output>;
 type TurnInput = Parameters<BbPluginApi["sdk"]["threads"]["send"]>[0]["input"];
 type ConnectionState = {
+  acceptsRunOptions?: boolean;
   credentials: Connection; client: McpClient; scope?: string; reportedName?: string; workspaces?: Workspace[];
   disabledTargetIds?: string[];
   extendedSync?: boolean;
@@ -125,6 +130,7 @@ export class Runner {
   private lastError?: string;
   private reportError?: string;
   private reportRefusal?: string;
+  private modelAdvertisement?: { config: string; expiresAt: number; models: RunOptions["models"] };
   private readonly pullRequestLookups = new Map<string, { checkedAt: number; result: PullRequestLookup }>();
   private targetCount = 0;
   private wake = new AbortController();
@@ -605,6 +611,17 @@ export class Runner {
 
   private async spawn(command: Extract<Command, { kind: "start" }>, target: Target, scope: string, claimId: number, replacing: boolean, signal: AbortSignal) {
     const { provider, model, reasoningLevel } = await this.readConfig();
+    const providerId = command.options?.providerId || provider || undefined;
+    const changesProvider = Boolean(command.options?.providerId && command.options.providerId !== provider);
+    const selectedModel = command.options?.model || (changesProvider ? undefined : model || undefined);
+    const changesModel = Boolean(command.options?.model && command.options.model !== model);
+    const advertisedModel = providerId ? this.modelAdvertisement?.models?.find(entry =>
+      entry.id === selectedModel && entry.providerId === providerId) : undefined;
+    const configuredReasoning = reasoningLevelOption.safeParse(reasoningLevel).data;
+    const inheritedReasoning = changesModel || changesProvider
+      ? configuredReasoning && advertisedModel?.reasoningLevels?.includes(configuredReasoning)
+        ? configuredReasoning : advertisedModel?.defaultReasoningLevel
+      : reasoningLevel || undefined;
     const source = target.sources.find(item => item.isDefault) ?? target.sources[0];
     const hasGit = await this.hasGitCheckout(target.id, source.hostId, signal).catch(error => {
       if (isTimeout(signal.reason) || (error as { code?: string })?.code === "command_timeout") {
@@ -615,6 +632,8 @@ export class Runner {
       throw bbError(error) ?? new RunnerError("BB could not read the project's Git workspace. Check its configured host.");
     });
     signal.throwIfAborted();
+    const baseBranch = command.options?.baseBranch;
+    if (baseBranch && !hasGit) throw new RunnerError("A Git checkout is required to use a base branch.", true);
     const attemptToken = randomUUID();
     // BB's dispatch hook records the winning thread before a turn can run.
     if (!this.journal.prepareSpawn(claimId, attemptToken)) {
@@ -634,13 +653,15 @@ export class Runner {
     const thread = await this.bb.sdk.threads.spawn({
       projectId: target.id,
       environment: hasGit
-        ? { type: "host", hostId: source.hostId, workspace: { type: "managed-worktree", baseBranch: { kind: "default" } } }
+        ? { type: "host", hostId: source.hostId, workspace: {
+          type: "managed-worktree", baseBranch: baseBranch ? { kind: "named", name: baseBranch } : { kind: "default" },
+        } }
         : { type: "project-default" },
       title: command.title,
       prompt: `${command.title ? `Context task: ${command.title}\n` : ""}Context Huddle: ${command.workUrl}\nRequested by: ${command.authorName}\n\n${command.text}`,
-      providerId: provider || undefined,
-      model: model || undefined,
-      reasoningLevel: reasoningLevel || undefined,
+      providerId,
+      model: selectedModel,
+      reasoningLevel: command.options?.reasoningLevel || inheritedReasoning,
       pluginSubmission: { pluginId: this.bb.pluginId, data: { scope, claimId, attemptToken } },
       pluginMetadata: {
         contextTaskId: command.taskId, workUrl: command.workUrl, runnerUrl: this.connection!.credentials.runnerUrl,
@@ -691,7 +712,7 @@ export class Runner {
   }
 
   private async dispatch(
-    command: Command, active: ConnectionState & { scope: string }, targets: Map<string, Target>,
+    command: ClaimedCommand, active: ConnectionState & { scope: string }, targets: Map<string, Target>,
     advertised: ReadonlySet<string>, base: string | null, signal: AbortSignal,
   ) {
     const { scope } = active;
@@ -721,16 +742,18 @@ export class Runner {
       : existing && command.kind === "message" && !known
         ? await this.latestSequence(existing.id, "client/turn/requested", signal) : null;
     const { claim, first } = this.journal.claim(scope, command, turn);
-    const reportStartFailure = async (summary: string, rejectedAfterAdmission = false) => {
-      if (!this.journal.failStart(claim, target.id, {
+    const reportCommandFailure = async (summary: string, rejectedAfterAdmission = false) => {
+      if (!this.journal.failCommand(claim, target.id, {
         contractVersion: version, outboxId: command.outboxId, taskId: command.taskId, status: "failed", summary,
+        externalThreadId: command.kind === "start" ? undefined : existing?.id ?? claim.threadId ?? undefined,
       }, rejectedAfterAdmission)) {
         throw new RunnerError("BB admitted this start. BB will recover its receipt on the next sync.");
       }
       await this.flush(active, scope, targets, signal);
 
     };
-    if (claim.failureSummary) return reportStartFailure(claim.failureSummary);
+    if (claim.failureSummary) return reportCommandFailure(claim.failureSummary);
+    if (command.kind !== "start" && command.optionRefusal && !claim.threadId) return reportCommandFailure(command.optionRefusal);
 
     let externalThreadId = claim.threadId;
     let status = claim.status;
@@ -747,7 +770,10 @@ export class Runner {
           if (!externalThreadId && claim.spawnRequested && !claim.attemptToken) {
             throw new RunnerError("BB cannot confirm an earlier start. Check the project and original command before starting another thread.");
           }
-          if (!externalThreadId) externalThreadId = await this.spawn(command, target, scope, claim.id, Boolean(claim.attemptToken), signal);
+          if (!externalThreadId) {
+            if (command.optionRefusal) throw new RunnerError(command.optionRefusal, true);
+            externalThreadId = await this.spawn(command, target, scope, claim.id, Boolean(claim.attemptToken), signal);
+          }
           status = "running";
           if (claim.threadObserved) {
             const original = await this.bb.sdk.threads.get({ threadId: claim.threadObserved, signal }).catch(error => {
@@ -768,9 +794,9 @@ export class Runner {
       } catch (error) {
         const refusal = error instanceof RunnerError ? error : bbError(error);
         if (!refusal?.definitive) throw error;
-        if (command.kind === "start" && !externalThreadId && active.extendedSync) {
+        if (command.kind === "start" && !externalThreadId && (active.extendedSync || active.acceptsRunOptions)) {
           const rejectedAfterAdmission = refusal.code === "dispatch_rejected" || refusal.code === "dispatch_hook_failed";
-          await reportStartFailure(refusal.message, rejectedAfterAdmission);
+          await reportCommandFailure(refusal.message, rejectedAfterAdmission);
           return;
         }
         this.journal.release(claim);
@@ -791,6 +817,31 @@ export class Runner {
     await this.flush(active, scope, targets, signal);
   }
 
+  private refuseLegacyReplays(
+    scope: string, commands: readonly ClaimedCommand[], targets: ReadonlyMap<string, Target>,
+  ): Set<ClaimedCommand> {
+    const refused = new Set<ClaimedCommand>();
+    for (const command of commands) {
+      if (!targets.has(command.targetId)) continue;
+      let known: ReturnType<Journal["lookup"]>;
+      try {
+        known = this.journal.lookup(scope, command);
+      } catch {
+        continue; // Normal dispatch reports identity conflicts.
+      }
+      if (!known?.legacyRunOptionsRefused) continue;
+      refused.add(command);
+      const summary = command.optionRefusal ??
+        "An earlier BB runner already handled this start without recording run options. Start a new task to apply them.";
+      const queued = this.journal.refuseLegacyReplay(scope, command, known.baseline, {
+        contractVersion: version, outboxId: command.outboxId, taskId: command.taskId, status: "failed",
+        externalThreadId: known.threadId ?? known.threadObserved ?? undefined, summary,
+      });
+      if (!queued) this.lastError = summary;
+    }
+    return refused;
+  }
+
   private async flush(active: ConnectionState, scope: string, targets: Map<string, Target>, signal: AbortSignal) {
     const blockedThreads = new Set<string>();
     let after = 0;
@@ -801,7 +852,7 @@ export class Runner {
       for (const { id, projectId: reportedProjectId, legacyCommand, report } of page) {
         after = id;
         signal.throwIfAborted();
-        if ((!report.externalThreadId || report.status === "idle") && !active.extendedSync) continue;
+        if (!active.extendedSync && (report.status === "idle" || (!report.externalThreadId && !active.acceptsRunOptions))) continue;
         const tracked = report.externalThreadId ? this.journal.tracked(scope, report.externalThreadId, report.taskId) : undefined;
         let projectId = reportedProjectId ?? tracked?.projectId;
         if (tracked && !projectId) {
@@ -854,7 +905,7 @@ export class Runner {
     const settings = await this.readConfig("require");
     const projects = await this.targets(settings.allowedRepos, signal);
     const scope = active.scope;
-    await this.readSharingPolicy(active, this.workspaces(projects), signal);
+    await this.readSharingPolicy(active, this.workspaces(projects), settings, signal);
     if (active.scope !== scope) return;
     const targets = this.enabledTargets(projects, active.disabledTargetIds);
     const projectId = tracked.projectId ?? thread.projectId;
@@ -1255,14 +1306,83 @@ export class Runner {
     });
   }
 
-  private async readSharingPolicy(active: ConnectionState, workspaces: Workspace[], signal: AbortSignal) {
-    if (!await active.client.hasSharingPolicy(signal)) {
+  private async advertisedModels(
+    config: Pick<typeof configDefaults, "provider" | "model" | "reasoningLevel">, signal: AbortSignal,
+  ): Promise<RunOptions["models"]> {
+    const { provider, model, reasoningLevel } = config;
+    const configKey = fingerprint(provider, model, reasoningLevel);
+    if (this.modelAdvertisement?.config === configKey && this.modelAdvertisement.expiresAt > Date.now()) {
+      return this.modelAdvertisement.models;
+    }
+
+    // A slow or unavailable provider catalog must not hold up command polling.
+    const lookupSignal = AbortSignal.any([signal, AbortSignal.timeout(2500)]);
+    const providers = await Promise.resolve().then(() => this.bb.sdk.providers.list({ signal: lookupSignal })).catch(() => undefined);
+    const configuredProviderUnavailable = Boolean(provider && providers && !providers.some(item => item.id === provider && item.available));
+    const providerIds = [...new Set([
+      ...(configuredProviderUnavailable ? [] : [provider]), ...(providers ?? []).filter(item => item.available).map(item => item.id),
+    ])]
+      .filter(id => runOptionId.safeParse(id).success).slice(0, 8);
+    const catalogs = await Promise.all(providerIds.map(async providerId => {
+      const catalog = await Promise.resolve().then(() => this.bb.sdk.providers.models({ providerId, signal: lookupSignal }))
+        .catch(() => undefined);
+      return { providerId, models: catalog?.models ?? [] };
+    }));
+    signal.throwIfAborted();
+
+    const models: NonNullable<RunOptions["models"]> = [];
+    for (const { providerId, models: entries } of catalogs) {
+      const seen = new Set<string>();
+      for (const entry of entries) {
+        if (models.length === runOptionModelLimit || seen.size === 8) break;
+        if (!runOptionId.safeParse(entry.model).success || seen.has(entry.model)) continue;
+        seen.add(entry.model);
+        const reasoningLevels = reasoningLevelOption.options.filter(level =>
+          entry.supportedReasoningEfforts.some(item => item.reasoningEffort === level));
+        const defaultReasoning = reasoningLevelOption.safeParse(entry.defaultReasoningEffort).data;
+        models.push({
+          id: entry.model, providerId, name: bounded(entry.displayName, runOptionNameLimit) || undefined,
+          reasoningLevels: reasoningLevels.length ? reasoningLevels : undefined,
+          defaultReasoningLevel: defaultReasoning && reasoningLevels.includes(defaultReasoning) ? defaultReasoning : undefined,
+        });
+      }
+    }
+
+    const defaultProvider = runOptionId.safeParse(provider).data;
+    if (!configuredProviderUnavailable && runOptionId.safeParse(model).success &&
+        !models.some(item => item.id === model && item.providerId === defaultProvider)) {
+      const defaultReasoningLevel = reasoningLevelOption.safeParse(reasoningLevel).data;
+      models.unshift({
+        id: model, providerId: defaultProvider, defaultReasoningLevel,
+        reasoningLevels: defaultReasoningLevel ? [defaultReasoningLevel] : undefined,
+      });
+    }
+    const advertised = models.length ? models.slice(0, runOptionModelLimit) : undefined;
+    this.modelAdvertisement = { config: configKey, expiresAt: Date.now() + 60_000, models: advertised };
+    return advertised;
+  }
+
+  private async readSharingPolicy(
+    active: ConnectionState, workspaces: Workspace[], config: Pick<typeof configDefaults, "provider" | "model" | "reasoningLevel">,
+    signal: AbortSignal,
+  ) {
+    const capabilities = await active.client.syncCapabilities(signal);
+    const availableOptions = capabilities.runOptions;
+    const runOptions = availableOptions.size ? {
+      models: availableOptions.has("models") ? await this.advertisedModels(config, signal) : undefined,
+      supportsModel: availableOptions.has("supportsModel") ? true : undefined,
+      supportsProviderId: availableOptions.has("supportsProviderId") ? true : undefined,
+      supportsReasoningLevel: availableOptions.has("supportsReasoningLevel") ? true : undefined,
+      supportsBaseBranch: availableOptions.has("supportsBaseBranch") ? true : undefined,
+    } : undefined;
+    if (!capabilities.sharingPolicy) {
+      active.acceptsRunOptions = false;
       active.extendedSync = false;
       active.directoryRequest = undefined;
-      return;
+      return runOptions;
     }
     const policy = await active.client.sync({
-      contractVersion: version, runnerName: active.credentials.name, runnerKind: "bb", workspaces, claimLimit: 0,
+      contractVersion: version, runnerName: active.credentials.name, runnerKind: "bb", workspaces, claimLimit: 0, runOptions,
     }, signal);
     const scope = fingerprint(active.credentials.runnerUrl, policy.connectionId);
     if (active.scope && active.scope !== scope) {
@@ -1273,6 +1393,8 @@ export class Runner {
     active.disabledTargetIds = policy.disabledTargetIds ?? active.disabledTargetIds;
     active.directoryRequest = policy.threadDirectoryRequest;
     active.extendedSync = policy.disabledTargetIds !== undefined;
+    active.acceptsRunOptions = policy.acceptedRunOptions;
+    return policy.acceptedRunOptions ? runOptions : undefined;
   }
 
   private async syncOnce(callerSignal?: AbortSignal, { claimLimit = 10 }: { claimLimit?: number } = {}) {
@@ -1281,12 +1403,15 @@ export class Runner {
     const active = this.connection;
     if (!active) return "disconnected" as const;
     try {
-      const { allowedRepos, baseUrl } = await this.readConfig("require");
+      const config = await this.readConfig("require");
+      const { allowedRepos, baseUrl } = config;
       const base = baseUrl || this.bb.server.experimental_appUrl;
       const projects = await this.targets(allowedRepos, signal);
       const workspaces = this.workspaces(projects);
-      const input = { contractVersion: version, runnerName: active.credentials.name, runnerKind: "bb", workspaces, claimLimit } as const;
-      await this.readSharingPolicy(active, workspaces, signal);
+      const runOptions = await this.readSharingPolicy(active, workspaces, config, signal);
+      const input = {
+        contractVersion: version, runnerName: active.credentials.name, runnerKind: "bb", workspaces, claimLimit, runOptions,
+      } as const;
       const uploadTargets = this.enabledTargets(projects, active.disabledTargetIds);
       const request = active.directoryRequest;
       // Context's MCP route accepts 256 KiB including the request envelope.
@@ -1323,6 +1448,7 @@ export class Runner {
       const scope = fingerprint(active.credentials.runnerUrl, result.connectionId);
       if (active.scope && active.scope !== scope) active.disabledTargetIds = undefined;
       active.extendedSync = result.disabledTargetIds !== undefined;
+      active.acceptsRunOptions = result.acceptedRunOptions;
       active.disabledTargetIds = result.disabledTargetIds ?? active.disabledTargetIds;
       active.directoryRequest = result.threadDirectoryRequest;
       active.reportedName = result.runnerName;
@@ -1341,6 +1467,7 @@ export class Runner {
       } satisfies SyncStatus);
       this.lastError = this.reportError = this.reportRefusal = undefined;
       if (claimLimit === 0) return "idle";
+      const refused = this.refuseLegacyReplays(scope, result.commands, targets);
       // Context has already leased these commands. A caller timing out during
       // the initial flush must not abandon them.
       try {
@@ -1350,6 +1477,7 @@ export class Runner {
       }
       const advertised = new Set((sentLegacy ? snapshot.slice(0, legacyThreadLimit) : snapshot).map(thread => thread.externalThreadId));
       for (const command of result.commands) {
+        if (refused.has(command)) continue;
         connectionSignal.throwIfAborted();
         const dispatchSignal = AbortSignal.any([connectionSignal, AbortSignal.timeout(dispatchCommandTimeout)]);
         try {

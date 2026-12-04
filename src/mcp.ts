@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { refresh, request, RunnerError, type Connection, type Fetch } from "./oauth.ts";
-import { reportInput, syncInput, syncResult, type Report } from "./protocol.ts";
+import { parseClaimedSync, reportInput, syncInput, type Report, type RunOptions } from "./protocol.ts";
 
 const versions = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const rpcBase = { jsonrpc: z.literal("2.0"), id: z.number() };
@@ -15,13 +15,42 @@ const toolResult = z.object({
 });
 const toolRefusal = z.object({ code: z.string() });
 
+const runOptionsSchema = z.union([z.boolean(), z.object({
+  $ref: z.string().optional(),
+  additionalProperties: z.unknown().optional(),
+  properties: z.record(z.string(), z.unknown()).optional(),
+})]);
+
+const runOptionFields = [
+  "models", "supportsModel", "supportsProviderId", "supportsReasoningLevel", "supportsBaseBranch",
+] as const satisfies readonly (keyof RunOptions)[];
+
 const toolsList = z.object({ tools: z.array(z.object({
   name: z.string(),
-  inputSchema: z.object({ properties: z.object({
+  inputSchema: z.looseObject({ properties: z.object({
     openThreads: z.object({ items: z.object({ properties: z.record(z.string(), z.unknown()) }) }).optional(),
     threadDirectoryPage: z.unknown().optional(),
+    runOptions: runOptionsSchema.optional(),
   }).optional() }).optional(),
 })), nextCursor: z.string().min(1).optional() });
+
+function resolveLocalRunOptionsSchema(root: unknown, schema: unknown): z.infer<typeof runOptionsSchema> | undefined {
+  const seen = new Set<string>();
+  let parsed = runOptionsSchema.safeParse(schema).data;
+  while (typeof parsed === "object" && parsed.$ref) {
+    const ref = parsed.$ref;
+    if (!ref.startsWith("#/") || seen.has(ref) || seen.size === 16) return;
+    seen.add(ref);
+    let value = root;
+    for (const part of ref.slice(2).split("/")) {
+      const key = part.replaceAll("~1", "/").replaceAll("~0", "~");
+      if (!value || typeof value !== "object" || !Object.hasOwn(value, key)) return;
+      value = (value as Record<string, unknown>)[key];
+    }
+    parsed = runOptionsSchema.safeParse(value).data;
+  }
+  return parsed;
+}
 
 const reportReceipt = z.object({ contractVersion: z.literal(1), taskId: z.string().min(1) });
 const refusedReport = new Set([
@@ -195,7 +224,7 @@ export class McpClient {
     return result.data;
   }
 
-  async hasSharingPolicy(signal: AbortSignal) {
+  async syncCapabilities(signal: AbortSignal) {
     if (!this.version) await this.initialize(signal);
     let cursor: string | undefined;
     const seen = new Set<string>();
@@ -209,22 +238,35 @@ export class McpClient {
       const tool = catalog.data.tools.find(tool => tool.name === "coding_runner_sync");
       if (tool) {
         const input = tool.inputSchema?.properties;
-        return Boolean(input?.threadDirectoryPage || input?.openThreads?.items.properties.targetId);
+        const schema = resolveLocalRunOptionsSchema(tool.inputSchema, input?.runOptions);
+        const supportsField = (field: string) => schema === true || (schema != null && schema !== false &&
+          (schema.properties?.[field] !== undefined ? schema.properties[field] !== false : schema.additionalProperties !== false));
+        return {
+          sharingPolicy: Boolean(input?.threadDirectoryPage || input?.openThreads?.items.properties.targetId),
+          runOptions: new Set<keyof RunOptions>(runOptionFields.filter(supportsField)),
+        };
       }
       cursor = catalog.data.nextCursor;
       if (cursor && seen.has(cursor)) throw new RunnerError("Context repeated a runner tool directory page.");
       if (cursor) seen.add(cursor);
     } while (cursor);
-    return false;
+    return { sharingPolicy: false, runOptions: new Set<keyof RunOptions>() };
   }
 
   async sync(input: z.input<typeof syncInput>, signal: AbortSignal) {
     const args = syncInput.safeParse(input);
     if (!args.success) throw new RunnerError("BB workspace or thread data does not match the Context runner contract.");
-    const result = await this.tool("coding_runner_sync", args.data, signal);
-    const parsed = syncResult.safeParse(toolPayload(result));
-    if (!parsed.success) throw new RunnerError("Context returned an incompatible runner sync response.");
-    return parsed.data;
+    let acceptedRunOptions = Boolean(args.data.runOptions);
+    const result = await this.tool("coding_runner_sync", args.data, signal).catch(error => {
+      if (!acceptedRunOptions || !(error instanceof RunnerError) ||
+          (error.code !== "runner_input_invalid" && error.code !== "-32602")) throw error;
+      const { runOptions: _runOptions, ...legacy } = args.data;
+      acceptedRunOptions = false;
+      return this.tool("coding_runner_sync", legacy, signal);
+    });
+    const parsed = parseClaimedSync(toolPayload(result));
+    if (!parsed) throw new RunnerError("Context returned an incompatible runner sync response.");
+    return { ...parsed, acceptedRunOptions };
   }
 
   async report(input: Report, signal: AbortSignal) {

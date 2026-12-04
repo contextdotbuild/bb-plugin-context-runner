@@ -12,6 +12,7 @@ import { createFakePluginHost, experimental_scanPublicSdkOnly, makeMessageDispat
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { register } from "../server.ts";
 import { Journal } from "../src/journal.ts";
+import { fingerprint } from "../src/policy.ts";
 import type { Fetch } from "../src/oauth.ts";
 import { reportInput } from "../src/protocol.ts";
 import type { RunnerStatus } from "../src/rpc.ts";
@@ -48,6 +49,10 @@ async function contextMock(t: TestContext) {
     directoryRequest: undefined as object | undefined,
     reportHttpStatus: undefined as number | undefined,
     strictLegacy: false,
+    supportsRunOptions: false,
+    forbidsRunOptions: false,
+    legacyRunOptions: false,
+    referenceRunOptions: false,
     paginateTools: false,
     truncatedStream: false,
     loseReply: false,
@@ -134,8 +139,20 @@ async function contextMock(t: TestContext) {
       const properties = {
         ...(observed.disabledTargetIds !== undefined ? { openThreads: { items: { properties: { targetId: { type: "string" } } } } } : {}),
         ...(observed.directoryRequest ? { threadDirectoryPage: { type: "object" } } : {}),
+        ...(observed.supportsRunOptions ? { runOptions: { type: "object" } } : {}),
+        ...(observed.forbidsRunOptions ? { runOptions: false } : {}),
+        ...(observed.legacyRunOptions ? { runOptions: { type: "object", additionalProperties: false,
+          properties: { supportsReasoningLevel: { type: "boolean" }, supportsBaseBranch: { type: "boolean" } },
+        } } : {}),
       };
-      reply({ tools: [{ name: "coding_runner_sync", inputSchema: { properties } }] });
+      if (observed.referenceRunOptions) {
+        reply({ tools: [{ name: "coding_runner_sync", inputSchema: {
+          properties: { ...properties, runOptions: { $ref: "#/$defs/options" } },
+          $defs: { options: properties.runOptions },
+        } }] });
+      } else {
+        reply({ tools: [{ name: "coding_runner_sync", inputSchema: { properties } }] });
+      }
     } else if (rpc.method === "tools/call" && rpc.params.name === "coding_runner_sync") {
       const policyOnly = rpc.params.arguments.openThreads === undefined;
       (policyOnly ? observed.policyChecks : observed.syncs).push(rpc.params.arguments);
@@ -144,7 +161,12 @@ async function contextMock(t: TestContext) {
         return;
       }
       const claimLimit = rpc.params.arguments.claimLimit;
-      if (observed.strictLegacy && (rpc.params.arguments.threadDirectoryPage ||
+      if (observed.legacyRunOptions && (rpc.params.arguments.runOptions?.supportsModel !== undefined ||
+          rpc.params.arguments.runOptions?.supportsProviderId !== undefined)) {
+        reply(fixture.refusals.invalid);
+        return;
+      }
+      if (observed.strictLegacy && (rpc.params.arguments.threadDirectoryPage || rpc.params.arguments.runOptions ||
           rpc.params.arguments.openThreads?.some((thread: { targetId?: string; status: string }) => thread.targetId || thread.status === "idle"))) {
         reply(fixture.refusals.invalid);
         return;
@@ -507,8 +529,8 @@ test("browser RPC accepts only this BB's exact configured origins and validates 
 
 test("browser callback binds its code to state and PKCE and syncs All without claiming commands", async t => {
   const { observed, fetcher } = await contextMock(t);
-  const all = { ...project, id: "proj_all", name: "All", gitRemoteUrl: "https://github.com/example-org/example-repo",
-    sources: [{ ...project.sources[0], path: "/home/example/projects" }] };
+  const all = { ...project, id: "proj_all", name: "All", gitRemoteUrl: "https://github.com/contextdotbuild/backoffice",
+    sources: [{ ...project.sources[0], path: "/home/bo/Code" }] };
   const { harness, finish, threads } = fake(t, fetcher, { ...browserOptions, extraProjects: [all] });
   const { callRpc: rpc, fetchHttp: http } = harness.behavior;
   observed.commands = [fixture.commands.commands[0]];
@@ -882,7 +904,7 @@ test("browser RPC reports a local-only disconnect and an attempted sync without 
 test("a Git remote allowlist does not authorize an aggregate workspace without a Git checkout", async t => {
   const { observed, fetcher } = await contextMock(t);
   const all = { ...project, id: "proj_all", name: "All",
-    sources: [{ ...project.sources[0], path: "/home/example/projects" }] };
+    sources: [{ ...project.sources[0], path: "/home/bo/Code" }] };
   const mixed = { ...all, id: "proj_mixed", sources: [...project.sources, { ...all.sources[0], hostId: "host_other" }] };
   const offline = { ...project, id: "proj_offline", name: "Offline" };
   const timedOut = { ...project, id: "proj_timed_out", name: "Timed out" };
@@ -907,7 +929,7 @@ test("a Git remote allowlist does not authorize an aggregate workspace without a
 test("All without a Git checkout uses its BB project default for a new thread", async t => {
   const { observed, fetcher } = await contextMock(t);
   const all = { ...project, id: "proj_all", name: "All",
-    sources: [{ ...project.sources[0], path: "/home/example/projects" }] };
+    sources: [{ ...project.sources[0], path: "/home/bo/Code" }] };
   const { harness, cli, finish } = fake(t, fetcher, { extraProjects: [all] });
   harness.sdk.stub("projects.branches", () => ({ defaultWorktreeBaseBranch: null }));
   await connect({ cli, finish });
@@ -956,6 +978,215 @@ test("browser exchange and sync timeouts have distinct messages", async t => {
   await finish();
   harness.sdk.stub("projects.list", () => { throw new DOMException("private source details", "TimeoutError"); });
   assert.equal((await rpc("syncNow", {}) as RunnerStatus).lastError, "Sync timed out. Try syncing again.");
+});
+
+test("advertises bounded reasoning and models from the public SDK and applies every task override", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  const host = fake(t, fetcher);
+  const { harness, cli } = host;
+  const model = {
+    id: "picker-row", model: "acme/model-v1", displayName: "Acme model", description: "", isDefault: false,
+    defaultReasoningEffort: "high",
+    supportedReasoningEfforts: [
+      { reasoningEffort: "high", description: "" }, { reasoningEffort: "xhigh", description: "" },
+      { reasoningEffort: "max", description: "" }, { reasoningEffort: "high", description: "" },
+    ],
+  };
+  harness.sdk.stub("providers.list", async () => [
+    { id: "default-provider", available: true }, { id: "acp-custom", available: true },
+    { id: "offline", available: false }, { id: "unsafe id", available: true },
+  ]);
+  harness.sdk.stub("providers.models", async ({ providerId }: { providerId: string }) => ({
+    models: providerId === "acp-custom" ? [model, model, { ...model, model: "invalid id" }] : [],
+  }));
+  await cli("config", "--provider", "default-provider", "--model", "default-model", "--reasoning-level", "low");
+  observed.disabledTargetIds = [];
+  observed.supportsRunOptions = true;
+  observed.referenceRunOptions = true;
+  await connect(host);
+  const start = fixture.commands.commands[0];
+  const options = { providerId: "acp-custom", model: "acme/model-v1", reasoningLevel: "xhigh", baseBranch: "release/next" };
+  observed.commands = [{ ...start, options }];
+  await cli("sync-now");
+
+  const { runOptions } = observed.syncs.at(-1)!;
+  assert.deepEqual(runOptions, {
+    supportsModel: true, supportsProviderId: true, supportsReasoningLevel: true, supportsBaseBranch: true,
+    models: [
+      { id: "default-model", providerId: "default-provider", defaultReasoningLevel: "low", reasoningLevels: ["low"] },
+      { id: "acme/model-v1", providerId: "acp-custom", name: "Acme model", reasoningLevels: ["high", "xhigh"], defaultReasoningLevel: "high" },
+    ],
+  });
+  assert.deepEqual(observed.policyChecks.at(-1)?.runOptions, runOptions);
+  const queriedProviders = harness.inspection.sdk.callsTo("providers.models").map(([query]) =>
+    (query as { providerId: string }).providerId);
+  assert.deepEqual(queriedProviders, ["default-provider", "acp-custom"]);
+  const [[spawn]] = harness.inspection.sdk.callsTo("threads.spawn") as [Parameters<Sdk["threads"]["spawn"]>];
+  assert.equal(spawn.providerId, options.providerId);
+  assert.equal(spawn.model, options.model);
+  assert.equal(spawn.reasoningLevel, options.reasoningLevel);
+  assert.deepEqual(spawn.environment, {
+    type: "host", hostId: "host_test", workspace: { type: "managed-worktree", baseBranch: { kind: "named", name: options.baseBranch } },
+  });
+  observed.commands = [{ ...start, options: { ...options, baseBranch: "release/other" } }];
+  assert.match((await host.run("sync-now")).stderr ?? "", /reused a command identity with different data/);
+  assert.equal(harness.inspection.sdk.callsTo("threads.spawn").length, 1);
+
+  observed.commands = [{ ...start, outboxId: "partial-start", idempotencyKey: "partial-option",
+    options: { providerId: "acp-custom", model: "acme/model-v1" } }];
+  await cli("sync-now");
+  const partial = harness.inspection.sdk.callsTo("threads.spawn").at(-1)?.[0] as Parameters<Sdk["threads"]["spawn"]>[0];
+  assert.equal(partial.reasoningLevel, "high");
+  observed.commands = [{ ...start, outboxId: "provider-start", idempotencyKey: "provider-option",
+    options: { providerId: "acp-custom" } }];
+  await cli("sync-now");
+  const providerOnly = harness.inspection.sdk.callsTo("threads.spawn").at(-1)?.[0] as Parameters<Sdk["threads"]["spawn"]>[0];
+  assert.equal(providerOnly.model, undefined);
+  assert.equal(providerOnly.reasoningLevel, undefined);
+});
+
+test("advertises capability flags when the public catalog is unavailable, and omits them for a strict legacy endpoint", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  const host = fake(t, fetcher);
+  host.harness.sdk.stub("providers.list", async () => { throw new Error("synthetic catalog failure"); });
+  await connect(host);
+  observed.strictLegacy = true;
+  await host.cli("sync-now");
+  assert.equal(observed.syncs.at(-1)?.runOptions, undefined);
+  assert.equal(host.harness.inspection.sdk.callsTo("providers.list").length, 0);
+  observed.forbidsRunOptions = true;
+  await host.cli("sync-now");
+  assert.equal(observed.syncs.at(-1)?.runOptions, undefined);
+  assert.equal(host.harness.inspection.sdk.callsTo("providers.list").length, 0);
+
+  observed.forbidsRunOptions = false;
+  observed.strictLegacy = false;
+  observed.legacyRunOptions = true;
+  observed.referenceRunOptions = true;
+  host.harness.sdk.stub("providers.list", async () => [{ id: "available", available: true }]);
+  await host.cli("sync-now");
+  assert.deepEqual(observed.syncs.at(-1)?.runOptions, { supportsReasoningLevel: true, supportsBaseBranch: true });
+  assert.equal(host.harness.inspection.sdk.callsTo("providers.list").length, 0);
+
+  observed.legacyRunOptions = false;
+  observed.strictLegacy = false;
+  observed.supportsRunOptions = true;
+  host.harness.sdk.stub("providers.list", async () => { throw new Error("synthetic catalog failure"); });
+  await host.cli("sync-now");
+  assert.deepEqual(observed.syncs.at(-1)?.runOptions, { supportsModel: true, supportsProviderId: true, supportsReasoningLevel: true, supportsBaseBranch: true });
+  assert.equal(host.harness.inspection.sdk.callsTo("providers.list").length, 1);
+});
+
+test("a malformed option is refused without abandoning other leased commands", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  const host = fake(t, fetcher);
+  observed.disabledTargetIds = [];
+  observed.supportsRunOptions = true;
+  await connect(host);
+  const start = fixture.commands.commands[0];
+  observed.commands = [
+    { ...start, options: { baseBranch: "-main" } },
+    { ...start, kind: "message", externalThreadId: "thr_existing", outboxId: "bad-message",
+      idempotencyKey: "bad-message", options: { model: "model" } },
+    { ...start, outboxId: "valid-start", idempotencyKey: "valid-start" },
+  ];
+  await host.cli("sync-now");
+  assert.equal(host.harness.inspection.sdk.callsTo("threads.send").length, 0);
+  assert.equal(host.harness.inspection.sdk.callsTo("threads.spawn").length, 1);
+  assert.equal(observed.reports.find(report => report.outboxId === "valid-start")?.status, "running");
+  const followUpRefusal = observed.reports.find(report => report.outboxId === "bad-message");
+  assert.equal(followUpRefusal?.externalThreadId, "thr_existing");
+  assert.equal(followUpRefusal?.status, "failed");
+  assert.match(String(followUpRefusal?.summary), /Run options apply only to coding starts/);
+  const existingThread = host.threads.get("thr_existing")!;
+  host.threads.set(existingThread.id, { ...existingThread, archivedAt: Date.now() });
+  observed.commands = [{ ...start, kind: "message", externalThreadId: "thr_existing",
+    outboxId: "bad-message-replay", idempotencyKey: "bad-message", options: { model: "model" } }];
+  await host.cli("sync-now");
+  assert.equal(observed.reports.find(report => report.outboxId === "bad-message-replay")?.status, "failed");
+  const refused = observed.reports.find(report => report.outboxId === start.outboxId);
+  assert.equal(refused?.status, "failed");
+  assert.match(String(refused?.summary), /invalid coding base branch/);
+});
+
+test("a known unavailable configured provider is excluded from advertised models", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  const host = fake(t, fetcher);
+  host.harness.sdk.stub("providers.list", async () => [{ id: "offline", available: false }]);
+  await host.cli("config", "--provider", "offline", "--model", "offline-model");
+  observed.supportsRunOptions = true;
+  await connect(host);
+  await host.cli("sync-now");
+  assert.deepEqual(observed.syncs.at(-1)?.runOptions, { supportsModel: true, supportsProviderId: true, supportsReasoningLevel: true, supportsBaseBranch: true });
+  assert.equal(host.harness.inspection.sdk.callsTo("providers.models").length, 0);
+});
+
+test("an uninvoked pre-options claim records the first replay's options", async t => {
+  const { fetcher } = await contextMock(t);
+  const host = fake(t, fetcher);
+  const journal = new Journal(host.storage);
+  const start = fixture.commands.commands[0];
+  const { claim } = journal.claim("scope", start, null);
+  host.storage.database().prepare("UPDATE claims SET optionsSignature = NULL WHERE id = ?").run(claim.id);
+  const options = { model: "new-model", baseBranch: "main" };
+  const replay = journal.claim("scope", { ...start, options }, null);
+  assert.equal(replay.first, false);
+  assert.equal(replay.claim.id, claim.id);
+  assert.equal(replay.claim.threadId, null);
+  assert.throws(() => journal.claim("scope", { ...start, options: { ...options, model: "different" } }, null),
+    /reused a command identity with different data/);
+});
+
+test("replayed options cannot be attached to an already-started legacy thread", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  const host = fake(t, fetcher);
+  observed.disabledTargetIds = [];
+  await connect(host);
+  const start = fixture.commands.commands[0];
+  observed.commands = [start];
+  await host.cli("sync-now");
+  host.storage.database().prepare("UPDATE claims SET optionsSignature = NULL WHERE threadId = ?").run("thr_new");
+
+  const options = { model: "other-model", baseBranch: "release/next" };
+  const reportCount = observed.reports.length;
+  observed.commands = [{ ...start, options }];
+  assert.match((await host.run("sync-now")).stderr ?? "", /already handled this start without recording run options/);
+  assert.equal(observed.reports.length, reportCount);
+
+  // Recreate an undelivered acknowledgement left by the earlier plugin.
+  host.storage.database().prepare("UPDATE reports SET payload = ? WHERE key = ?")
+    .run(JSON.stringify({ contractVersion: 1, outboxId: start.outboxId, taskId: start.taskId,
+      externalThreadId: "thr_new", status: "running" }), `ack:${start.outboxId}`);
+  observed.commands = [{ ...start, options }];
+  await host.cli("sync-now");
+  assert.equal(observed.reports.at(-1)?.status, "failed");
+  assert.equal(observed.reports.at(-1)?.outboxId, start.outboxId);
+
+  observed.commands = [{ ...start, outboxId: "legacy-start-with-options", options }];
+  await host.cli("sync-now");
+  assert.equal(host.harness.inspection.sdk.callsTo("threads.spawn").length, 1);
+  const refused = observed.reports.find(report => report.outboxId === "legacy-start-with-options");
+  assert.equal(refused?.status, "failed");
+  assert.equal(refused?.externalThreadId, "thr_new");
+  assert.match(String(refused?.summary), /already handled this start without recording run options/);
+  observed.commands = [{ ...start, outboxId: "legacy-start-with-options", idempotencyKey: "conflicting-operation",
+    text: "A different task brief", options: { model: "other-model" } }];
+  assert.match((await host.run("sync-now")).stderr ?? "", /reused a command identity with different data/);
+  assert.equal(host.harness.inspection.sdk.callsTo("threads.spawn").length, 1);
+  assert.equal(host.storage.database().prepare("SELECT optionsSignature FROM claims WHERE threadId = ?").pluck().get("thr_new"), null);
+});
+
+test("a base branch requires a Git checkout and fails before spawning", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  const host = fake(t, fetcher);
+  host.harness.sdk.stub("projects.branches", () => ({ defaultWorktreeBaseBranch: null }));
+  observed.supportsRunOptions = true;
+  await connect(host);
+  observed.commands = [{ ...fixture.commands.commands[0], options: { baseBranch: "release/next" } }];
+  await host.cli("sync-now");
+  assert.equal(host.harness.inspection.sdk.callsTo("threads.spawn").length, 0);
+  assert.equal(observed.reports.at(-1)?.status, "failed");
+  assert.match(String(observed.reports.at(-1)?.summary), /Git checkout is required/);
 });
 
 test("claims start, deduplicates both IDs, delivers follow-up, and reports thread lifecycle", async t => {
@@ -1460,7 +1691,7 @@ test("associates an already-running follow-up with its completed claim when upgr
   const { bb, harness } = createFakePluginHost();
   t.after(() => harness.lifecycle.dispose());
   const storage = bb.storage;
-  const old = new Journal({
+  new Journal({
     ...storage,
     database: () => storage.database(),
     migrate: (database, migrations) => storage.migrate(database, migrations.slice(0, 7)),
@@ -1468,15 +1699,19 @@ test("associates an already-running follow-up with its completed claim when upgr
   const start = fixture.commands.commands[0];
   const scope = "scope";
   const threadId = "thr_existing";
-  const { claim } = old.claim(scope, { ...start, kind: "message", externalThreadId: threadId }, 41);
   const db = storage.database();
-  db.prepare("UPDATE claims SET threadId = ?, status = 'running' WHERE id = ?").run(threadId, claim.id);
+  const signature = fingerprint("message", start.taskId, start.targetId, start.text, start.workUrl, start.authorName, threadId);
+  const claimId = Number(db.prepare(
+    "INSERT INTO claims (scope, signature, baseline, threadId, status) VALUES (?, ?, ?, ?, 'running')",
+  ).run(scope, signature, 41, threadId).lastInsertRowid);
+  db.prepare("INSERT INTO claim_keys (scope, key, claimId) VALUES (?, ?, ?)")
+    .run(scope, `outbox:${start.outboxId}`, claimId);
   db.prepare("INSERT INTO tracking (scope, threadId, taskId, status) VALUES (?, ?, ?, ?)")
     .run(scope, threadId, start.taskId, "running");
   db.prepare("INSERT INTO tracking (scope, threadId, taskId, status) VALUES (?, ?, ?, ?)")
     .run(scope, "thr_terminal", "terminal-task", "done");
   const upgraded = new Journal(storage);
-  assert.equal(upgraded.tracked(scope, threadId)?.followUpClaimId, claim.id);
+  assert.equal(upgraded.tracked(scope, threadId)?.followUpClaimId, claimId);
   assert.equal(upgraded.tracked(scope, threadId)?.followUpBaseline, 41);
   assert.equal(upgraded.tracked(scope, threadId)?.commandId, start.outboxId);
   assert.deepEqual(upgraded.recoverableThreads(scope).map(row => row.threadId), [threadId]);
