@@ -2191,7 +2191,9 @@ test("runs the Context brief after reloading with only an unadmitted BB row", as
     return active;
   });
   await cli("sync-now");
-  assert.deepEqual(queuedBriefs.map(brief => brief.split("\n").at(-1)), ["Update the parser."]);
+  assert.deepEqual(queuedBriefs.map(brief => brief.split("\n").slice(-3)), [
+    ["Update the parser.", "", "End your final reply with what you checked, where, and what you did not check."],
+  ]);
   assert.ok(threads.get(pending.id)?.archivedAt);
   assert.equal(restarted.inspection.sdk.callsTo("threads.spawn").length, 1);
   assert.deepEqual(observed.reports[0], fixture.report);
@@ -2738,6 +2740,108 @@ for (const refusal of ["runner_report_unavailable", "runner_access_withdrawn", "
     assert.equal(observed.posts.at(-1)?.summary, "Filesystem is read-only.");
   });
 }
+
+test("preserves summary and closing verification section alongside a PR link", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  const { harness, cli, finish, threads, finishTurn } = fake(t, fetcher);
+  await connect({ cli, finish });
+  observed.commands = fixture.commands.commands;
+  await cli("sync-now");
+  const thread = threads.get("thr_new")!;
+  const prUrl = "https://github.com/example/test/pull/7447";
+  const report = `### Outcome\nFixed in ${prUrl}.\n\n${"details ".repeat(1400)}\n\n### Staging verification\nWalked push delivery (HTTP 201). Not walked: mobile phone display.\nReady for review on staging.`;
+  assert.ok(report.length > 7500);
+  finishTurn(thread.id, "start", report);
+  await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: report });
+  const posted = observed.posts.at(-1);
+  const summary = String(posted?.summary ?? "");
+  assert.equal(posted?.status, "pr_opened");
+  assert.equal(posted?.prUrl, prUrl);
+  assert.ok(summary.length > 0 && summary.length <= 7500);
+  assert.ok(summary.includes("### Outcome"));
+  assert.ok(summary.includes("Walked push delivery (HTTP 201)"));
+  assert.ok(summary.includes("Ready for review on staging."));
+});
+
+test("reports automated post-done and pr_opened continuations while still ignoring private user turns", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  const { harness, cli, finish, threads, records, finishTurn } = fake(t, fetcher);
+  await connect({ cli, finish });
+  const start = fixture.commands.commands[0];
+  observed.commands = [start];
+  await cli("sync-now");
+  const thread = threads.get("thr_new")!;
+  const idle = { ...thread, status: "idle" as const };
+  threads.set(thread.id, idle);
+  const emit = harness.behavior.emitThreadEvent;
+  const pushTurnStart = (initiator: "user" | "system" | "agent") => {
+    const seq = (records.at(-1)?.seq ?? 0) + 1;
+    records.push({
+      id: `ev-${seq}`, threadId: thread.id, seq, createdAt: Date.now(), scope: { kind: "thread" }, type: "client/turn/start",
+      data: { direction: "outbound", initiator, source: "tell", request: { method: "turn/start", params: {} } },
+    });
+  };
+  finishTurn(thread.id, "start", "Opened https://github.com/example/test/pull/7447");
+  await emit("thread.idle", { thread: idle, lastAssistantText: "Opened https://github.com/example/test/pull/7447" });
+  assert.equal(observed.posts.at(-1)?.status, "pr_opened");
+
+  // Automated continuation while PR is open reports the new verification summary.
+  pushTurnStart("agent");
+  finishTurn(thread.id, "pr-walk", "Checks green while PR is open.");
+  await emit("thread.idle", { thread: idle, lastAssistantText: "Checks green while PR is open." });
+  assert.equal(observed.posts.at(-1)?.status, "pr_opened");
+  assert.equal(observed.posts.at(-1)?.summary, "Checks green while PR is open.");
+
+  // Transition to done via merged PR.
+  pushTurnStart("system");
+  finishTurn(thread.id, "merge-turn", "Merged https://github.com/example/test/pull/7447");
+  await emit("thread.idle", { thread: idle, lastAssistantText: "Merged https://github.com/example/test/pull/7447" });
+  assert.equal(observed.posts.at(-1)?.status, "done");
+  assert.equal(observed.posts.at(-1)?.prState, "merged");
+
+  // Private user-initiated BB turn after done must NOT be forwarded.
+  const afterDoneCount = observed.posts.length;
+  pushTurnStart("user");
+  finishTurn(thread.id, "user-turn", "Private human BB side chat.");
+  await emit("thread.idle", { thread: idle, lastAssistantText: "Private human BB side chat." });
+  assert.equal(observed.posts.length, afterDoneCount);
+
+  // Automated system/agent continuation (e.g. post-merge staging walk) MUST be reported as a done addendum.
+  pushTurnStart("system");
+  finishTurn(thread.id, "walk-turn", "Post-merge staging walk passed with zero residue.");
+  await emit("thread.idle", { thread: idle, lastAssistantText: "Post-merge staging walk passed with zero residue." });
+  assert.equal(observed.posts.length, afterDoneCount + 1);
+  assert.equal(observed.posts.at(-1)?.status, "done");
+  assert.equal(observed.posts.at(-1)?.summary, "Post-merge staging walk passed with zero residue.");
+});
+
+test("keeps task idle while background agents are active and retries legacy 4000-char servers cleanly", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  observed.disabledTargetIds = [];
+  const { harness, cli, finish, threads, finishTurn } = fake(t, fetcher);
+  await connect({ cli, finish });
+  observed.commands = fixture.commands.commands;
+  await cli("sync-now");
+  const thread = threads.get("thr_new")!;
+  const waiting = { ...thread, status: "idle" as const, activeBackgroundAgentCount: 1 };
+  threads.set(thread.id, waiting);
+  finishTurn(thread.id, "start", "Waiting on child verification lane.");
+  await harness.behavior.emitThreadEvent("thread.idle", { thread: waiting, lastAssistantText: "Waiting on child verification lane." });
+  assert.equal(observed.posts.at(-1)?.status, "idle");
+
+  // Once background agents finish, report completes; if an older server rejects >4000 chars, retry bounded at 4000.
+  const longText = `START_${"a".repeat(3000)}_${"b".repeat(3000)}_VERIFIED_TAIL`;
+  const ready = { ...thread, status: "idle" as const, activeBackgroundAgentCount: 0 };
+  threads.set(thread.id, ready);
+  observed.reportRefusal = fixture.refusals.invalid;
+  finishTurn(thread.id, "final", longText);
+  await harness.behavior.emitThreadEvent("thread.idle", { thread: ready, lastAssistantText: longText });
+  const retriedSummary = String(observed.posts.at(-1)?.summary ?? "");
+  assert.equal(observed.posts.at(-1)?.status, "done");
+  assert.ok(retriedSummary.length > 0 && retriedSummary.length <= 4000);
+  assert.ok(retriedSummary.startsWith("START_"));
+  assert.ok(retriedSummary.endsWith("_VERIFIED_TAIL"));
+});
 
 test("uses only the public BB plugin SDK", () => {
   const packageRoot = new URL("..", import.meta.url).pathname;

@@ -1,6 +1,8 @@
 import { z } from "zod";
 
 export const CODING_AGENT_CONTRACT_VERSION = 1;
+export const SUMMARY_LIMIT = 7500;
+export const LEGACY_SUMMARY_LIMIT = 4000;
 const version = z.literal(CODING_AGENT_CONTRACT_VERSION);
 const bounded = (limit: number) => z.string().max(limit).trim().min(1);
 const id = bounded(256);
@@ -132,7 +134,7 @@ export const reportInput = z.strictObject({
   externalThreadId: id.optional(),
   externalThreadUrl: httpsUrl.optional(),
   status: z.enum(["queued", "running", "idle", "waiting_for_input", "pr_opened", "done", "failed", "cancelled"]),
-  summary: bounded(4000).optional(),
+  summary: bounded(SUMMARY_LIMIT).optional(),
   question: bounded(2000).optional(),
   prUrl: httpsUrl.optional(),
   prState: z.enum(["open", "draft", "merged", "closed"]).optional(),

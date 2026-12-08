@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { httpsUrl, type OpenThread, type Report } from "./protocol.ts";
+import { httpsUrl, SUMMARY_LIMIT, type OpenThread, type Report } from "./protocol.ts";
+
+const SUMMARY_TRUNCATION_MARKER = "\n\n[… earlier detail omitted …]\n\n";
 
 type Sdk = BbPluginApi["sdk"];
 type Project = Awaited<ReturnType<Sdk["projects"]["list"]>>[number];
@@ -24,8 +26,25 @@ export function bounded(text: string, limit: number): string {
   return text.trim().slice(0, limit).replace(/[\uD800-\uDBFF]$/u, "");
 }
 
+/** Keep both opening context and closing verification details when a report exceeds the wire limit. */
+export function boundSummary(text: string, limit = SUMMARY_LIMIT): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= limit) return trimmed;
+  if (limit <= SUMMARY_TRUNCATION_MARKER.length + 2) return bounded(trimmed, limit);
+  const budget = limit - SUMMARY_TRUNCATION_MARKER.length;
+  const headLength = Math.floor(budget * 0.4);
+  const tailLength = budget - headLength;
+  const head = trimmed.slice(0, headLength).replace(/[\uD800-\uDBFF]$/u, "").trimEnd();
+  const tail = trimmed.slice(trimmed.length - tailLength).replace(/^[\uDC00-\uDFFF]/u, "").trimStart();
+  return `${head}${SUMMARY_TRUNCATION_MARKER}${tail}`;
+}
+
 export function isObservingTaskStatus(status: Report["status"]): boolean {
   return status === "running" || status === "idle" || status === "waiting_for_input" || status === "pr_opened";
+}
+
+export function isAutomatedContinuationInitiator(initiator: string | undefined): boolean {
+  return initiator === "agent" || initiator === "system";
 }
 
 export function idleProgress(lastAssistantText: string | null, completed = false): Progress {
@@ -39,10 +58,11 @@ export function idleProgress(lastAssistantText: string | null, completed = false
     const directReference = ["", "the pr", "the pr:"].includes(object);
     const prState = directReference && action === "merged" ? "merged"
       : directReference && action === "closed" ? "closed" : "open";
-    return { status: "pr_opened", prUrl, prState };
+    const summary = text === prUrl ? undefined : boundSummary(text, SUMMARY_LIMIT);
+    return summary ? { status: "pr_opened", prUrl, prState, summary } : { status: "pr_opened", prUrl, prState };
   }
   const status = completed ? "done" : "idle";
-  return text ? { status, summary: bounded(text, 4000) } : { status };
+  return text ? { status, summary: boundSummary(text, SUMMARY_LIMIT) } : { status };
 }
 
 export function openStatus(thread: Pick<Thread, "status"> & { hasPendingInteraction: boolean }): OpenThread["status"] {

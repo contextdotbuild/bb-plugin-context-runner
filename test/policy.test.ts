@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { bounded, fingerprint, idleProgress, isObservingTaskStatus, openStatus, projectTargets, repoAllowlist, threadUrl } from "../src/policy.ts";
+import { bounded, boundSummary, fingerprint, idleProgress, isAutomatedContinuationInitiator, isObservingTaskStatus, openStatus, projectTargets, repoAllowlist, threadUrl } from "../src/policy.ts";
+import { SUMMARY_LIMIT } from "../src/protocol.ts";
 
 test("observes running or idle tasks, pending input and opened pull requests", () => {
   for (const status of ["running", "idle", "waiting_for_input", "pr_opened"] as const) assert.equal(isObservingTaskStatus(status), true);
@@ -30,22 +31,35 @@ test("bounds summaries without splitting a surrogate pair", () => {
   assert.deepEqual(idleProgress(null), { status: "idle" });
   assert.deepEqual(idleProgress(null, true), { status: "done" });
   assert.deepEqual(idleProgress(" Finished. ", true), { status: "done", summary: "Finished." });
-  assert.deepEqual(idleProgress("x".repeat(4001)), { status: "idle", summary: "x".repeat(4000) });
+  assert.equal(idleProgress("x".repeat(SUMMARY_LIMIT)).summary, "x".repeat(SUMMARY_LIMIT));
+  const longReport = `HEAD_START_${"a".repeat(5000)}_MID_${"b".repeat(5000)}_STAGING_WALK_PASSED`;
+  const boundedLong = boundSummary(longReport, SUMMARY_LIMIT);
+  assert.ok(boundedLong.length <= SUMMARY_LIMIT);
+  assert.ok(boundedLong.startsWith("HEAD_START_"));
+  assert.ok(boundedLong.includes("[… earlier detail omitted …]"));
+  assert.ok(boundedLong.endsWith("_STAGING_WALK_PASSED"));
+  const emojiCut = boundSummary(`${"a".repeat(30)}😀${"b".repeat(120)}😀${"c".repeat(30)}`, 100);
+  assert.ok(emojiCut.length <= 100);
+  assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(emojiCut));
   assert.deepEqual(idleProgress("Progress\n  Shall I proceed? "), { status: "idle", summary: "Progress\n  Shall I proceed?" });
   assert.deepEqual(idleProgress("q".repeat(2001) + "?"), { status: "idle", summary: "q".repeat(2001) + "?" });
   const prUrl = "https://github.com/owner-org/repo.with_underscore/pull/123";
-  assert.deepEqual(idleProgress(`Opened [the PR](${prUrl}).`), { status: "pr_opened", prUrl, prState: "open" });
+  assert.deepEqual(idleProgress(`Opened [the PR](${prUrl}).`), { status: "pr_opened", prUrl, prState: "open", summary: `Opened [the PR](${prUrl}).` });
   assert.deepEqual(idleProgress(prUrl), { status: "pr_opened", prUrl, prState: "open" });
-  assert.deepEqual(idleProgress(`MERGED\n${prUrl}`), { status: "pr_opened", prUrl, prState: "merged" });
-  assert.deepEqual(idleProgress(`The tests closed successfully on ${prUrl}`), { status: "pr_opened", prUrl, prState: "open" });
-  assert.deepEqual(idleProgress(`I   merged ${prUrl}`), { status: "pr_opened", prUrl, prState: "merged" });
-  assert.deepEqual(idleProgress(`I merged the PR: ${prUrl}`), { status: "pr_opened", prUrl, prState: "merged" });
-  assert.deepEqual(idleProgress(`Closed the PR ${prUrl}`), { status: "pr_opened", prUrl, prState: "closed" });
-  assert.deepEqual(idleProgress(`I opened ${prUrl}`), { status: "pr_opened", prUrl, prState: "open" });
-  assert.deepEqual(idleProgress(`I closed ${prUrl}`), { status: "pr_opened", prUrl, prState: "closed" });
-  assert.deepEqual(idleProgress(`I closed the editor after opening ${prUrl}`), { status: "pr_opened", prUrl, prState: "open" });
-  assert.deepEqual(idleProgress(`Closed ${prUrl}`), { status: "pr_opened", prUrl, prState: "closed" });
-  assert.deepEqual(idleProgress(`Opened ${prUrl}.\nWho should review it?`), { status: "pr_opened", prUrl, prState: "open" });
+  assert.deepEqual(idleProgress(`MERGED\n${prUrl}`), { status: "pr_opened", prUrl, prState: "merged", summary: `MERGED\n${prUrl}` });
+  assert.deepEqual(idleProgress(`The tests closed successfully on ${prUrl}`), { status: "pr_opened", prUrl, prState: "open", summary: `The tests closed successfully on ${prUrl}` });
+  assert.deepEqual(idleProgress(`I   merged ${prUrl}`), { status: "pr_opened", prUrl, prState: "merged", summary: `I   merged ${prUrl}` });
+  assert.deepEqual(idleProgress(`I merged the PR: ${prUrl}`), { status: "pr_opened", prUrl, prState: "merged", summary: `I merged the PR: ${prUrl}` });
+  assert.deepEqual(idleProgress(`Closed the PR ${prUrl}`), { status: "pr_opened", prUrl, prState: "closed", summary: `Closed the PR ${prUrl}` });
+  assert.deepEqual(idleProgress(`I opened ${prUrl}`), { status: "pr_opened", prUrl, prState: "open", summary: `I opened ${prUrl}` });
+  assert.deepEqual(idleProgress(`I closed ${prUrl}`), { status: "pr_opened", prUrl, prState: "closed", summary: `I closed ${prUrl}` });
+  assert.deepEqual(idleProgress(`I closed the editor after opening ${prUrl}`), { status: "pr_opened", prUrl, prState: "open", summary: `I closed the editor after opening ${prUrl}` });
+  assert.deepEqual(idleProgress(`Closed ${prUrl}`), { status: "pr_opened", prUrl, prState: "closed", summary: `Closed ${prUrl}` });
+  assert.deepEqual(idleProgress(`Opened ${prUrl}.\nWho should review it?`), { status: "pr_opened", prUrl, prState: "open", summary: `Opened ${prUrl}.\nWho should review it?` });
+  assert.equal(isAutomatedContinuationInitiator("system"), true);
+  assert.equal(isAutomatedContinuationInitiator("agent"), true);
+  assert.equal(isAutomatedContinuationInitiator("user"), false);
+  assert.equal(isAutomatedContinuationInitiator(undefined), false);
   for (const invalid of [prUrl + "x", prUrl.replace("123", "0"), prUrl.replace("github.com", "github.com.example.test")]) {
     assert.equal(idleProgress(invalid).status, "idle");
   }
