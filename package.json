@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-context-runner",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Run Context-approved coding tasks in BB and see thread progress and GitHub pull requests in Context.",
   "license": "MIT",
   "repository": "https://github.com/contextdotbuild/bb-plugin-context-runner",
