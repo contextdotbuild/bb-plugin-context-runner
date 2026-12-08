@@ -8,7 +8,7 @@ import {
   beginAuthorization, exchange, isTimeout, loadBrowserAttempt, loadConnection, loopbackCallback, matchesBrowserState, revoke, runnerEndpoint,
   RunnerError, type Authorization, type Connection, type Fetch,
 } from "./oauth.ts";
-import { bounded, boundSummary, fingerprint, idleProgress, isAutomatedContinuationInitiator, isObservingTaskStatus, openStatus, parsePrReference, projectTargets, repoAllowlist, resolvePullRequestState, threadUrl, type Progress, type Thread } from "./policy.ts";
+import { appendReplyGuidance, bounded, boundSummary, fingerprint, idleProgress, isAutomatedContinuationInitiator, isObservingTaskStatus, openStatus, parsePrReference, projectTargets, repoAllowlist, resolvePullRequestState, threadUrl, type Progress, type Thread } from "./policy.ts";
 import {
   CODING_AGENT_CONTRACT_VERSION as version, extendedThreadLimit, httpsUrl, LEGACY_SUMMARY_LIMIT, legacyThreadLimit,
   reasoningLevelOption, runOptionId, runOptionModelLimit, runOptionNameLimit, SUMMARY_LIMIT,
@@ -17,7 +17,7 @@ import {
 import { hostContract, type RunnerStatus, type StartConnect } from "./rpc.ts";
 import { Secrets } from "./secrets.ts";
 
-const CLOSING_CHECK_PROMPT = "End your final reply with what you checked, where, and what you did not check.";
+const offPageArchiveSweepMs = 10 * 60_000;
 
 const bbRefusals = new Map([
   ["provider_not_found", "BB could not find the configured provider. Check the runner provider in config."],
@@ -135,6 +135,9 @@ export class Runner {
   private modelAdvertisement?: { config: string; expiresAt: number; models: RunOptions["models"] };
   private readonly pullRequestLookups = new Map<string, { checkedAt: number; result: PullRequestLookup }>();
   private readonly pendingDoneThreads = new Set<string>();
+  private lastOpenThreadIds?: Set<string>;
+  private offPageIdleCursor = "";
+  private lastOffPageArchiveSweepAt = 0;
   private targetCount = 0;
   private wake = new AbortController();
 
@@ -232,6 +235,9 @@ export class Runner {
   private async attach(credentials: Connection) {
     this.lastSync = this.lastError = this.reconciledInventory = this.reportError = this.reportRefusal = undefined;
     this.pendingDoneThreads.clear();
+    this.lastOpenThreadIds = undefined;
+    this.offPageIdleCursor = "";
+    this.lastOffPageArchiveSweepAt = 0;
     this.targetCount = 0;
     const client = new McpClient(this.fetcher, credentials, async updated => {
       if (await this.secrets.read(credentialsFile) !== this.storedCredentials) {
@@ -266,6 +272,9 @@ export class Runner {
       if (wasConnected) {
         this.lastSync = this.lastError = this.reconciledInventory = this.reportError = this.reportRefusal = undefined;
         this.pendingDoneThreads.clear();
+        this.lastOpenThreadIds = undefined;
+        this.offPageIdleCursor = "";
+        this.lastOffPageArchiveSweepAt = 0;
         this.targetCount = 0;
       }
     }
@@ -404,6 +413,10 @@ export class Runner {
       this.connectionStop = new AbortController();
       if (active) await this.bb.storage.kv.delete(this.statusKey(active.credentials));
       this.lastSync = this.lastError = this.reconciledInventory = this.reportError = this.reportRefusal = undefined;
+      this.pendingDoneThreads.clear();
+      this.lastOpenThreadIds = undefined;
+      this.offPageIdleCursor = "";
+      this.lastOffPageArchiveSweepAt = 0;
       this.targetCount = 0;
       this.wakeService();
       if (!active) {
@@ -665,7 +678,7 @@ export class Runner {
         } }
         : { type: "project-default" },
       title: command.title,
-      prompt: `${command.title ? `Context task: ${command.title}\n` : ""}Context Huddle: ${command.workUrl}\nRequested by: ${command.authorName}\n\n${command.text}\n\n${CLOSING_CHECK_PROMPT}`,
+      prompt: `${command.title ? `Context task: ${command.title}\n` : ""}Context Huddle: ${command.workUrl}\nRequested by: ${command.authorName}\n\n${appendReplyGuidance(command.text)}`,
       providerId,
       model: selectedModel,
       reasoningLevel: command.options?.reasoningLevel || inheritedReasoning,
@@ -732,7 +745,8 @@ export class Runner {
       const sameTask = tracked?.taskId === command.taskId;
       const wasOffered = advertised.has(command.externalThreadId) ||
         this.journal.wasInDirectory(scope, command.externalThreadId, target.id);
-      if (!sameTask && tracked && active.extendedSync && tracked.status !== "pr_opened" && isObservingTaskStatus(tracked.status)) {
+      const stillNeedsThread = tracked && (tracked.status === "running" || tracked.status === "waiting_for_input");
+      if (!sameTask && stillNeedsThread && active.extendedSync) {
         throw new RunnerError("A Context command from another conversation still needs this BB thread.");
       }
       if (!sameTask && (command.kind === "cancel" || !wasOffered || (tracked && !active.extendedSync))) {
@@ -741,6 +755,42 @@ export class Runner {
       existing = await this.bb.sdk.threads.get({ threadId: command.externalThreadId, signal });
       if (existing.projectId !== target.id || existing.archivedAt !== null || existing.deletedAt !== null || existing.visibility !== "visible") {
         throw new RunnerError("Context requested a BB thread outside the advertised project.");
+      }
+      if (!sameTask && tracked && active.extendedSync && tracked.status === "idle" && tracked.idleSeq === 0 &&
+          (existing.status !== "error" || (existing.activeBackgroundAgentCount ?? 0) > 0 || await this.threadOutputAllowed(existing.id, signal))) {
+        throw new RunnerError("A Context command from another conversation still needs this BB thread.");
+      }
+      if (!sameTask && tracked && active.extendedSync && (tracked.status === "idle" || tracked.status === "pr_opened") &&
+          ((existing.status !== "idle" && existing.status !== "error") || (existing.activeBackgroundAgentCount ?? 0) > 0)) {
+        throw new RunnerError("A Context command from another conversation still needs this BB thread.");
+      }
+      if (!sameTask && tracked && active.extendedSync &&
+          ((tracked.status === "idle" && tracked.idleSeq > 0) || tracked.status === "pr_opened") &&
+          tracked.followUpClaimId === null) {
+        if (existing.status === "idle") {
+          let forwardedInteraction = false;
+          if (tracked.status === "idle") {
+            const [summary] = await this.bb.sdk.threads.list({ threadIds: [existing.id], archived: false, signal });
+            if (summary?.hasPendingInteraction) {
+              const interactions = await this.bb.sdk.threads.interactions.list({ threadId: existing.id, signal });
+              for (const interaction of interactions.filter(row => row.status === "pending")) {
+                if (await this.interactionAllowed(existing.id, tracked, interaction, signal)) {
+                  if (await this.interaction(existing, interaction)) forwardedInteraction = true;
+                }
+              }
+            }
+          }
+          if (!forwardedInteraction) {
+            await this.reconcileAutomatedContinuations(scope, existing, tracked, signal);
+          }
+        } else if (existing.status === "error" && tracked.status === "idle") {
+          await this.failure(existing, tracked);
+        }
+        const refreshed = this.journal.tracked(scope, existing.id, tracked.taskId);
+        if (this.pendingDoneThreads.has(existing.id) ||
+            (refreshed && (refreshed.status === "running" || refreshed.status === "waiting_for_input"))) {
+          throw new RunnerError("A Context command from another conversation still needs this BB thread.");
+        }
       }
     }
 
@@ -822,6 +872,7 @@ export class Runner {
     if (completed) this.journal.enqueue(scope, `ack:${command.outboxId}`, report, target.id);
     else this.journal.complete(claim, target.id, report, command.kind === "message" ? fingerprint(command.text) : null, !active.extendedSync);
     await this.flush(active, scope, targets, signal);
+    return externalThreadId;
   }
 
   private refuseLegacyReplays(
@@ -856,10 +907,13 @@ export class Runner {
     for (;;) {
       const page = this.journal.pending(scope, after);
       if (!page.length) break;
-      for (const { id, projectId: reportedProjectId, legacyCommand, report } of page) {
+      for (const { id, projectId: reportedProjectId, legacyCommand, legacyStatus, trackingTurn, trackingIdleSeq, report } of page) {
         after = id;
         signal.throwIfAborted();
-        if (!active.extendedSync && (report.status === "idle" || (!report.externalThreadId && !active.acceptsRunOptions))) continue;
+        if (!active.extendedSync && ((report.status === "idle" && !legacyStatus) || (!report.externalThreadId && !active.acceptsRunOptions))) continue;
+        const deliveryReport = !active.extendedSync && report.status === "idle" && legacyStatus
+          ? { ...report, status: legacyStatus }
+          : report;
         const tracked = report.externalThreadId ? this.journal.tracked(scope, report.externalThreadId, report.taskId) : undefined;
         let projectId = reportedProjectId ?? tracked?.projectId;
         if (tracked && !projectId) {
@@ -872,8 +926,20 @@ export class Runner {
         const deliveryKey = report.externalThreadId ?? report.outboxId!;
         if (blockedThreads.has(deliveryKey)) continue;
         try {
-          await this.sendReport(active, report, tracked?.commandId, Boolean(legacyCommand), signal);
-          this.journal.confirm(id);
+          await this.sendReport(active, deliveryReport, tracked?.commandId, Boolean(legacyCommand), signal);
+          const legacyDone = (deliveryReport.status === "done" || deliveryReport.status === "idle") &&
+            report.externalThreadId && report.taskId
+            ? {
+              scope,
+              threadId: report.externalThreadId,
+              taskId: report.taskId,
+              trackingTurn,
+              trackingIdleSeq,
+              outboxId: report.outboxId,
+              sent: deliveryReport.status === "done",
+            }
+            : undefined;
+          this.journal.confirm(id, legacyDone);
         } catch (error) {
           if (error instanceof RunnerError && error.definitive) {
             this.journal.confirm(id);
@@ -918,13 +984,16 @@ export class Runner {
     observation: string,
     extraObservation?: string,
     taskId?: string,
-    cursor?: { idleSeq?: number; prSeq?: number },
+    cursor?: { idleSeq?: number; prSeq?: number; waitingBackground?: boolean },
+    legacyStatus?: Report["status"],
   ): Promise<boolean> {
     await this.restoreConnection();
     const active = this.connection;
     if (!active?.scope) return false;
     const tracked = this.journal.tracked(active.scope, thread.id, taskId);
-    if (!tracked || (!isObservingTaskStatus(tracked.status) && !(tracked.status === "done" && progress.status === "done"))) return false;
+    const legacyDoneUpgrade = tracked?.status === "done" && !tracked.prUrl &&
+      (progress.status === "idle" || progress.status === "running" || progress.status === "pr_opened");
+    if (!tracked || (!isObservingTaskStatus(tracked.status) && !(tracked.status === "done" && progress.status === "done") && !legacyDoneUpgrade)) return false;
     const signal = AbortSignal.any([this.stop.signal, this.connectionStop.signal]);
     const settings = await this.readConfig("require");
     const projects = await this.targets(settings.allowedRepos, signal);
@@ -944,11 +1013,12 @@ export class Runner {
     const key = fingerprint(thread.id, tracked.taskId, observation);
     const extraKey = extraObservation && fingerprint(thread.id, tracked.taskId, extraObservation);
     const base = settings.baseUrl || this.bb.server.experimental_appUrl;
+    const effectiveLegacyStatus = legacyStatus ?? (progress.status === "idle" && !active.extendedSync ? "running" : null);
     this.journal.observe(active.scope, key, {
       contractVersion: version,
       taskId: tracked.taskId, externalThreadId: thread.id, externalThreadUrl: threadUrl(base, thread.id),
       ...(tracked.commandId ? { outboxId: tracked.commandId } : {}), ...progress,
-    }, Boolean(tracked.legacyCommand), extraKey, progress.status === "idle" && !active.extendedSync ? "running" : progress.status, cursor);
+    }, Boolean(tracked.legacyCommand), extraKey, progress.status, cursor, effectiveLegacyStatus);
     await this.flush(active, active.scope, targets, signal);
     return true;
   }
@@ -974,11 +1044,11 @@ export class Runner {
     }
   }
 
-  private async hasQueuedFollowUp(thread: Thread, signal: AbortSignal) {
+  private async hasQueuedFollowUp(thread: Thread, signal: AbortSignal, reference?: string) {
     try {
       const queued = await this.bb.sdk.threads.queuedMessages.list({ threadId: thread.id, signal });
       return queued.some(message => message.originPluginId === this.bb.pluginId && message.content.some(item =>
-        item.type === "text" && /^Context follow-up reference: [0-9a-f]{16}$/.test(item.text)));
+        item.type === "text" && (reference ? item.text === reference : /^Context follow-up reference: [0-9a-f]{16}$/.test(item.text))));
     } catch (error) {
       if ((error as { code?: string } | null)?.code === "thread_not_found") {
         await this.observe(thread, { status: "failed", summary: "The coding thread is no longer available in BB." }, "thread-removed");
@@ -1009,9 +1079,9 @@ export class Runner {
 
   private async observeFollowUp(
     thread: Thread, tracked: Tracking, event?: { requestId: string; category?: string } | { interaction: Interaction },
-  ) {
+  ): Promise<boolean> {
     const { followUpClaimId, followUpBaseline, followUpTextHash } = tracked;
-    if (followUpClaimId === null || followUpBaseline === null) return;
+    if (followUpClaimId === null || followUpBaseline === null) return false;
     const signal = AbortSignal.any([this.stop.signal, this.connectionStop.signal]);
     const records: Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["events"]["list"]>> = [];
     try {
@@ -1022,7 +1092,7 @@ export class Runner {
     } catch (error) {
       if ((error as { code?: string })?.code !== "thread_not_found") throw error;
       await this.observe(thread, { status: "failed", summary: "The coding thread is no longer available in BB." }, "thread-removed");
-      return;
+      return false;
     }
     const reference = followUpReference(followUpClaimId, tracked.taskId);
     const approvedInput = followUpTextHash === null ? undefined : new Map([[reference, followUpTextHash]]);
@@ -1033,9 +1103,9 @@ export class Runner {
           const index = group.findIndex(item => item.type === "text" && item.text === reference);
           return index > 0 && approvedFollowUpText(group.slice(index - 1, index + 1), approvedInput);
         }))));
-    if (request?.type !== "client/turn/requested") return;
+    if (request?.type !== "client/turn/requested") return false;
     const { requestId } = request.data;
-    if (event && "requestId" in event && event.requestId !== requestId) return;
+    if (event && "requestId" in event && event.requestId !== requestId) return false;
     const acceptance = records.find(record => record.type === "turn/input/accepted" && record.seq > request.seq &&
       record.data.clientRequestId === requestId);
     const turnId = acceptance?.scope.kind === "turn" ? acceptance.scope.turnId : undefined;
@@ -1080,11 +1150,40 @@ export class Runner {
       const diagnostic = this.failureSummary(detail, summary);
       const described = knownReason && diagnostic !== summary ? `${summary} ${diagnostic}` : diagnostic;
       await this.observe(thread, { status: "failed", summary: described }, observation);
-      return;
+      return false;
     }
-    if (!acceptance || !turnId) return;
+    if (!acceptance || !turnId) return thread.status !== "error";
+    const hasBackgroundAgents = (thread.activeBackgroundAgentCount ?? 0) > 0;
+    if (completion && hasBackgroundAgents) {
+      if (mixedInput) {
+        const scope = this.connection?.scope;
+        if (tracked.status === "waiting_for_input") {
+          await this.observe(thread, { status: "running" }, `${observation}:running`, undefined, tracked.taskId, { idleSeq: completion.seq, waitingBackground: true });
+        } else if (scope) {
+          this.journal.setWaitingBackground(scope, thread.id, tracked.taskId, true, completion.seq);
+        }
+        return false;
+      }
+      let text: string | null = null;
+      for await (const items of this.eventPages({
+        threadId: thread.id, types: ["item/completed"], afterSeq: String(acceptance.seq),
+        beforeSeq: String(completion.seq), signal,
+      }, "desc")) {
+        const item = items.find(record => record.type === "item/completed" && record.scope.kind === "turn" &&
+          record.scope.turnId === turnId && record.data.item.type === "agentMessage" && !record.data.item.parentToolCallId &&
+          record.data.item.text.trim());
+        if (item?.type === "item/completed" && item.data.item.type === "agentMessage") {
+          text = item.data.item.text;
+          break;
+        }
+      }
+      await this.reportIdle(thread, tracked, text, `${observation}:running`, false, completion.seq, true);
+      return false;
+    }
     if (completion && mixedInput) {
-      await this.observe(thread, { status: "done" }, observation);
+      const status = thread.archivedAt !== null ? "done" : "idle";
+      await this.observe(thread, { status }, observation, undefined, tracked.taskId, { idleSeq: completion.seq, waitingBackground: false }, "done");
+      return false;
     } else if (completion) {
       let text: string | null = null;
       for await (const items of this.eventPages({
@@ -1099,10 +1198,12 @@ export class Runner {
           break;
         }
       }
-      await this.reportIdle(thread, tracked, text, observation, true);
+      await this.reportIdle(thread, tracked, text, observation, true, completion.seq);
+      return false;
     } else if (event && "interaction" in event && event.interaction.turnId === turnId) {
       await this.interaction(thread, event.interaction, mixedInput);
     }
+    return thread.status !== "error";
   }
 
   private approvedFollowUpGroups(
@@ -1230,14 +1331,290 @@ export class Runner {
     signal: AbortSignal,
   ): Promise<boolean> {
     if (!completion) return true;
-    if (tracked.idleSeq > 0) {
-      return completion.seq <= tracked.idleSeq || this.automatedContinuation(threadId, completion, signal);
+    if (tracked.idleSeq > 0 && completion.seq > tracked.idleSeq) {
+      return this.automatedContinuation(threadId, completion, signal);
+    }
+    const turnId = completion.scope.kind === "turn" ? completion.scope.turnId : undefined;
+    if (turnId) {
+      for await (const page of this.eventPages({
+        threadId, types: ["turn/input/accepted"], beforeSeq: String(completion.seq), signal,
+      }, "desc")) {
+        if (page.some(record => record.type === "turn/input/accepted" && record.scope.kind === "turn" && record.scope.turnId === turnId)) {
+          return this.automatedContinuation(threadId, completion, signal);
+        }
+        if (page.some(record => record.scope.kind === "turn" && record.scope.turnId !== turnId)) break;
+      }
+    }
+    if (!await this.hasAnyTurnEvents(threadId, signal, String(completion.seq))) return true;
+    return this.automatedContinuation(threadId, completion, signal);
+  }
+
+  private isTerminalDone(
+    thread: Pick<Thread, "archivedAt">,
+    tracked: Pick<Tracking, "prUrl">,
+  ): boolean {
+    return thread.archivedAt !== null || Boolean(tracked.prUrl);
+  }
+
+  private async threadOutputAllowed(threadId: string, signal: AbortSignal): Promise<boolean> {
+    const requestInitiators = new Map<string, { initiator: string | undefined; retryOf: string | undefined }>();
+    const acceptedRequestIds: string[] = [];
+    for await (const page of this.eventPages({
+      threadId, types: ["client/turn/requested", "client/turn/start", "turn/input/accepted"], signal,
+    }, "desc")) {
+      for (const record of page) {
+        if (record.type === "client/turn/start") {
+          if (!isAutomatedContinuationInitiator(record.data.initiator)) return false;
+        } else if (record.type === "client/turn/requested") {
+          requestInitiators.set(record.data.requestId, {
+            initiator: record.data.initiator,
+            retryOf: record.data.retryOfRequestId ?? undefined,
+          });
+        } else if (record.type === "turn/input/accepted") {
+          if (!record.data.clientRequestId) return false;
+          acceptedRequestIds.push(record.data.clientRequestId);
+        }
+      }
+    }
+    for (const [requestId] of requestInitiators) {
+      let currentId: string | undefined = requestId;
+      const seen = new Set<string>();
+      let rootInitiator: string | undefined;
+      while (currentId) {
+        if (seen.has(currentId)) return false;
+        seen.add(currentId);
+        const entry = requestInitiators.get(currentId);
+        if (!entry) return false;
+        if (!entry.retryOf) {
+          rootInitiator = entry.initiator;
+          break;
+        }
+        currentId = entry.retryOf;
+      }
+      if (!isAutomatedContinuationInitiator(rootInitiator)) return false;
+    }
+    for (const requestId of acceptedRequestIds) {
+      if (!requestInitiators.has(requestId)) return false;
+    }
+    return true;
+  }
+
+  private async safeThreadOutput(threadId: string, signal: AbortSignal): Promise<string | null> {
+    if (!await this.threadOutputAllowed(threadId, signal)) return null;
+    const { output } = await this.bb.sdk.threads.output({ threadId, signal });
+    if (!output?.trim()) return null;
+    if (!await this.threadOutputAllowed(threadId, signal)) return null;
+    const [completed] = await this.bb.sdk.threads.events.list({
+      threadId, types: ["turn/completed"], limit: "1", order: "desc", signal,
+    });
+    if (completed) return null;
+    return output;
+  }
+
+  private async clearWithoutPrivateText(
+    thread: Thread,
+    tracked: Tracking,
+    seq: number | undefined,
+    completed: boolean,
+    tag: "bg-cleared" | "private-cleared",
+  ) {
+    const archived = thread.archivedAt !== null;
+    if (tracked.prUrl) {
+      const linked = await this.linkedPullRequest(thread.environmentId);
+      const prState = resolvePullRequestState({
+        prUrl: tracked.prUrl, linked, trackedUrl: tracked.prUrl, trackedState: tracked.prState,
+      });
+      const terminalPr = prState === "merged" || prState === "closed";
+      const status: Report["status"] = terminalPr || archived ? "done" : "pr_opened";
+      const changed = tracked.prState !== prState;
+      const revision = changed ? `pr:${tracked.prRevision + 1}` : undefined;
+      await this.observe(
+        thread,
+        { status, prUrl: changed ? tracked.prUrl : undefined, prState },
+        `${status}:${seq ?? tracked.turn}:${tag}`,
+        revision,
+        tracked.taskId,
+        { waitingBackground: false },
+      );
+      return;
+    }
+    const status: Report["status"] = archived ? "done" : "idle";
+    const legacyStatus: Report["status"] | undefined =
+      status === "idle" && (completed || tracked.idleSeq > 0) ? "done" : undefined;
+    await this.observe(
+      thread,
+      { status },
+      `${status}:${seq ?? tracked.turn}:${tag}`,
+      undefined,
+      tracked.taskId,
+      { ...(completed ? { idleSeq: seq } : {}), waitingBackground: false },
+      legacyStatus,
+    );
+  }
+
+  private async hasAnyTurnEvents(threadId: string, signal: AbortSignal, beforeSeq?: string): Promise<boolean> {
+    const rejectedIds = new Set<string>();
+    for await (const page of this.eventPages({
+      threadId,
+      types: ["client/turn/requested", "client/turn/rejected", "client/turn/start", "turn/input/accepted"],
+      beforeSeq,
+      signal,
+    }, "desc")) {
+      for (const record of page) {
+        if (record.type === "client/turn/rejected") {
+          rejectedIds.add(record.data.requestId);
+        } else if (record.type === "client/turn/requested") {
+          if (!rejectedIds.has(record.data.requestId)) return true;
+        } else {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private async turnOwnedByAutomatedContinuation(
+    threadId: string,
+    turnId: string | null | undefined,
+    signal: AbortSignal,
+    minSeq = 0,
+    createdAt?: number,
+  ): Promise<boolean> {
+    if (!turnId) return false;
+    const accepted: Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["events"]["list"]>> = [];
+    for await (const page of this.eventPages({
+      threadId, types: ["turn/input/accepted"], signal,
+    }, "desc")) {
+      for (const record of page) {
+        if (record.type === "turn/input/accepted" && record.scope.kind === "turn" && record.scope.turnId === turnId) {
+          accepted.push(record);
+        }
+      }
+      if (accepted.length > 0 && page.some(record => record.scope.kind === "turn" && record.scope.turnId !== turnId)) break;
+    }
+    if (accepted.length > 0) {
+      if (accepted.some(record => record.type === "turn/input/accepted" && !record.data.clientRequestId)) return false;
+      const requestIds = new Set(accepted.flatMap(record =>
+        record.type === "turn/input/accepted" && record.data.clientRequestId ? [record.data.clientRequestId] : []));
+      return this.resolveAutomatedRequests(threadId, requestIds, undefined, signal);
     }
     const [latest] = await this.bb.sdk.threads.events.list({
-      threadId, types: ["client/turn/requested", "client/turn/start"], beforeSeq: String(completion.seq), limit: "1", order: "desc", signal,
+      threadId,
+      types: ["client/turn/requested", "client/turn/start"],
+      afterSeq: minSeq > 0 ? String(minSeq) : undefined,
+      limit: "1",
+      order: "desc",
+      signal,
     });
-    if (!latest) return true;
-    return this.automatedContinuation(threadId, completion, signal);
+    if (latest?.type !== "client/turn/start" || !isAutomatedContinuationInitiator(latest.data.initiator)) return false;
+    if (createdAt !== undefined && createdAt < latest.createdAt) return false;
+    let sawTurnStarted = false;
+    const rejectedAfter = new Set<string>();
+    for await (const page of this.eventPages({
+      threadId,
+      types: ["turn/completed", "turn/input/accepted", "turn/started", "client/turn/rejected"],
+      afterSeq: String(latest.seq),
+      signal,
+    }, "desc")) {
+      for (const ev of page) {
+        if (ev.type === "client/turn/rejected") {
+          rejectedAfter.add(ev.data.requestId);
+          continue;
+        }
+        if (ev.type === "turn/completed" || ev.type === "turn/input/accepted") return false;
+        if (ev.type === "turn/started" && ev.scope.kind === "turn") {
+          if (ev.scope.turnId !== turnId) return false;
+          sawTurnStarted = true;
+        }
+      }
+    }
+    if (!sawTurnStarted) return false;
+    for await (const page of this.eventPages({
+      threadId,
+      types: ["turn/started", "turn/completed"],
+      beforeSeq: String(latest.seq),
+      signal,
+    }, "desc")) {
+      if (page.some(ev => ev.scope.kind === "turn" && ev.scope.turnId === turnId)) return false;
+    }
+    const [prevCompleted] = await this.bb.sdk.threads.events.list({
+      threadId, types: ["turn/completed"], beforeSeq: String(latest.seq), limit: "1", order: "desc", signal,
+    });
+    const floorSeq = Math.max(minSeq, prevCompleted?.seq ?? 0);
+    const rejectedBefore = new Set<string>(rejectedAfter);
+    const priorRequests: string[] = [];
+    for await (const page of this.eventPages({
+      threadId,
+      types: ["client/turn/requested", "client/turn/rejected", "client/turn/start", "item/started", "item/completed", "system/error", "provider/error"],
+      afterSeq: floorSeq > 0 ? String(floorSeq) : undefined,
+      beforeSeq: String(latest.seq),
+      signal,
+    }, "desc")) {
+      for (const ev of page) {
+        if (ev.scope.kind === "turn" && ev.scope.turnId === turnId) return false;
+        if (ev.type === "client/turn/rejected") {
+          rejectedBefore.add(ev.data.requestId);
+        } else if (ev.type === "client/turn/requested") {
+          priorRequests.push(ev.data.requestId);
+        } else if (ev.type === "client/turn/start" && !isAutomatedContinuationInitiator(ev.data.initiator)) {
+          return false;
+        }
+      }
+    }
+    for (const requestId of priorRequests) {
+      if (rejectedBefore.has(requestId)) continue;
+      if (!await this.resolveAutomatedRequests(threadId, new Set([requestId]), undefined, signal)) return false;
+    }
+    return true;
+  }
+
+  private async activeAutomatedContinuationSeq(
+    threadId: string,
+    minSeq: number,
+    signal: AbortSignal,
+  ): Promise<number | undefined> {
+    const [lastCompleted] = await this.bb.sdk.threads.events.list({
+      threadId,
+      types: ["turn/completed"],
+      afterSeq: minSeq > 0 ? String(minSeq) : undefined,
+      limit: "1",
+      order: "desc",
+      signal,
+    });
+    const floorSeq = Math.max(minSeq, lastCompleted?.seq ?? 0);
+    const windowEvents: Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["events"]["list"]>> = [];
+    for await (const page of this.eventPages({
+      threadId,
+      types: ["client/turn/requested", "client/turn/rejected", "client/turn/start", "turn/input/accepted"],
+      afterSeq: floorSeq > 0 ? String(floorSeq) : undefined,
+      signal,
+    }, "asc")) {
+      windowEvents.push(...page);
+    }
+    if (windowEvents.length === 0) return undefined;
+    const rejectedIds = new Set(windowEvents.flatMap(ev =>
+      ev.type === "client/turn/rejected" ? [ev.data.requestId] : []));
+    const accepted = windowEvents.filter(ev => ev.type === "turn/input/accepted");
+    const liveStarts = windowEvents.filter(ev =>
+      ev.type === "client/turn/start" ||
+      (ev.type === "client/turn/requested" && !rejectedIds.has(ev.data.requestId)));
+    for (const ev of liveStarts) {
+      if (ev.type === "client/turn/requested") {
+        if (!await this.resolveAutomatedRequests(threadId, new Set([ev.data.requestId]), undefined, signal)) return undefined;
+      } else if (ev.type === "client/turn/start" && !isAutomatedContinuationInitiator(ev.data.initiator)) {
+        return undefined;
+      }
+    }
+    if (accepted.length > 0) {
+      if (accepted.some(ev => ev.type === "turn/input/accepted" && !ev.data.clientRequestId)) return undefined;
+      const turnIds = new Set(accepted.flatMap(ev => ev.scope.kind === "turn" ? [ev.scope.turnId] : []));
+      if (turnIds.size === 0) return undefined;
+      for (const turnId of turnIds) {
+        if (!await this.turnOwnedByAutomatedContinuation(threadId, turnId, signal, minSeq)) return undefined;
+      }
+      return accepted.at(-1)!.seq;
+    }
+    return liveStarts.at(-1)?.seq;
   }
 
   private async idle(thread: Thread, tracked: Tracking, text: string | null, skipPrRefresh = false) {
@@ -1246,23 +1623,39 @@ export class Runner {
       if (!skipPrRefresh) await this.refreshPullRequest(thread, tracked);
       const scope = this.connection?.scope;
       const current = scope ? this.journal.tracked(scope, thread.id, tracked.taskId) : undefined;
-      if (!scope || !current || current.followUpClaimId !== null) return;
-      if (this.journal.tracked(scope, thread.id)?.taskId !== current.taskId) return;
-      const [record] = await this.bb.sdk.threads.events.list({
-        threadId: thread.id, types: ["turn/completed"], limit: "1", order: "desc", signal,
-      });
-      const completed = record?.type === "turn/completed" && record.data.status === "completed" &&
-        (thread.activeBackgroundAgentCount ?? 0) === 0;
-      if (!record || record.type !== "turn/completed" || !await this.automatedContinuation(thread.id, record, signal)) return;
-      const turnText = await this.turnAssistantText(thread.id, record, signal);
-      if (!turnText) return;
-      if (current.status === "done") {
-        await this.reportAddendum(thread, current, turnText, record.seq, completed);
-      } else if (current.status === "pr_opened") {
-        const legacyObservation = `idle:${record.seq}:${fingerprint(turnText)}`;
-        if (completed && this.journal.hasReport(scope, fingerprint(thread.id, current.taskId, legacyObservation))) return;
-        const observation = `${completed ? "done" : "idle"}:${record.seq}:${fingerprint(turnText)}`;
-        await this.reportIdle(thread, current, turnText, observation, completed, record.seq);
+      if (!scope || !current) return;
+      if (current.followUpClaimId === null && this.journal.tracked(scope, thread.id)?.taskId === current.taskId) {
+        const [record] = await this.bb.sdk.threads.events.list({
+          threadId: thread.id, types: ["turn/completed"], limit: "1", order: "desc", signal,
+        });
+        const hasBackgroundAgents = (thread.activeBackgroundAgentCount ?? 0) > 0;
+        const completed = record?.type === "turn/completed" && record.data.status === "completed" && !hasBackgroundAgents;
+        if (record && record.type === "turn/completed" && record.data.status === "completed" &&
+          await this.automatedContinuation(thread.id, record, signal)) {
+          const turnText = await this.turnAssistantText(thread.id, record, signal);
+          if (current.status === "done") {
+            if (turnText) await this.reportAddendum(thread, current, turnText, record.seq, completed);
+          } else if (current.status === "pr_opened") {
+            if (hasBackgroundAgents) {
+              const observation = `running:${record.seq}:${fingerprint(turnText)}`;
+              await this.reportIdle(thread, current, turnText, observation, false, record.seq, true);
+              return;
+            }
+            if (turnText) {
+              const doneObs = `done:${record.seq}:${fingerprint(turnText)}`;
+              const idleObs = `idle:${record.seq}:${fingerprint(turnText)}`;
+              if (!this.journal.hasReport(scope, fingerprint(thread.id, current.taskId, doneObs)) &&
+                !this.journal.hasReport(scope, fingerprint(thread.id, current.taskId, idleObs))) {
+                const observation = thread.archivedAt !== null ? doneObs : idleObs;
+                await this.reportIdle(thread, current, turnText, observation, completed, record.seq);
+              }
+            }
+          }
+        }
+      }
+      const after = this.journal.tracked(scope, thread.id, tracked.taskId);
+      if (after && after.status === "pr_opened" && thread.archivedAt !== null) {
+        await this.reportArchived(thread, after);
       }
       return;
     }
@@ -1273,37 +1666,273 @@ export class Runner {
       const [record] = await this.bb.sdk.threads.events.list({
         threadId: thread.id, types: ["turn/completed"], limit: "1", order: "desc", signal,
       });
-      const completed = record?.type === "turn/completed" && record.data.status === "completed" &&
-        (thread.activeBackgroundAgentCount ?? 0) === 0;
-      if (!completed || !record || record.type !== "turn/completed") return;
+      const hasBackgroundAgents = (thread.activeBackgroundAgentCount ?? 0) > 0;
+      const completed = record?.type === "turn/completed" && record.data.status === "completed" && !hasBackgroundAgents;
+      if (!record || record.type !== "turn/completed" || record.data.status !== "completed") return;
       if (!await this.automatedContinuation(thread.id, record, signal)) return;
       const turnText = await this.turnAssistantText(thread.id, record, signal);
-      if (!turnText) return;
-      await this.reportAddendum(thread, tracked, turnText, record.seq, completed);
+      if (this.isTerminalDone(thread, tracked)) {
+        if (!completed || !turnText) return;
+        await this.reportAddendum(thread, tracked, turnText, record.seq, completed);
+        return;
+      }
+      if (hasBackgroundAgents) {
+        await this.reportIdle(thread, tracked, turnText, `running:${record.seq}:${fingerprint(turnText)}`, false, record.seq, true);
+        return;
+      }
+      if (!completed) return;
+      const doneObs = `done:${record.seq}:${fingerprint(turnText)}`;
+      const idleObs = `idle:${record.seq}:${fingerprint(turnText)}`;
+      if (!this.journal.hasReport(scope, fingerprint(thread.id, tracked.taskId, idleObs))) {
+        if (this.journal.hasReport(scope, fingerprint(thread.id, tracked.taskId, doneObs))) {
+          await this.observe(thread, { status: "idle" }, idleObs, undefined, tracked.taskId, { idleSeq: record.seq, waitingBackground: false });
+        } else {
+          await this.reportIdle(thread, tracked, turnText, idleObs, true, record.seq);
+        }
+      }
       return;
     }
-    if (tracked.followUpClaimId !== null) return this.observeFollowUp(thread, tracked);
+    if (tracked.followUpClaimId !== null) {
+      if (tracked.status === "idle" && tracked.idleSeq > 0) {
+        if (thread.archivedAt !== null) await this.reportArchived(thread, tracked);
+        return;
+      }
+      await this.observeFollowUp(thread, tracked);
+      return;
+    }
+    if (tracked.status === "idle" && tracked.idleSeq > 0) {
+      const scope = this.connection?.scope;
+      if (!scope || this.journal.tracked(scope, thread.id)?.taskId !== tracked.taskId) return;
+      if (await this.hasQueuedFollowUp(thread, signal)) return;
+      const [record] = await this.bb.sdk.threads.events.list({
+        threadId: thread.id, types: ["turn/completed"], limit: "1", order: "desc", signal,
+      });
+      const hasBackgroundAgents = (thread.activeBackgroundAgentCount ?? 0) > 0;
+      const completed = record?.type === "turn/completed" && record.data.status === "completed" && !hasBackgroundAgents;
+      if (record && record.type === "turn/completed" && record.data.status === "completed" && record.seq > tracked.idleSeq &&
+        await this.automatedContinuation(thread.id, record, signal)) {
+        const turnText = await this.turnAssistantText(thread.id, record, signal);
+        if (hasBackgroundAgents) {
+          const observation = `running:${record.seq}:${fingerprint(turnText)}`;
+          await this.reportIdle(thread, tracked, turnText, observation, false, record.seq, true);
+          return;
+        }
+        if (completed && turnText) {
+          const doneObs = `done:${record.seq}:${fingerprint(turnText)}`;
+          const idleObs = `idle:${record.seq}:${fingerprint(turnText)}`;
+          if (!this.journal.hasReport(scope, fingerprint(thread.id, tracked.taskId, doneObs)) &&
+            !this.journal.hasReport(scope, fingerprint(thread.id, tracked.taskId, idleObs))) {
+            const observation = thread.archivedAt !== null ? doneObs : idleObs;
+            await this.reportIdle(thread, tracked, turnText, observation, true, record.seq);
+          }
+        }
+      }
+      const after = this.journal.tracked(scope, thread.id, tracked.taskId);
+      if (after && after.status === "idle" && thread.archivedAt !== null) {
+        await this.reportArchived(thread, after);
+      }
+      return;
+    }
     if (await this.hasQueuedFollowUp(thread, signal)) return;
     const [record] = await this.bb.sdk.threads.events.list({
       threadId: thread.id, types: ["turn/completed"], limit: "1", order: "desc", signal,
     });
-    const completed = record?.type === "turn/completed" && record.data.status === "completed" &&
-      (thread.activeBackgroundAgentCount ?? 0) === 0;
-    if (tracked.status === "idle") {
-      if (!completed) return;
-      if (!await this.idleTurnAllowed(thread.id, tracked, record, signal)) {
-        await this.observe(thread, { status: "done" }, `done:${record?.seq ?? tracked.turn}:private-cleared`, undefined, tracked.taskId, { idleSeq: record?.seq });
+    const hasBackgroundAgents = (thread.activeBackgroundAgentCount ?? 0) > 0;
+    const completed = record?.type === "turn/completed" && record.data.status === "completed" && !hasBackgroundAgents;
+    const waitingBg = Boolean(tracked.waitingBackground) || tracked.idleSeq > 0;
+    if (hasBackgroundAgents) {
+      const allowed = record?.scope.kind === "turn"
+        ? await this.idleTurnAllowed(thread.id, tracked, record, signal)
+        : await this.threadOutputAllowed(thread.id, signal);
+      if (!allowed) {
+        if (tracked.status !== "idle") {
+          const scope = this.connection?.scope;
+          if (scope) this.journal.setWaitingBackground(scope, thread.id, tracked.taskId, true, tracked.idleSeq);
+        }
         return;
       }
       const turnText = record?.scope.kind === "turn"
         ? await this.turnAssistantText(thread.id, record, signal)
-        : text;
-      const observation = `done:${record?.seq ?? tracked.turn}:${fingerprint(turnText)}`;
-      await this.reportIdle(thread, tracked, turnText, observation, true, record?.seq);
+        : (waitingBg || tracked.status === "idle" ? null : text);
+      const observation = `running:${record?.seq ?? tracked.turn}:${fingerprint(turnText)}`;
+      await this.reportIdle(thread, tracked, turnText, observation, false, record?.seq, true);
       return;
     }
-    const observation = `${completed ? "done" : "idle"}:${record?.seq ?? tracked.turn}:${fingerprint(text)}`;
-    await this.reportIdle(thread, tracked, text, observation, completed, record?.seq);
+    if (waitingBg || tracked.status === "idle") {
+      if (!completed) {
+        if (thread.archivedAt !== null) {
+          await this.reportArchived(thread, tracked);
+          return;
+        }
+        if (waitingBg) {
+          if (!record && await this.threadOutputAllowed(thread.id, signal)) {
+            const output = text ?? await this.safeThreadOutput(thread.id, signal);
+            if (output !== null || await this.threadOutputAllowed(thread.id, signal)) {
+              const observation = `idle-pending:${tracked.turn}:${fingerprint(output)}`;
+              await this.reportIdle(thread, tracked, output, observation, false);
+              return;
+            }
+          }
+          await this.clearWithoutPrivateText(thread, tracked, record?.seq, false, "bg-cleared");
+          return;
+        }
+        if (tracked.status === "idle" && tracked.idleSeq === 0 && !record && text === null) {
+          const output = await this.safeThreadOutput(thread.id, signal);
+          if (output) {
+            const observation = `idle-pending:${tracked.turn}:${fingerprint(output)}`;
+            await this.reportIdle(thread, tracked, output, observation, false);
+          }
+        }
+        return;
+      }
+      const scope = this.connection?.scope;
+      let currentTracked = tracked;
+      const deliverCompletedTurn = async (row: Tracking, textValue: string | null, seq: number | undefined): Promise<boolean> => {
+        if (row.status === "done" && this.isTerminalDone(thread, row)) {
+          return textValue ? this.reportAddendum(thread, row, textValue, seq, true) : true;
+        }
+        const obs = `${thread.archivedAt !== null ? "done" : "idle"}:${seq ?? row.turn}:${fingerprint(textValue)}`;
+        return this.reportIdle(thread, row, textValue, obs, true, seq);
+      };
+      if (waitingBg && scope && record?.seq && tracked.followUpClaimId === null &&
+        this.journal.tracked(scope, thread.id)?.taskId === tracked.taskId) {
+        const baseline = tracked.reconcileSeq;
+        for await (const page of this.eventPages({
+          threadId: thread.id, types: ["turn/completed"],
+          afterSeq: baseline > 0 ? String(baseline) : undefined, beforeSeq: String(record.seq), signal,
+        }, "asc")) {
+          for (const ev of page) {
+            if (ev.type !== "turn/completed" || ev.data.status !== "completed" || ev.seq >= record.seq) continue;
+            if (!await this.automatedContinuation(thread.id, ev, signal)) continue;
+            const evText = await this.turnAssistantText(thread.id, ev, signal);
+            if (!evText) continue;
+            const latestRow = this.journal.tracked(scope, thread.id, tracked.taskId);
+            if (!latestRow) return;
+            currentTracked = latestRow;
+            const doneObs = `done:${ev.seq}:${fingerprint(evText)}`;
+            const idleObs = `idle:${ev.seq}:${fingerprint(evText)}`;
+            if (this.journal.hasReport(scope, fingerprint(thread.id, currentTracked.taskId, doneObs)) ||
+              this.journal.hasReport(scope, fingerprint(thread.id, currentTracked.taskId, idleObs))) continue;
+            const ok = await deliverCompletedTurn(currentTracked, evText, ev.seq);
+            if (!ok) return;
+          }
+        }
+        const refreshed = this.journal.tracked(scope, thread.id, tracked.taskId);
+        if (!refreshed) return;
+        currentTracked = refreshed;
+      }
+      if (!await this.idleTurnAllowed(thread.id, currentTracked, record, signal)) {
+        await this.clearWithoutPrivateText(thread, currentTracked, record?.seq, true, "private-cleared");
+        if (record?.seq && scope) {
+          this.journal.advanceReconcileCursor(scope, thread.id, currentTracked.taskId, record.seq, thread.updatedAt);
+          this.pendingDoneThreads.delete(thread.id);
+        }
+        return;
+      }
+      const turnText = record?.scope.kind === "turn"
+        ? await this.turnAssistantText(thread.id, record, signal)
+        : (waitingBg ? null : text);
+      const ok = await deliverCompletedTurn(currentTracked, turnText, record?.seq);
+      if (ok && record?.seq && scope) {
+        this.journal.advanceReconcileCursor(scope, thread.id, currentTracked.taskId, record.seq, thread.updatedAt);
+        this.pendingDoneThreads.delete(thread.id);
+      }
+      return;
+    }
+    let resolvedText = text;
+    if (record?.scope.kind === "turn") {
+      if (!await this.idleTurnAllowed(thread.id, tracked, record, signal)) {
+        if (completed) await this.clearWithoutPrivateText(thread, tracked, record.seq, true, "private-cleared");
+        else if (thread.archivedAt !== null) await this.reportArchived(thread, tracked);
+        return;
+      }
+      resolvedText = await this.turnAssistantText(thread.id, record, signal);
+    } else if (resolvedText === null) {
+      resolvedText = await this.safeThreadOutput(thread.id, signal);
+    }
+    const observation = completed
+      ? `${thread.archivedAt !== null ? "done" : "idle"}:${record?.seq ?? tracked.turn}:${fingerprint(resolvedText)}`
+      : thread.archivedAt !== null
+        ? `done:${record?.seq ?? tracked.turn}:${fingerprint(resolvedText)}`
+        : `idle-pending:${record?.seq ?? tracked.turn}:${fingerprint(resolvedText)}`;
+    await this.reportIdle(thread, tracked, resolvedText, observation, completed, record?.seq);
+  }
+
+  private async reportArchived(thread: Pick<Thread, "id" | "projectId" | "archivedAt" | "updatedAt">, tracked: Tracking): Promise<boolean> {
+    if (thread.archivedAt === null) return true;
+    return this.observe(thread, { status: "done" }, `archived:${thread.archivedAt}`, undefined, tracked.taskId);
+  }
+
+  private async archived(thread: Thread, tracked: Tracking) {
+    if (thread.archivedAt === null) return;
+    const scope = this.connection?.scope;
+    if (!scope) return;
+    const signal = AbortSignal.any([this.stop.signal, this.connectionStop.signal]);
+    if (tracked.followUpClaimId !== null) {
+      const queued = tracked.idleSeq === 0 &&
+        await this.hasQueuedFollowUp(thread, signal, followUpReference(tracked.followUpClaimId, tracked.taskId));
+      const inFlight = (tracked.status !== "idle" || tracked.idleSeq === 0)
+        ? await this.observeFollowUp(thread, tracked)
+        : false;
+      const current = this.journal.tracked(scope, thread.id, tracked.taskId);
+      if (!current || !isObservingTaskStatus(current.status)) return;
+      if (inFlight || queued || (current.status !== "idle" && (thread.activeBackgroundAgentCount ?? 0) > 0)) {
+        this.journal.setWaitingBackground(scope, thread.id, tracked.taskId, true, current.idleSeq);
+        this.pendingDoneThreads.add(tracked.threadId);
+        return;
+      }
+      await this.reportArchived(thread, current);
+      return;
+    }
+    if (tracked.status === "pr_opened") {
+      await this.refreshPullRequest(thread, tracked);
+      const current = this.journal.tracked(scope, thread.id, tracked.taskId);
+      if (current && current.status === "pr_opened") {
+        if (thread.status !== "idle" && thread.status !== "error") {
+          this.pendingDoneThreads.add(tracked.threadId);
+          return;
+        }
+        if (thread.status === "idle") await this.reconcileAutomatedContinuations(scope, thread, current, signal);
+        const after = this.journal.tracked(scope, thread.id, tracked.taskId);
+        if (after && after.status === "pr_opened" && !this.pendingDoneThreads.has(tracked.threadId) &&
+          (thread.activeBackgroundAgentCount ?? 0) === 0) {
+          await this.reportArchived(thread, after);
+        }
+      }
+      return;
+    }
+    if (tracked.status === "idle" && tracked.idleSeq > 0) {
+      if (thread.status !== "idle" && thread.status !== "error") {
+        this.pendingDoneThreads.add(tracked.threadId);
+        return;
+      }
+      if (thread.status === "idle") {
+        await this.reconcileAutomatedContinuations(scope, thread, tracked, signal);
+        if (this.pendingDoneThreads.has(tracked.threadId) || (thread.activeBackgroundAgentCount ?? 0) > 0) {
+          this.pendingDoneThreads.add(tracked.threadId);
+          return;
+        }
+      } else if (thread.status === "error") {
+        await this.failure(thread, tracked);
+      }
+      const after = this.journal.tracked(scope, thread.id, tracked.taskId);
+      if (after && after.status === "idle") await this.reportArchived(thread, after);
+      return;
+    }
+    if (thread.status === "idle") {
+      await this.idle(thread, tracked, null);
+    } else if (thread.status === "error") {
+      await this.failure(thread, tracked);
+    }
+    if ((thread.activeBackgroundAgentCount ?? 0) > 0 || (thread.status !== "idle" && thread.status !== "error")) {
+      this.journal.setWaitingBackground(scope, thread.id, tracked.taskId, true, tracked.idleSeq);
+      this.pendingDoneThreads.add(tracked.threadId);
+      return;
+    }
+    const after = this.journal.tracked(scope, thread.id, tracked.taskId);
+    if (after && isObservingTaskStatus(after.status)) {
+      await this.reportArchived(thread, after);
+    }
   }
 
   private async reportAddendum(thread: Thread, tracked: Tracking, text: string, seq: number | undefined, completed: boolean): Promise<boolean> {
@@ -1316,9 +1945,10 @@ export class Runner {
     const legacyObservation = `idle:${seq ?? tracked.turn}:${fingerprint(text)}`;
     if (this.journal.hasReport(scope, fingerprint(thread.id, tracked.taskId, observation)) ||
       this.journal.hasReport(scope, fingerprint(thread.id, tracked.taskId, legacyObservation))) return true;
-    const progress = idleProgress(redacted, true);
-    const parsedPr = parsePrReference(redacted);
     const linked = await this.linkedPullRequest(thread.environmentId);
+    const knownPrUrls = [tracked.prUrl, linked?.url];
+    const progress = idleProgress(redacted, "done", knownPrUrls);
+    const parsedPr = parsePrReference(redacted, knownPrUrls);
     const stalePrTurn = Boolean(seq !== undefined && tracked.prSeq > 0 && seq < tracked.prSeq);
     if (stalePrTurn && parsedPr?.explicit && (parsedPr.prUrl !== tracked.prUrl || parsedPr.prState !== tracked.prState)) return true;
     const prUrl = stalePrTurn && tracked.prUrl ? tracked.prUrl : progress.prUrl ?? linked?.url ?? tracked.prUrl;
@@ -1343,61 +1973,112 @@ export class Runner {
     return this.observe(thread, report, observation, revision, tracked.taskId, advancesPrSeq ? { prSeq: seq } : undefined);
   }
 
-  private async reportIdle(thread: Thread, tracked: Tracking, text: string | null, observation: string, completed: boolean, eventSeq?: number): Promise<boolean> {
+  private async reportIdle(
+    thread: Thread,
+    tracked: Tracking,
+    text: string | null,
+    observation: string,
+    completed: boolean,
+    eventSeq?: number,
+    stillRunning = false,
+  ): Promise<boolean> {
     const scope = this.connection?.scope;
     if (!scope) return false;
     const seen = this.journal.hasReport(scope, fingerprint(thread.id, tracked.taskId, observation));
     const redacted = text === null ? null : this.redact(text);
-    const progress = idleProgress(redacted, completed);
-    const parsedPr = redacted === null ? undefined : parsePrReference(redacted.trim());
+    const trimmed = redacted?.trim() ?? "";
+    const archived = thread.archivedAt !== null;
+    const targetStatus: "running" | "idle" | "done" = stillRunning ? "running" : archived ? "done" : "idle";
     // Only the scoped reply or the task's journal can associate a PR with
     // a follow-up. The environment can already be in use by a later turn.
-    const knownPr = progress.prUrl ?? tracked.prUrl;
-    const candidate = tracked.followUpClaimId === null || knownPr
-      ? await this.linkedPullRequest(thread.environmentId) : undefined;
+    const shouldCheckLinked = tracked.followUpClaimId === null || Boolean(tracked.prUrl || trimmed.includes("https://github.com/"));
+    const candidate = shouldCheckLinked ? await this.linkedPullRequest(thread.environmentId) : undefined;
+    const knownPrUrls = [tracked.prUrl, candidate?.url];
+    const parsedPr = redacted === null ? undefined : parsePrReference(trimmed, knownPrUrls);
+    const summary = trimmed ? boundSummary(trimmed) : undefined;
+    const knownPr = parsedPr?.prUrl ?? tracked.prUrl;
     const linked = tracked.followUpClaimId === null || candidate?.url === knownPr ? candidate : undefined;
     const stalePrTurn = Boolean(eventSeq !== undefined && tracked.prSeq > 0 && eventSeq < tracked.prSeq);
     if (stalePrTurn && parsedPr?.explicit && (parsedPr.prUrl !== tracked.prUrl || parsedPr.prState !== tracked.prState)) return true;
-    const prUrl = stalePrTurn && tracked.prUrl ? tracked.prUrl : progress.prUrl ?? linked?.url ?? tracked.prUrl;
+    const prUrl = stalePrTurn && tracked.prUrl ? tracked.prUrl : parsedPr?.prUrl ?? linked?.url ?? tracked.prUrl;
     if (prUrl) {
       const prState = stalePrTurn && linked?.url !== prUrl && tracked.prState
         ? tracked.prState
         : resolvePullRequestState({
-          prUrl, linked, inferredState: progress.prState, inferredExplicit: parsedPr?.explicit,
+          prUrl, linked, inferredState: parsedPr?.prState, inferredExplicit: parsedPr?.explicit,
           trackedUrl: tracked.prUrl, trackedState: tracked.prState,
         });
       const changed = tracked.prUrl !== prUrl || tracked.prState !== prState;
+      const terminalPr = prState === "merged" || prState === "closed";
+      const nextStatus: Report["status"] = stillRunning ? "running" : terminalPr || archived ? "done" : "pr_opened";
+      const advancesPrSeq = !stalePrTurn && Boolean(changed || parsedPr?.explicit || linked?.url === prUrl);
+      const cursor = {
+        ...(advancesPrSeq ? { prSeq: eventSeq } : {}),
+        ...(stillRunning
+          ? { idleSeq: eventSeq, waitingBackground: true }
+          : completed
+            ? { idleSeq: eventSeq, waitingBackground: false }
+            : { waitingBackground: false }),
+      };
       if (!seen || changed) {
         const report: Progress = {
-          status: prState === "merged" || prState === "closed" ? "done" : "pr_opened",
-          prUrl: changed ? prUrl : undefined, prState, summary: seen ? undefined : progress.summary,
+          status: nextStatus,
+          prUrl: changed ? prUrl : undefined, prState, summary: seen ? undefined : summary,
         };
         const revision = `pr:${tracked.prRevision + 1}`;
-        const advancesPrSeq = !stalePrTurn && Boolean(changed || parsedPr?.explicit || linked?.url === prUrl);
-        const cursor = advancesPrSeq ? { prSeq: eventSeq } : undefined;
         if (seen) return this.observe(thread, report, revision, undefined, tracked.taskId, cursor);
         return this.observe(thread, report, observation, changed ? revision : undefined, tracked.taskId, cursor);
       }
+      if (stillRunning) {
+        this.journal.setWaitingBackground(scope, thread.id, tracked.taskId, true, eventSeq ?? 0);
+      } else if (tracked.status === "running" || tracked.waitingBackground) {
+        return this.observe(thread, { status: nextStatus, prState }, `${observation}:settled:${tracked.turn}`, undefined, tracked.taskId, cursor);
+      }
       return true;
     }
+    const progress: Progress = { status: targetStatus, summary };
     if (!seen) {
-      return this.observe(thread, progress, observation, undefined, tracked.taskId,
-        progress.status === "idle" ? { idleSeq: eventSeq } : undefined);
+      const cursor = stillRunning
+        ? { idleSeq: eventSeq, waitingBackground: true }
+        : completed
+          ? { idleSeq: eventSeq, waitingBackground: false }
+          : { waitingBackground: false };
+      const legacyStatus: Report["status"] | undefined = progress.status === "idle" && completed ? "done" : undefined;
+      return this.observe(thread, progress, observation, undefined, tracked.taskId, cursor, legacyStatus);
+    }
+    if (stillRunning) {
+      this.journal.setWaitingBackground(scope, thread.id, tracked.taskId, true, eventSeq ?? 0);
+    } else if (tracked.status === "running" || tracked.waitingBackground) {
+      const legacyStatus: Report["status"] | undefined = progress.status === "idle" && completed ? "done" : undefined;
+      return this.observe(thread, { status: progress.status }, `${observation}:settled:${tracked.turn}`, undefined, tracked.taskId, { ...(completed ? { idleSeq: eventSeq } : {}), waitingBackground: false }, legacyStatus);
     }
     return true;
   }
 
-  private async refreshPullRequest(thread: Pick<Thread, "environmentId" | "id" | "projectId"> & { updatedAt?: number }, tracked: Tracking) {
+  private async refreshPullRequest(
+    thread: Pick<Thread, "environmentId" | "id" | "projectId"> & {
+      updatedAt?: number;
+      activeBackgroundAgentCount?: number;
+      activity?: { activeBackgroundAgentCount?: number };
+    },
+    tracked: Tracking,
+  ) {
     if (!tracked.prUrl) return;
     const pr = await this.linkedPullRequest(thread.environmentId);
     const state = pr?.url === tracked.prUrl ? pr.state : await this.exactPullRequestState(thread.environmentId, tracked.prUrl);
     if (!state || state === tracked.prState) return;
+    const scope = this.connection?.scope;
+    const isLatestTask = Boolean(scope && this.journal.tracked(scope, thread.id)?.taskId === tracked.taskId);
+    const hasBackgroundAgents = isLatestTask &&
+      ((thread.activeBackgroundAgentCount ?? thread.activity?.activeBackgroundAgentCount) ?? 0) > 0;
     const status: Report["status"] = tracked.status === "done"
       ? "done"
-      : state === "merged" || state === "closed" ? "done" : "pr_opened";
+      : hasBackgroundAgents
+        ? "running"
+        : state === "merged" || state === "closed" ? "done" : "pr_opened";
     await this.observe(thread, {
       prUrl: tracked.prUrl, prState: state, status,
-    }, `pr:${tracked.prRevision + 1}`, undefined, tracked.taskId);
+    }, `pr:${tracked.prRevision + 1}`, undefined, tracked.taskId, hasBackgroundAgents ? { waitingBackground: true } : undefined);
   }
 
   private async exactPullRequestState(environmentId: string | null, url: string) {
@@ -1439,18 +2120,63 @@ export class Runner {
     return diagnostic ? `${diagnostic[0].toUpperCase()}${diagnostic.slice(1)}.` : fallback;
   }
 
-  private async failure(thread: Thread, tracked: Tracking, detail?: string | null) {
-    if (tracked.status === "pr_opened") return;
-    if (tracked.followUpClaimId !== null) return this.observeFollowUp(thread, tracked);
+  private async failure(thread: Thread, tracked: Tracking, detail?: string | null): Promise<boolean> {
+    if (tracked.status === "pr_opened" || (tracked.status === "idle" && tracked.idleSeq > 0 && tracked.followUpClaimId !== null)) return false;
+    if (tracked.followUpClaimId !== null) {
+      await this.observeFollowUp(thread, tracked);
+      return true;
+    }
     const signal = AbortSignal.any([this.stop.signal, this.connectionStop.signal]);
-    if (await this.hasQueuedFollowUp(thread, signal)) return;
+    if (await this.hasQueuedFollowUp(thread, signal)) return false;
     const [record] = await this.bb.sdk.threads.events.list({
       threadId: thread.id, types: ["system/error", "provider/error"], limit: "1", order: "desc", signal,
     });
+    if (tracked.waitingBackground || tracked.idleSeq > 0) {
+      const turnId = record?.scope.kind === "turn" ? record.scope.turnId : undefined;
+      let allowed = false;
+      if (record && turnId && record.seq > tracked.idleSeq) {
+        let staleError = false;
+        for await (const page of this.eventPages({
+          threadId: thread.id,
+          types: ["client/turn/requested", "client/turn/start", "turn/input/accepted", "turn/completed"],
+          afterSeq: String(record.seq), signal,
+        }, "desc")) {
+          if (page.some(ev =>
+            ev.type === "client/turn/requested" || ev.type === "client/turn/start" ||
+            (ev.scope.kind === "turn" && ev.scope.turnId !== turnId) ||
+            (ev.type === "turn/completed" && ev.data.status === "completed"))) {
+            staleError = true;
+            break;
+          }
+        }
+        if (!staleError) {
+          allowed = await this.turnOwnedByAutomatedContinuation(thread.id, turnId, signal, tracked.idleSeq, record.createdAt) ||
+            (tracked.idleSeq === 0 && !await this.hasAnyTurnEvents(thread.id, signal));
+        }
+      } else if (tracked.idleSeq === 0 && (!record || !turnId)) {
+        allowed = !await this.hasAnyTurnEvents(thread.id, signal);
+      }
+      if (!allowed) return false;
+    }
     if (record?.type === "system/error" || record?.type === "provider/error") detail ??= record.data.message;
     const category = record?.type === "provider/error" ? record.data.errorInfo?.category : undefined;
     const summary = providerFailure(category) ?? this.failureSummary(detail);
-    await this.observe(thread, { status: "failed", summary }, `failed:${thread.latestAttentionAt}`);
+    return this.observe(thread, { status: "failed", summary }, `failed:${thread.latestAttentionAt}`);
+  }
+
+  private async interactionAllowed(
+    threadId: string,
+    tracked: Tracking,
+    interaction: Pick<Interaction, "turnId" | "createdAt">,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    if (!tracked.waitingBackground && tracked.idleSeq === 0 && tracked.status !== "idle") return true;
+    const turnId = interaction.turnId ?? undefined;
+    if (turnId) {
+      return await this.turnOwnedByAutomatedContinuation(threadId, turnId, signal, tracked.idleSeq, interaction.createdAt) ||
+        (tracked.idleSeq === 0 && !await this.hasAnyTurnEvents(threadId, signal));
+    }
+    return tracked.idleSeq === 0 && !await this.hasAnyTurnEvents(threadId, signal);
   }
 
   private interaction(thread: Thread, interaction: Interaction, hidePrompt = false) {
@@ -1487,25 +2213,50 @@ export class Runner {
         const tracked = this.journal.tracked(activeScope, threadId);
         if (!tracked || (!isObservingTaskStatus(tracked.status) && !(allowDone && tracked.status === "done"))) return;
         await task(tracked);
-      }).catch(() => {
+      }).catch(error => {
         if (!this.stop.signal.aborted) {
           this.reconciledInventory = undefined;
-          this.reportError = "A BB thread update could not be processed. BB will reconcile it during sync.";
+          this.reportError = this.errorMessage(error, "A BB thread update could not be processed. BB will reconcile it during sync.");
         }
       });
     };
     this.bb.events.on("thread.idle", ({ thread, lastAssistantText }) => run(thread.id, tracked => this.idle(thread, tracked, lastAssistantText), true));
-    this.bb.events.on("thread.failed", ({ thread, error }) => run(thread.id, tracked => this.failure(thread, tracked, error)));
+    this.bb.events.on("thread.archived", ({ thread }) => {
+      const scope = this.connection?.scope;
+      return this.exclusive(async () => {
+        await this.restoreConnection();
+        const activeScope = this.connection?.scope;
+        if (!activeScope || (scope && scope !== activeScope)) return;
+        const tracked = this.journal.tracked(activeScope, thread.id);
+        if (tracked && isObservingTaskStatus(tracked.status)) {
+          await this.archived(thread, tracked);
+        }
+        for (const row of this.journal.idleRowsForThread(activeScope, thread.id)) {
+          if (row.taskId !== tracked?.taskId) await this.reportArchived(thread, row);
+        }
+      }).catch(error => {
+        if (!this.stop.signal.aborted) {
+          this.reconciledInventory = undefined;
+          this.reportError = this.errorMessage(error, "A BB thread archive could not be processed. BB will reconcile it during sync.");
+        }
+      });
+    });
+    this.bb.events.on("thread.failed", ({ thread, error }) => run(thread.id, async tracked => { await this.failure(thread, tracked, error); }));
     this.bb.events.on("turn.failed", ({ threadId, requestId, errorInfo }) => run(threadId, async tracked => {
-      if (tracked.status === "pr_opened" || tracked.followUpClaimId === null) return;
+      if (tracked.status === "pr_opened" || (tracked.status === "idle" && tracked.idleSeq > 0) || tracked.followUpClaimId === null) return;
       const signal = AbortSignal.any([this.stop.signal, this.connectionStop.signal]);
       const thread = await this.bb.sdk.threads.get({ threadId, signal });
       await this.observeFollowUp(thread, tracked, { requestId, category: errorInfo?.category });
     }));
     this.bb.events.on("interaction.pending", ({ thread, interaction }) => run(thread.id, async tracked => {
-      if (tracked.status === "pr_opened") return;
+      if (tracked.status === "pr_opened" || (tracked.status === "idle" && tracked.idleSeq > 0 && tracked.followUpClaimId !== null)) return;
       if (tracked.followUpClaimId !== null) await this.observeFollowUp(thread, tracked, { interaction });
-      else await this.interaction(thread, interaction);
+      else {
+        const signal = AbortSignal.any([this.stop.signal, this.connectionStop.signal]);
+        if (await this.interactionAllowed(thread.id, tracked, interaction, signal)) {
+          await this.interaction(thread, interaction);
+        }
+      }
     }));
   }
 
@@ -1525,22 +2276,35 @@ export class Runner {
         if (record.seq > highestSeq) highestSeq = record.seq;
         if (record.data.status !== "completed") continue;
         if (!await this.automatedContinuation(thread.id, record, signal)) continue;
-        const turnText = await this.turnAssistantText(thread.id, record, signal);
-        if (!turnText) continue;
         const current = this.journal.tracked(scope, thread.id, tracked.taskId);
         if (!current || current.followUpClaimId !== null) return;
-        const observation = `done:${record.seq}:${fingerprint(turnText)}`;
-        const legacyObservation = `idle:${record.seq}:${fingerprint(turnText)}`;
-        if (this.journal.hasReport(scope, fingerprint(thread.id, current.taskId, observation)) ||
-          this.journal.hasReport(scope, fingerprint(thread.id, current.taskId, legacyObservation))) continue;
+        const turnText = await this.turnAssistantText(thread.id, record, signal);
+        const doneObservation = `done:${record.seq}:${fingerprint(turnText)}`;
+        const idleObservation = `idle:${record.seq}:${fingerprint(turnText)}`;
+        if (this.journal.hasReport(scope, fingerprint(thread.id, current.taskId, doneObservation)) ||
+          this.journal.hasReport(scope, fingerprint(thread.id, current.taskId, idleObservation))) continue;
+        if (!turnText && record.seq <= current.idleSeq) continue;
         dto ??= await this.bb.sdk.threads.get({ threadId: thread.id, signal });
         if (dto.status !== "idle" || (dto.activeBackgroundAgentCount ?? 0) !== 0) {
+          if (dto.status === "idle" && (dto.activeBackgroundAgentCount ?? 0) > 0 &&
+            (current.status === "pr_opened" || current.status === "idle" ||
+              (current.status === "done" && !this.isTerminalDone(dto, current)))) {
+            await this.reportIdle(dto, current, turnText, `running:${record.seq}:${fingerprint(turnText)}`, false, record.seq, true);
+          }
           this.pendingDoneThreads.add(tracked.threadId);
           return;
         }
-        const ok = current.status === "done"
+        if (!turnText) {
+          if (current.status === "done" && !this.isTerminalDone(dto, current)) {
+            const ok = await this.reportIdle(dto, current, null, idleObservation, true, record.seq);
+            if (!ok) return;
+          }
+          continue;
+        }
+        const observation = dto.archivedAt !== null ? doneObservation : idleObservation;
+        const ok = current.status === "done" && this.isTerminalDone(dto, current)
           ? await this.reportAddendum(dto, current, turnText, record.seq, true)
-          : current.status === "pr_opened"
+          : current.status === "pr_opened" || current.status === "idle" || current.status === "done"
             ? await this.reportIdle(dto, current, turnText, observation, true, record.seq)
             : true;
         if (!ok) return;
@@ -1556,6 +2320,8 @@ export class Runner {
     signal: AbortSignal,
     onlyPullRequests: boolean,
     liveThreadUpdatedAt: ReadonlyMap<string, number>,
+    activeBackgroundIds: ReadonlySet<string>,
+    extendedSync: boolean,
   ) {
     const recoverable = this.journal.recoverableThreads(scope, onlyPullRequests);
     const eligiblePending = new Set<string>();
@@ -1584,6 +2350,15 @@ export class Runner {
             }
           }
         }
+        const after = this.journal.tracked(scope, thread.id, tracked.taskId);
+        if (after && after.status === "pr_opened" && thread.archivedAt !== null) {
+          if (thread.status !== "idle" && thread.status !== "error") {
+            this.pendingDoneThreads.add(tracked.threadId);
+          } else if (!this.pendingDoneThreads.has(tracked.threadId) &&
+            (thread.activity?.activeBackgroundAgentCount ?? 0) === 0) {
+            await this.reportArchived(thread, after);
+          }
+        }
         continue;
       }
       if (tracked.status === "done") {
@@ -1592,73 +2367,320 @@ export class Runner {
       }
       if (tracked.followUpClaimId !== null) {
         const dto = await this.bb.sdk.threads.get({ threadId: thread.id, signal });
-        if (thread.hasPendingInteraction) {
-          const interactions = await this.bb.sdk.threads.interactions.list({ threadId: thread.id, signal });
-          for (const interaction of interactions.filter(row => row.status === "pending")) {
-            await this.observeFollowUp(dto, tracked, { interaction });
+        const queued = thread.archivedAt !== null && tracked.idleSeq === 0 &&
+          await this.hasQueuedFollowUp(dto, signal, followUpReference(tracked.followUpClaimId, tracked.taskId));
+        let inFlight = false;
+        const pendingInteractions = thread.hasPendingInteraction
+          ? (await this.bb.sdk.threads.interactions.list({ threadId: thread.id, signal })).filter(row => row.status === "pending")
+          : [];
+        if (pendingInteractions.length) {
+          for (const interaction of pendingInteractions) {
+            if (await this.observeFollowUp(dto, tracked, { interaction })) inFlight = true;
           }
         } else {
-          await this.observeFollowUp(dto, tracked);
+          inFlight = await this.observeFollowUp(dto, tracked);
+        }
+        if (thread.archivedAt !== null) {
+          const after = this.journal.tracked(scope, thread.id, tracked.taskId);
+          if (after && isObservingTaskStatus(after.status)) {
+            if (inFlight || queued || (dto.activeBackgroundAgentCount ?? 0) > 0) {
+              if (!after.waitingBackground) {
+                this.journal.setWaitingBackground(scope, thread.id, tracked.taskId, true, after.idleSeq);
+              }
+            } else {
+              await this.reportArchived(thread, after);
+            }
+          }
         }
         continue;
       }
-      if (thread.hasPendingInteraction) {
+      if (thread.archivedAt !== null) {
+        if (thread.status === "idle") {
+          const dto = await this.bb.sdk.threads.get({ threadId: thread.id, signal });
+          if (dto.status === "idle") await this.idle(dto, tracked, null);
+          if ((dto.activeBackgroundAgentCount ?? 0) > 0) continue;
+        } else if (thread.status === "error") {
+          const dto = await this.bb.sdk.threads.get({ threadId: thread.id, signal });
+          if (dto.status === "error") await this.failure(dto, tracked);
+        } else {
+          if (thread.hasPendingInteraction) {
+            const dto = await this.bb.sdk.threads.get({ threadId: thread.id, signal });
+            const interactions = await this.bb.sdk.threads.interactions.list({ threadId: thread.id, signal });
+            for (const interaction of interactions.filter(row => row.status === "pending")) {
+              if (await this.interactionAllowed(thread.id, tracked, interaction, signal)) {
+                await this.interaction(dto, interaction);
+              }
+            }
+          }
+          if (!tracked.waitingBackground) {
+            this.journal.setWaitingBackground(scope, thread.id, tracked.taskId, true, tracked.idleSeq);
+          }
+          continue;
+        }
+        const after = this.journal.tracked(scope, thread.id, tracked.taskId);
+        if (after && isObservingTaskStatus(after.status)) await this.reportArchived(thread, after);
+      } else if (thread.hasPendingInteraction) {
         const dto = await this.bb.sdk.threads.get({ threadId: thread.id, signal });
         const interactions = await this.bb.sdk.threads.interactions.list({ threadId: thread.id, signal });
-        for (const interaction of interactions.filter(row => row.status === "pending")) await this.interaction(dto, interaction);
-      } else if (tracked.status === "idle" && thread.status === "idle") {
-        const dto = await this.bb.sdk.threads.get({ threadId: thread.id, signal });
-        if (dto.status === "idle" && (dto.activeBackgroundAgentCount ?? 0) === 0) {
-          await this.idle(dto, tracked, null);
+        for (const interaction of interactions.filter(row => row.status === "pending")) {
+          if (await this.interactionAllowed(thread.id, tracked, interaction, signal)) {
+            await this.interaction(dto, interaction);
+          }
         }
       } else if (thread.status === "idle") {
-        const { output } = await this.bb.sdk.threads.output({ threadId: thread.id, signal });
         const dto = await this.bb.sdk.threads.get({ threadId: thread.id, signal });
-        if (dto.status === "idle") await this.idle(dto, tracked, output);
+        if (dto.status === "idle") await this.idle(dto, tracked, null);
       } else if (thread.status === "error") {
         const dto = await this.bb.sdk.threads.get({ threadId: thread.id, signal });
-        if (dto.status === "error") await this.failure(dto, tracked);
+        if (dto.status === "error") {
+          const reportedFailure = await this.failure(dto, tracked);
+          if (!reportedFailure && (tracked.waitingBackground || tracked.idleSeq > 0) && (dto.activeBackgroundAgentCount ?? 0) === 0) {
+            const [latestCompleted] = tracked.idleSeq === 0
+              ? await this.bb.sdk.threads.events.list({ threadId: dto.id, types: ["turn/completed"], limit: "1", order: "desc", signal })
+              : [];
+            const hasCompleted = Boolean(
+              latestCompleted?.type === "turn/completed" &&
+              latestCompleted.data.status === "completed" &&
+              await this.idleTurnAllowed(dto.id, tracked, latestCompleted, signal),
+            );
+            const clearSeq = hasCompleted ? latestCompleted!.seq : (tracked.idleSeq || dto.latestAttentionAt || undefined);
+            await this.clearWithoutPrivateText(dto, tracked, clearSeq, hasCompleted, "bg-cleared");
+            this.pendingDoneThreads.delete(tracked.threadId);
+          }
+        }
       }
     }
 
-    // Reconcile done tasks only when their thread's updatedAt advanced beyond reconcileUpdatedAt,
-    // or when an earlier recovery saw an off-page continuation still running.
+    // Reconcile done and settled idle tasks only when their thread's updatedAt advanced beyond
+    // reconcileUpdatedAt, when an earlier recovery saw an off-page continuation still running,
+    // or when a settled idle thread just disappeared from open threads and may have been archived.
+    const justDisappeared = new Set<string>();
+    if (this.lastOpenThreadIds) {
+      for (const id of this.lastOpenThreadIds) {
+        if (!liveThreadUpdatedAt.has(id)) justDisappeared.add(id);
+      }
+    }
     const doneCandidates = this.journal.doneContinuationCandidates(scope)
       .filter(tracked => !tracked.projectId || targets.has(tracked.projectId));
-    for (const tracked of doneCandidates) eligiblePending.add(tracked.threadId);
+    const boundedIdleIds = onlyPullRequests
+      ? [...new Set([...liveThreadUpdatedAt.keys(), ...justDisappeared, ...this.pendingDoneThreads])]
+      : [];
+    const idleCandidates = (onlyPullRequests
+      ? this.journal.settledIdleCandidatesForThreads(scope, boundedIdleIds)
+      : this.journal.settledIdleCandidates(scope))
+      .filter(tracked => !tracked.projectId || targets.has(tracked.projectId));
+    for (const tracked of doneCandidates) {
+      if (tracked.followUpClaimId === null || (extendedSync && !tracked.prUrl)) eligiblePending.add(tracked.threadId);
+    }
+    for (const tracked of idleCandidates) {
+      const needsLegacyDone = !extendedSync && !tracked.legacyDoneSent;
+      const needsExtendedIdle = extendedSync && Boolean(tracked.legacyDoneSent);
+      if (tracked.isLatest === 1 && (tracked.followUpClaimId === null || needsLegacyDone || needsExtendedIdle)) {
+        eligiblePending.add(tracked.threadId);
+      }
+    }
     for (const pendingId of [...this.pendingDoneThreads]) {
       if (!eligiblePending.has(pendingId)) this.pendingDoneThreads.delete(pendingId);
     }
-    const toInspect: Tracking[] = [];
-    const unknownIds: Tracking[] = [];
+    type Candidate = Tracking & { isLatest?: 0 | 1 };
+    const toInspect: Candidate[] = [];
+    const unknownIds: Candidate[] = [];
+    const archiveCheckIds: Candidate[] = [];
     for (const tracked of doneCandidates) {
+      const canContinue = tracked.followUpClaimId === null;
+      const needsUpgradeToIdle = extendedSync && !tracked.prUrl && (!onlyPullRequests || this.pendingDoneThreads.has(tracked.threadId));
       const liveUpdatedAt = liveThreadUpdatedAt.get(tracked.threadId);
       if (liveUpdatedAt !== undefined) {
-        if (liveUpdatedAt > tracked.reconcileUpdatedAt || this.pendingDoneThreads.has(tracked.threadId)) {
+        if ((canContinue && (liveUpdatedAt > tracked.reconcileUpdatedAt || this.pendingDoneThreads.has(tracked.threadId))) || needsUpgradeToIdle) {
           toInspect.push(tracked);
         }
-      } else if (!onlyPullRequests || this.pendingDoneThreads.has(tracked.threadId)) {
+      } else if ((!onlyPullRequests && (canContinue || needsUpgradeToIdle)) ||
+        ((canContinue || (extendedSync && !tracked.prUrl)) && this.pendingDoneThreads.has(tracked.threadId))) {
         unknownIds.push(tracked);
       }
     }
+    for (const tracked of idleCandidates) {
+      const canContinue = tracked.followUpClaimId === null && tracked.isLatest === 1;
+      const needsLegacyDone = !extendedSync && tracked.isLatest === 1 && !tracked.legacyDoneSent;
+      const needsExtendedIdle = extendedSync && tracked.isLatest === 1 && Boolean(tracked.legacyDoneSent);
+      const liveUpdatedAt = liveThreadUpdatedAt.get(tracked.threadId);
+      if (liveUpdatedAt !== undefined) {
+        if ((canContinue && (liveUpdatedAt > tracked.reconcileUpdatedAt ||
+          this.pendingDoneThreads.has(tracked.threadId) || activeBackgroundIds.has(tracked.threadId))) || needsLegacyDone || needsExtendedIdle) {
+          toInspect.push(tracked);
+        }
+      } else if (!onlyPullRequests || (canContinue && this.pendingDoneThreads.has(tracked.threadId)) || needsLegacyDone || needsExtendedIdle) {
+        unknownIds.push(tracked);
+      } else if (justDisappeared.has(tracked.threadId)) {
+        archiveCheckIds.push(tracked);
+      }
+    }
+    const adoptUpgradedBackgroundChild = async (
+      thread: Pick<Thread, "id" | "projectId" | "updatedAt" | "status" | "archivedAt"> & { activity?: { activeBackgroundAgentCount?: number } },
+      tracked: Candidate,
+    ) => {
+      if (tracked.status !== "idle" || tracked.idleSeq <= 0 || tracked.followUpClaimId !== null || tracked.isLatest !== 1) return false;
+      const hasBg = (thread.activity?.activeBackgroundAgentCount ?? 0) > 0 || activeBackgroundIds.has(thread.id);
+      if (!hasBg) return false;
+      const newer = await this.bb.sdk.threads.events.list({
+        threadId: thread.id,
+        types: ["client/turn/requested", "client/turn/start", "turn/input/accepted", "turn/completed"],
+        afterSeq: String(tracked.idleSeq), limit: "1", order: "asc", signal,
+      });
+      if (newer.length > 0) return false;
+      const dto = await this.bb.sdk.threads.get({ threadId: thread.id, signal });
+      if (dto.status !== "idle" || (dto.activeBackgroundAgentCount ?? 0) === 0) return false;
+      await this.observe(dto, { status: "running" }, `running:${tracked.idleSeq}:upgraded-bg`, undefined, tracked.taskId, { idleSeq: tracked.idleSeq, waitingBackground: true });
+      return true;
+    };
+    const reconcileSettledIdleThread = async (
+      thread: Pick<Thread, "id" | "projectId" | "updatedAt" | "status" | "archivedAt"> & { activity?: { activeBackgroundAgentCount?: number } },
+      tracked: Candidate,
+    ) => {
+      if (await adoptUpgradedBackgroundChild(thread, tracked)) return;
+      if (tracked.followUpClaimId === null) {
+        await this.reconcileAutomatedContinuations(scope, thread, tracked, signal);
+      }
+      if (extendedSync && tracked.status === "done" && !tracked.prUrl && thread.archivedAt === null) {
+        const after = this.journal.tracked(scope, thread.id, tracked.taskId);
+        if (after && after.status === "done" && !after.prUrl) {
+          const dto = await this.bb.sdk.threads.get({ threadId: thread.id, signal });
+          if (dto.archivedAt === null && dto.status === "idle") {
+            const [latestCompleted] = await this.bb.sdk.threads.events.list({
+              threadId: thread.id, types: ["turn/completed"], limit: "1", order: "desc", signal,
+            });
+            const seq = Math.max(after.idleSeq, latestCompleted?.seq ?? 0, after.reconcileSeq, 1);
+            if ((dto.activeBackgroundAgentCount ?? 0) > 0) {
+              await this.observe(dto, { status: "running" }, `running:${after.turn}:${seq}:v122-upgrade`, undefined, after.taskId, { idleSeq: seq, waitingBackground: true });
+            } else {
+              await this.observe(dto, { status: "idle" }, `idle:${after.turn}:${seq}:v122-upgrade`, undefined, after.taskId, { idleSeq: seq, waitingBackground: false });
+            }
+            this.pendingDoneThreads.delete(tracked.threadId);
+          }
+        }
+      }
+      const blockedByContinuation = tracked.followUpClaimId === null && this.pendingDoneThreads.has(tracked.threadId);
+      if (!extendedSync && tracked.status === "idle" && tracked.idleSeq > 0 && tracked.isLatest === 1) {
+        const after = this.journal.tracked(scope, thread.id, tracked.taskId);
+        if (after && after.status === "idle" && !after.legacyDoneSent && !blockedByContinuation) {
+          const dto = await this.bb.sdk.threads.get({ threadId: thread.id, signal });
+          if (dto.status === "idle" && (dto.activeBackgroundAgentCount ?? 0) === 0) {
+            if (await this.observe(dto, { status: "idle" }, `idle:${after.turn}:${after.idleSeq}:${after.wireRevision}:legacy-settled`, undefined, after.taskId, { idleSeq: after.idleSeq, waitingBackground: false }, "done") &&
+              tracked.followUpClaimId !== null) {
+              this.pendingDoneThreads.delete(tracked.threadId);
+            }
+          }
+        }
+      } else if (extendedSync && tracked.status === "idle" && tracked.idleSeq > 0 && tracked.legacyDoneSent && tracked.isLatest === 1) {
+        const after = this.journal.tracked(scope, thread.id, tracked.taskId);
+        if (after && after.status === "idle" && after.legacyDoneSent && !blockedByContinuation) {
+          const dto = await this.bb.sdk.threads.get({ threadId: thread.id, signal });
+          if (dto.archivedAt === null && dto.status === "idle" && (dto.activeBackgroundAgentCount ?? 0) === 0) {
+            if (await this.observe(dto, { status: "idle" }, `idle:${after.turn}:${after.idleSeq}:${after.wireRevision}:extended-upgrade`, undefined, after.taskId, { idleSeq: after.idleSeq, waitingBackground: false }) &&
+              tracked.followUpClaimId !== null) {
+              this.pendingDoneThreads.delete(tracked.threadId);
+            }
+          }
+        }
+      }
+    };
+    const forwardPendingInteractionIfAllowed = async (
+      thread: Pick<Thread, "id"> & { hasPendingInteraction?: boolean },
+      tracked: Candidate,
+    ): Promise<boolean> => {
+      if (!thread.hasPendingInteraction || tracked.status !== "idle" || tracked.followUpClaimId !== null || tracked.isLatest !== 1) return false;
+      const dto = await this.bb.sdk.threads.get({ threadId: thread.id, signal });
+      const interactions = await this.bb.sdk.threads.interactions.list({ threadId: thread.id, signal });
+      let forwarded = false;
+      for (const interaction of interactions.filter(row => row.status === "pending")) {
+        if (await this.interactionAllowed(thread.id, tracked, interaction, signal)) {
+          if (await this.interaction(dto, interaction)) forwarded = true;
+        }
+      }
+      return forwarded;
+    };
+    const reconcileOpenSettledCandidate = async (
+      thread: Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["list"]>>[number],
+      tracked: Candidate,
+    ) => {
+      if (await forwardPendingInteractionIfAllowed(thread, tracked)) {
+        this.pendingDoneThreads.add(tracked.threadId);
+        return;
+      }
+      if (thread.status === "idle") {
+        await reconcileSettledIdleThread(thread, tracked);
+      } else if (thread.status === "error") {
+        if (tracked.status === "idle" && tracked.followUpClaimId === null && tracked.isLatest === 1) {
+          const dto = await this.bb.sdk.threads.get({ threadId: thread.id, signal });
+          if (dto.status === "error") await this.failure(dto, tracked);
+        }
+        this.journal.advanceReconcileCursor(scope, thread.id, tracked.taskId, tracked.reconcileSeq, thread.updatedAt);
+        this.pendingDoneThreads.delete(tracked.threadId);
+      } else {
+        if (tracked.status === "idle" && tracked.followUpClaimId === null && tracked.isLatest === 1) {
+          const activeSeq = await this.activeAutomatedContinuationSeq(thread.id, tracked.idleSeq, signal);
+          if (activeSeq !== undefined) {
+            const dto = await this.bb.sdk.threads.get({ threadId: thread.id, signal });
+            if (dto.archivedAt === null && dto.status !== "idle" && dto.status !== "error") {
+              await this.observe(dto, { status: "running" }, `running:${activeSeq}:automated-continuation`, undefined, tracked.taskId, { idleSeq: tracked.idleSeq });
+            }
+          }
+        }
+        this.pendingDoneThreads.add(tracked.threadId);
+      }
+    };
+    const handleArchivedIdle = async (
+      thread: Pick<Thread, "id" | "projectId" | "archivedAt" | "status" | "updatedAt"> & {
+        hasPendingInteraction?: boolean;
+        activity?: { activeBackgroundAgentCount?: number };
+      },
+      tracked: Candidate,
+    ) => {
+      const canContinue = tracked.followUpClaimId === null && tracked.isLatest === 1;
+      if (canContinue) {
+        if (thread.status !== "idle" && thread.status !== "error") {
+          await forwardPendingInteractionIfAllowed(thread, tracked);
+          this.pendingDoneThreads.add(tracked.threadId);
+          return;
+        }
+        if (thread.status === "idle") {
+          if ((thread.activity?.activeBackgroundAgentCount ?? 0) > 0) {
+            await adoptUpgradedBackgroundChild(thread, tracked);
+            await this.reconcileAutomatedContinuations(scope, thread, tracked, signal);
+            this.pendingDoneThreads.add(tracked.threadId);
+            return;
+          }
+          await this.reconcileAutomatedContinuations(scope, thread, tracked, signal);
+          if (this.pendingDoneThreads.has(tracked.threadId)) return;
+        } else if (thread.status === "error") {
+          const dto = await this.bb.sdk.threads.get({ threadId: thread.id, signal });
+          if (dto.status === "error") await this.failure(dto, tracked);
+        }
+        this.pendingDoneThreads.delete(tracked.threadId);
+      }
+      const after = this.journal.tracked(scope, thread.id, tracked.taskId);
+      if (after && after.status === "idle") await this.reportArchived(thread, after);
+    };
     for (const tracked of toInspect) {
       signal.throwIfAborted();
       const thread = (await this.bb.sdk.threads.list({ threadIds: [tracked.threadId], archived: false, signal }))[0];
       if (!thread) {
-        this.pendingDoneThreads.delete(tracked.threadId);
-      } else if (thread.status === "idle") {
-        await this.reconcileAutomatedContinuations(scope, thread, tracked, signal);
-      } else if (thread.status === "error") {
-        this.journal.advanceReconcileCursor(scope, thread.id, tracked.taskId, tracked.reconcileSeq, thread.updatedAt);
+        if (tracked.status === "idle") {
+          const archivedThread = (await this.bb.sdk.threads.list({ threadIds: [tracked.threadId], archived: true, signal }))[0];
+          if (archivedThread) {
+            await handleArchivedIdle(archivedThread, tracked);
+            continue;
+          }
+        }
         this.pendingDoneThreads.delete(tracked.threadId);
       } else {
-        this.pendingDoneThreads.add(tracked.threadId);
+        await reconcileOpenSettledCandidate(thread, tracked);
       }
     }
     for (let i = 0; i < unknownIds.length; i += 100) {
       signal.throwIfAborted();
       const batch = unknownIds.slice(i, i + 100);
-      const ids = batch.map(row => row.threadId);
+      const ids = [...new Set(batch.map(row => row.threadId))];
       const found = new Map<string, Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["list"]>>[number]>();
       for (const item of await this.bb.sdk.threads.list({ threadIds: ids, archived: false, signal })) found.set(item.id, item);
       const missing = ids.filter(id => !found.has(id));
@@ -1667,21 +2689,90 @@ export class Runner {
       }
       for (const tracked of batch) {
         const thread = found.get(tracked.threadId);
+        const latest = tracked.status === "done" || tracked.isLatest === 1;
         if (!thread) {
-          this.pendingDoneThreads.delete(tracked.threadId);
+          if (latest) this.pendingDoneThreads.delete(tracked.threadId);
           continue;
         }
-        if (thread.updatedAt <= tracked.reconcileUpdatedAt && !this.pendingDoneThreads.has(tracked.threadId)) continue;
-        if (thread.status === "idle") {
-          await this.reconcileAutomatedContinuations(scope, thread, tracked, signal);
-        } else if (thread.status === "error") {
-          this.journal.advanceReconcileCursor(scope, thread.id, tracked.taskId, tracked.reconcileSeq, thread.updatedAt);
-          this.pendingDoneThreads.delete(tracked.threadId);
-        } else {
-          this.pendingDoneThreads.add(tracked.threadId);
+        if (tracked.status === "idle" && thread.archivedAt !== null) {
+          await handleArchivedIdle(thread, tracked);
+          continue;
         }
+        const needsLegacyDone = !extendedSync && tracked.status === "idle" && tracked.idleSeq > 0 && latest && !tracked.legacyDoneSent;
+        const needsExtendedIdle = extendedSync && tracked.status === "idle" && tracked.idleSeq > 0 && latest && Boolean(tracked.legacyDoneSent);
+        const needsUpgradeToIdle = extendedSync && tracked.status === "done" && !tracked.prUrl && thread.archivedAt === null;
+        if (!latest || (tracked.followUpClaimId !== null && !needsLegacyDone && !needsExtendedIdle && !needsUpgradeToIdle)) continue;
+        if (thread.updatedAt <= tracked.reconcileUpdatedAt && !this.pendingDoneThreads.has(tracked.threadId) &&
+          !(thread.status === "idle" && ((thread.activity?.activeBackgroundAgentCount ?? 0) > 0 || needsLegacyDone || needsExtendedIdle || needsUpgradeToIdle))) continue;
+        await reconcileOpenSettledCandidate(thread, tracked);
       }
     }
+    for (let i = 0; i < archiveCheckIds.length; i += 100) {
+      signal.throwIfAborted();
+      const batch = archiveCheckIds.slice(i, i + 100);
+      const ids = [...new Set(batch.map(row => row.threadId))];
+      const found = new Map<string, Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["list"]>>[number]>();
+      for (const item of await this.bb.sdk.threads.list({ threadIds: ids, archived: true, signal })) {
+        found.set(item.id, item);
+      }
+      for (const tracked of batch) {
+        const thread = found.get(tracked.threadId);
+        if (thread && thread.archivedAt !== null) await handleArchivedIdle(thread, tracked);
+      }
+    }
+    const now = Date.now();
+    if (!onlyPullRequests) {
+      this.offPageIdleCursor = "";
+      this.lastOffPageArchiveSweepAt = now;
+    } else if (now - this.lastOffPageArchiveSweepAt >= offPageArchiveSweepMs) {
+      const offPageIds: string[] = [];
+      let cursor = this.offPageIdleCursor;
+      for (let steps = 0; steps < 5 && offPageIds.length < 100; steps++) {
+        const remaining = 100 - offPageIds.length;
+        const page = this.journal.settledIdleThreadIdsPage(scope, cursor, remaining);
+        if (!page.length) {
+          cursor = "";
+          break;
+        }
+        for (const id of page) {
+          if (!liveThreadUpdatedAt.has(id) && !justDisappeared.has(id) && !this.pendingDoneThreads.has(id)) {
+            offPageIds.push(id);
+          }
+        }
+        cursor = page.length < remaining ? "" : page.at(-1)!;
+        if (!cursor) break;
+      }
+      if (offPageIds.length) {
+        const [openRows, archivedRows] = await Promise.all([
+          this.bb.sdk.threads.list({ threadIds: offPageIds, archived: false, signal }),
+          this.bb.sdk.threads.list({ threadIds: offPageIds, archived: true, signal }),
+        ]);
+        const openById = new Map(openRows.map(row => [row.id, row]));
+        const archivedById = new Map(archivedRows.filter(row => row.archivedAt !== null).map(row => [row.id, row]));
+        const matchedIds = [...new Set([...openById.keys(), ...archivedById.keys()])];
+        if (matchedIds.length) {
+          const candidates = this.journal.settledIdleCandidatesForThreads(scope, matchedIds)
+            .filter(tracked => !tracked.projectId || targets.has(tracked.projectId));
+          for (const tracked of candidates) {
+            const archivedThread = archivedById.get(tracked.threadId);
+            if (archivedThread) {
+              await handleArchivedIdle(archivedThread, tracked);
+              continue;
+            }
+            const openThread = openById.get(tracked.threadId);
+            const needsLegacyDone = !extendedSync && tracked.isLatest === 1 && !tracked.legacyDoneSent;
+            const needsExtendedIdle = extendedSync && tracked.isLatest === 1 && Boolean(tracked.legacyDoneSent);
+            if (!openThread || tracked.isLatest !== 1 || (tracked.followUpClaimId !== null && !needsLegacyDone && !needsExtendedIdle)) continue;
+            if (openThread.updatedAt <= tracked.reconcileUpdatedAt && !this.pendingDoneThreads.has(tracked.threadId) &&
+              !(openThread.status === "idle" && ((openThread.activity?.activeBackgroundAgentCount ?? 0) > 0 || needsLegacyDone || needsExtendedIdle))) continue;
+            await reconcileOpenSettledCandidate(openThread, tracked);
+          }
+        }
+      }
+      this.offPageIdleCursor = cursor;
+      this.lastOffPageArchiveSweepAt = now;
+    }
+    this.lastOpenThreadIds = new Set(liveThreadUpdatedAt.keys());
   }
 
   sync(callerSignal?: AbortSignal) {
@@ -1844,7 +2935,9 @@ export class Runner {
       });
       const scope = fingerprint(active.credentials.runnerUrl, result.connectionId);
       if (active.scope && active.scope !== scope) active.disabledTargetIds = undefined;
+      const wasExtended = Boolean(active.extendedSync);
       active.extendedSync = result.disabledTargetIds !== undefined;
+      if (active.extendedSync && !wasExtended) this.reconciledInventory = undefined;
       active.acceptsRunOptions = result.acceptedRunOptions;
       active.disabledTargetIds = result.disabledTargetIds ?? active.disabledTargetIds;
       active.directoryRequest = result.threadDirectoryRequest;
@@ -1873,12 +2966,14 @@ export class Runner {
         if (!result.commands.length || !callerSignal?.aborted || connectionSignal.aborted || error !== signal.reason) throw error;
       }
       const advertised = new Set((sentLegacy ? snapshot.slice(0, legacyThreadLimit) : snapshot).map(thread => thread.externalThreadId));
+      const dispatchedThreadIds: string[] = [];
       for (const command of result.commands) {
         if (refused.has(command)) continue;
         connectionSignal.throwIfAborted();
         const dispatchSignal = AbortSignal.any([connectionSignal, AbortSignal.timeout(dispatchCommandTimeout)]);
         try {
-          await this.dispatch(command, { ...active, scope }, targets, advertised, base, dispatchSignal);
+          const dispatchedThreadId = await this.dispatch(command, { ...active, scope }, targets, advertised, base, dispatchSignal);
+          if (dispatchedThreadId) dispatchedThreadIds.push(dispatchedThreadId);
         } catch (error) {
           this.lastError = this.errorMessage(error, "BB could not confirm delivery of a Context command. Check the thread in BB.");
         }
@@ -1891,7 +2986,8 @@ export class Runner {
         const liveThreadUpdatedAt = new Map(openThreads.map(thread => [thread.externalThreadId, thread.updatedAt]));
         this.reconciledInventory = inventoryKey;
         try {
-          await this.reconcile(scope, targets, reconcileSignal, onlyPullRequests, liveThreadUpdatedAt);
+          await this.reconcile(scope, targets, reconcileSignal, onlyPullRequests, liveThreadUpdatedAt, activeBackgroundIds, Boolean(active.extendedSync));
+          for (const id of dispatchedThreadIds) this.lastOpenThreadIds?.add(id);
         } catch (error) {
           this.reconciledInventory = undefined;
           throw error;
