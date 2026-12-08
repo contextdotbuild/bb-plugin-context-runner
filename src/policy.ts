@@ -47,19 +47,40 @@ export function isAutomatedContinuationInitiator(initiator: string | undefined):
   return initiator === "agent" || initiator === "system";
 }
 
+export function parsePrReference(text: string): { prUrl: string; prState: NonNullable<Report["prState"]>; explicit: boolean } | undefined {
+  const prUrl = text.match(/https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*(?=$|[\s)\]>,.!?#`"'])/)?.[0];
+  if (!prUrl) return undefined;
+  const heading = text.slice(0, text.indexOf(prUrl)).trim().toLowerCase().split(/\s+/);
+  const verb = heading[0] === "i" ? 1 : 0;
+  const object = heading.slice(verb + 1).join(" ");
+  const action = heading[verb];
+  const directReference = ["", "the pr", "the pr:"].includes(object);
+  if (directReference && action === "merged") return { prUrl, prState: "merged", explicit: true };
+  if (directReference && action === "closed") return { prUrl, prState: "closed", explicit: true };
+  if (directReference && action === "reopened") return { prUrl, prState: "open", explicit: true };
+  return { prUrl, prState: "open", explicit: false };
+}
+
+export function resolvePullRequestState(options: {
+  prUrl: string;
+  linked?: { url: string; state: NonNullable<Report["prState"]> };
+  inferredState?: Report["prState"];
+  inferredExplicit?: boolean;
+  trackedUrl?: string | null;
+  trackedState?: Report["prState"] | null;
+}): NonNullable<Report["prState"]> {
+  if (options.linked?.url === options.prUrl) return options.linked.state;
+  const sameTracked = options.trackedUrl === options.prUrl && options.trackedState ? options.trackedState : undefined;
+  if (sameTracked && !options.inferredExplicit) return sameTracked;
+  return options.inferredState ?? sameTracked ?? "open";
+}
+
 export function idleProgress(lastAssistantText: string | null, completed = false): Progress {
   const text = lastAssistantText?.trim() ?? "";
-  const prUrl = text.match(/https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*(?=$|[\s)\]>,.!?#`"'])/)?.[0];
-  if (prUrl) {
-    const heading = text.slice(0, text.indexOf(prUrl)).trim().toLowerCase().split(/\s+/);
-    const verb = heading[0] === "i" ? 1 : 0;
-    const object = heading.slice(verb + 1).join(" ");
-    const action = heading[verb];
-    const directReference = ["", "the pr", "the pr:"].includes(object);
-    const prState = directReference && action === "merged" ? "merged"
-      : directReference && action === "closed" ? "closed" : "open";
-    const summary = text === prUrl ? undefined : boundSummary(text, SUMMARY_LIMIT);
-    return summary ? { status: "pr_opened", prUrl, prState, summary } : { status: "pr_opened", prUrl, prState };
+  const ref = parsePrReference(text);
+  if (ref) {
+    const summary = text === ref.prUrl ? undefined : boundSummary(text, SUMMARY_LIMIT);
+    return summary ? { status: "pr_opened", prUrl: ref.prUrl, prState: ref.prState, summary } : { status: "pr_opened", prUrl: ref.prUrl, prState: ref.prState };
   }
   const status = completed ? "done" : "idle";
   return text ? { status, summary: boundSummary(text, SUMMARY_LIMIT) } : { status };
