@@ -90,15 +90,7 @@ const context = createHttpsServer({ key: await readFile(key), cert: await readFi
 await new Promise(accept => context.listen(0, "127.0.0.1", accept));
 const contextUrl = `https://127.0.0.1:${context.address().port}`;
 const runnerUrl = `${contextUrl}/mcp/runner`;
-const environment = {
-  PATH: process.env.PATH,
-  BB_TELEMETRY: "false",
-  NODE_EXTRA_CA_CERTS: cert,
-  XDG_CONFIG_HOME: join(directory, "config"),
-  XDG_STATE_HOME: join(directory, "state"),
-  XDG_CACHE_HOME: join(directory, "cache"),
-  XDG_DATA_HOME: join(directory, "data"),
-};
+const environment = { PATH: process.env.PATH, BB_TELEMETRY: "false", NODE_EXTRA_CA_CERTS: cert };
 const cliEnv = { ...environment, BB_DATA_DIR: directory, BB_SERVER_URL: bbUrl };
 const launcher = spawn(process.execPath, [app, ...args, "--server-bind-host", "127.0.0.1", "--no-in-app-updates"], {
   env: environment, stdio: ["ignore", "ignore", "inherit"],

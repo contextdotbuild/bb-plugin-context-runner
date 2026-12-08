@@ -2205,7 +2205,11 @@ test("runs the Context brief after reloading with only an unadmitted BB row", as
   });
   await cli("sync-now");
   assert.deepEqual(queuedBriefs.map(brief => brief.split("\n").slice(-3)), [
-    ["Update the parser.", "", "End your final reply with what you checked, where, and what you did not check."],
+    [
+      "Update the parser.",
+      "",
+      "Open your final reply with the verdict, recommendations, and any decisions needed. End your final reply with what you checked, where, and what you did not check.",
+    ],
   ]);
   assert.ok(threads.get(pending.id)?.archivedAt);
   assert.equal(restarted.inspection.sdk.callsTo("threads.spawn").length, 1);
@@ -2549,7 +2553,7 @@ test("reports a later BB completion after an earlier idle event", async t => {
   finishTurn(thread.id, "resumed-turn", "The checks passed.");
   await emit("thread.idle", { thread, lastAssistantText: "The checks passed." });
   assert.deepEqual(observed.posts.map(report => [report.status, report.summary]), [
-    ["idle", "Waiting for the provider."], ["done", "The checks passed."],
+    ["idle", "Waiting for the provider."], ["idle", "The checks passed."],
   ]);
 });
 
@@ -2589,13 +2593,14 @@ test("preserves queued terminal reports across an endpoint rollback", async t =>
   await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Tests passed." });
   const queued = observed.attempts.at(-1)!;
   assert.equal(queued.outboxId, fixture.commands.commands[0].outboxId);
+  assert.equal(queued.status, "idle");
   observed.strictLegacy = true;
   observed.disabledTargetIds = undefined;
   observed.invalidReport = false;
   observed.commands = [];
   await cli("sync-now");
   const { outboxId: _unsupported, ...expected } = queued;
-  assert.deepEqual(observed.reports.at(-1), expected);
+  assert.deepEqual(observed.reports.at(-1), { ...expected, status: "done" });
   assert.equal(observed.policyChecks.at(-1)?.openThreads, undefined);
 });
 
@@ -2641,11 +2646,12 @@ test("uses the originating command when a legacy report retries after an endpoin
   await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Tests passed." });
   const queued = observed.attempts.at(-1)!;
   assert.equal(queued.outboxId, undefined);
+  assert.equal(queued.status, "done");
   observed.disabledTargetIds = [];
   observed.invalidReport = false;
   observed.commands = [];
   await cli("sync-now");
-  assert.deepEqual(observed.reports.at(-1), { ...queued, outboxId: fixture.commands.commands[0].outboxId });
+  assert.deepEqual(observed.reports.at(-1), { ...queued, status: "idle", outboxId: fixture.commands.commands[0].outboxId });
 });
 
 test("a queued legacy report keeps its fallback after a new command takes over the task", async t => {
@@ -2855,21 +2861,21 @@ test("F3 & F4: finishes done when background agent clears without new text and r
   await cli("sync-now");
   const thread = threads.get("thr_new")!;
 
-  // F3: Turn finishes with 1 background agent active -> reports idle.
+  // F3: Turn finishes with 1 background agent active -> stays running.
   const waiting = { ...thread, status: "idle" as const, activeBackgroundAgentCount: 1 };
   threads.set(thread.id, waiting);
   finishTurn(thread.id, "start", "Waiting on child verification lane.");
   await harness.behavior.emitThreadEvent("thread.idle", { thread: waiting, lastAssistantText: "Waiting on child verification lane." });
-  assert.equal(observed.posts.at(-1)?.status, "idle");
+  assert.equal(observed.posts.at(-1)?.status, "running");
 
-  // Background agent clears WITHOUT a new parent turn or text change -> MUST now report done!
+  // Background agent clears WITHOUT a new parent turn or text change -> settles to idle (unarchived)!
   const cleared = { ...thread, status: "idle" as const, activeBackgroundAgentCount: 0 };
   threads.set(thread.id, cleared);
   await harness.behavior.emitThreadEvent("thread.idle", { thread: cleared, lastAssistantText: "Waiting on child verification lane." });
-  assert.equal(observed.posts.at(-1)?.status, "done");
+  assert.equal(observed.posts.at(-1)?.status, "idle");
   assert.equal(observed.posts.at(-1)?.summary, "Waiting on child verification lane.");
 
-  // F4: Runner reloads (simulating restart) after a post-done automated continuation completed while offline.
+  // F4: Runner reloads (simulating restart) after a post-idle automated continuation completed while offline.
   const beforeReloadCount = observed.posts.length;
   const offlineReq = requestTurn(thread.id, [{ type: "text", text: "staging deploy done", mentions: [] }], { initiator: "system" });
   acceptTurn(thread.id, offlineReq, "offline-walk");
@@ -2880,7 +2886,7 @@ test("F3 & F4: finishes done when background agent clears without new text and r
   await reload();
   await cli("sync-now");
   assert.equal(observed.posts.length, beforeReloadCount + 1);
-  assert.equal(observed.posts.at(-1)?.status, "done");
+  assert.equal(observed.posts.at(-1)?.status, "idle");
   assert.equal(observed.posts.at(-1)?.summary, missedText);
 
   // Subsequent reload without any new turn must NOT re-post the recovered addendum.
@@ -2927,9 +2933,9 @@ test("keeps task idle while background agents are active and retries legacy 4000
   threads.set(thread.id, waiting);
   finishTurn(thread.id, "start", "Waiting on child verification lane.");
   await harness.behavior.emitThreadEvent("thread.idle", { thread: waiting, lastAssistantText: "Waiting on child verification lane." });
-  assert.equal(observed.posts.at(-1)?.status, "idle");
+  assert.equal(observed.posts.at(-1)?.status, "running");
 
-  // Once background agents finish, report completes; if an older server rejects >4000 chars, retry bounded at 4000.
+  // Once background agents finish, report settles to idle; if an older server rejects >4000 chars, retry bounded at 4000.
   const longText = `START_${"a".repeat(3000)}_${"b".repeat(3000)}_VERIFIED_TAIL`;
   const ready = { ...thread, status: "idle" as const, activeBackgroundAgentCount: 0 };
   threads.set(thread.id, ready);
@@ -2939,7 +2945,7 @@ test("keeps task idle while background agents are active and retries legacy 4000
   finishTurn(thread.id, "final", longText);
   await harness.behavior.emitThreadEvent("thread.idle", { thread: ready, lastAssistantText: longText });
   const retriedSummary = String(observed.posts.at(-1)?.summary ?? "");
-  assert.equal(observed.posts.at(-1)?.status, "done");
+  assert.equal(observed.posts.at(-1)?.status, "idle");
   assert.ok(retriedSummary.length > 0 && retriedSummary.length <= 4000);
   assert.ok(retriedSummary.startsWith("START_"));
   assert.ok(retriedSummary.endsWith("_VERIFIED_TAIL"));
@@ -2956,7 +2962,7 @@ test("F11 & F12: blocks thread-wide private text on empty system turn and blocks
   threads.set(thread.id, thread);
   finishTurn(thread.id, "start", "Initial task done.");
   await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Initial task done." });
-  assert.equal(observed.posts.at(-1)?.status, "done");
+  assert.equal(observed.posts.at(-1)?.status, "idle");
   const basePosts = observed.posts.length;
 
   // F11: Private human turn writes secret text; later system turn completes with NO assistant message of its own.
@@ -3033,12 +3039,12 @@ test("F13, F14, F15, F16, F17, F18: recovers multiple missed continuations acros
     texts.set(thread.id, "Parent done, waiting on child.");
     finishTurn(thread.id, "start", "Parent done, waiting on child.");
     await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Parent done, waiting on child." });
-    assert.equal(observed.posts.at(-1)?.status, "idle");
+    assert.equal(observed.posts.at(-1)?.status, "running");
 
-    // Child finishes silently without emitting thread.idle. Next ordinary sync-now must promote idle -> done!
+    // Child finishes silently without emitting thread.idle. Next ordinary sync-now must settle running -> idle!
     threads.set(thread.id, { ...thread, activeBackgroundAgentCount: 0 });
     await cli("sync-now");
-    assert.equal(observed.posts.at(-1)?.status, "done");
+    assert.equal(observed.posts.at(-1)?.status, "idle");
     assert.equal(observed.posts.at(-1)?.summary, "Parent done, waiting on child.");
   }
 
@@ -3129,7 +3135,7 @@ test("F13, F14, F15, F16, F17, F18: recovers multiple missed continuations acros
     threads.set(thread.id, thread);
     finishTurn(thread.id, "start", "Parent waiting on background agent.");
     await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "Parent waiting on background agent." });
-    assert.equal(observed.posts.at(-1)?.status, "idle");
+    assert.equal(observed.posts.at(-1)?.status, "running");
 
     // Human gets a private answer while idle event is missed, then child clears.
     const humanReq = requestTurn(thread.id, [{ type: "text", text: "private q", mentions: [] }], { initiator: "user" });
@@ -3138,7 +3144,7 @@ test("F13, F14, F15, F16, F17, F18: recovers multiple missed continuations acros
     texts.set(thread.id, "PRIVATE_WHILE_IDLE_SECRET");
     threads.set(thread.id, { ...threads.get(thread.id)!, activeBackgroundAgentCount: 0 });
     await cli("sync-now");
-    assert.equal(observed.reports.at(-1)?.status, "done");
+    assert.equal(observed.reports.at(-1)?.status, "idle");
     assert.equal(observed.posts.some(p => String(p.summary ?? "").includes("PRIVATE_WHILE_IDLE_SECRET")), false);
   }
 
@@ -3288,14 +3294,15 @@ test("F13, F14, F15, F16, F17, F18: recovers multiple missed continuations acros
     observed.commands = [];
     await reload();
     await cli("sync-now");
-    assert.equal(observed.posts.some(p => p.summary === "Verification while PR open after child clears."), false);
-    // Child clears without another idle event; next ordinary unchanged-inventory sync-now MUST deliver it!
+    assert.equal(observed.posts.at(-1)?.status, "running");
+    assert.equal(observed.posts.at(-1)?.summary, "Verification while PR open after child clears.");
+    // Child clears without another idle event; next ordinary unchanged-inventory sync-now MUST settle back to pr_opened!
     threads.set(thread.id, { ...threads.get(thread.id)!, activeBackgroundAgentCount: 0 });
     await cli("sync-now");
-    assert.equal(observed.posts.some(p => p.summary === "Verification while PR open after child clears."), true);
+    assert.equal(observed.reports.at(-1)?.status, "pr_opened");
 
-    // F42, F47, F48, F49, F50: Open-PR thread enters pending set while child active, enters error (deletes pending ID without delivering),
-    // and when it later returns to idle with updatedAt > reconcileUpdatedAt, ordinary poll recovers the deferred verification once.
+    // F42, F47, F48, F49, F50: Open-PR thread reports running while child active, enters error (clears back to pr_opened and deletes pending ID),
+    // and when it later returns to idle with updatedAt > reconcileUpdatedAt, ordinary poll settles once then stops re-scanning.
     const reconciledUpdatedAt = threads.get(thread.id)!.updatedAt;
     const rCheck2 = requestTurn(thread.id, [{ type: "text", text: "bg check 2", mentions: [] }], { initiator: "system" });
     acceptTurn(thread.id, rCheck2, "open-pr-bg-2");
@@ -3304,24 +3311,21 @@ test("F13, F14, F15, F16, F17, F18: recovers multiple missed continuations acros
     threads.set(thread.id, { ...threads.get(thread.id)!, activeBackgroundAgentCount: 1 });
     const f47Reloaded = await reload();
     await cli("sync-now");
+    assert.equal(observed.posts.at(-1)?.status, "running");
+    assert.equal(observed.posts.at(-1)?.summary, "Paused open-PR check that then errors.");
     threads.set(thread.id, { ...threads.get(thread.id)!, status: "error", activeBackgroundAgentCount: 0 });
     await cli("sync-now");
-    assert.equal(observed.posts.some(p => p.summary === "Paused open-PR check that then errors."), false);
+    assert.equal(observed.reports.at(-1)?.status, "pr_opened");
     const f47EventsWhileErrored = f47Reloaded.inspection.sdk.callsTo("threads.events.list").length;
     await cli("sync-now");
     assert.equal(f47Reloaded.inspection.sdk.callsTo("threads.events.list").length, f47EventsWhileErrored);
-    assert.equal(observed.posts.some(p => p.summary === "Paused open-PR check that then errors."), false);
     // F49: Prove error cleared pendingDoneThreads: at updatedAt === reconciledUpdatedAt, idle poll makes 0 event calls.
     threads.set(thread.id, { ...threads.get(thread.id)!, status: "idle", updatedAt: reconciledUpdatedAt });
     await cli("sync-now");
     assert.equal(f47Reloaded.inspection.sdk.callsTo("threads.events.list").length, f47EventsWhileErrored);
-    assert.equal(observed.posts.some(p => p.summary === "Paused open-PR check that then errors."), false);
-    // F48 & F50: With the actual deferredUpdatedAt > reconciledUpdatedAt, ordinary poll delivers once then stops re-scanning!
-    const postsBeforeIdleRecovery = observed.posts.length;
+    // F48 & F50: With the actual deferredUpdatedAt > reconciledUpdatedAt, ordinary poll finishes once then stops re-scanning!
     threads.set(thread.id, { ...threads.get(thread.id)!, status: "idle", updatedAt: deferredUpdatedAt });
     await cli("sync-now");
-    assert.equal(observed.posts.length, postsBeforeIdleRecovery + 1);
-    assert.equal(observed.posts.at(-1)?.summary, "Paused open-PR check that then errors.");
     const f48EventsAfterDelivered = f47Reloaded.inspection.sdk.callsTo("threads.events.list").length;
     await cli("sync-now");
     assert.equal(f47Reloaded.inspection.sdk.callsTo("threads.events.list").length, f48EventsAfterDelivered);
@@ -3381,7 +3385,7 @@ test("F13, F14, F15, F16, F17, F18: recovers multiple missed continuations acros
     finishTurn(thread.id, "empty-sys-0");
     threads.set(thread.id, { ...threads.get(thread.id)!, activeBackgroundAgentCount: 0 });
     await cli("sync-now");
-    assert.equal(observed.reports.at(-1)?.status, "done");
+    assert.equal(observed.reports.at(-1)?.status, "idle");
     assert.equal(observed.posts.some(p => String(p.summary ?? "").includes("SECRET_IDLE_SEQ_ZERO_ANSWER")), false);
   }
 
@@ -3539,7 +3543,9 @@ test("F13, F14, F15, F16, F17, F18: recovers multiple missed continuations acros
     const listByIdCount = () => latestHarness.inspection.sdk.callsTo("threads.list")
       .filter(([arg]) => Array.isArray((arg as { threadIds?: string[] } | undefined)?.threadIds) &&
         (arg as { threadIds: string[] }).threadIds.includes(thread.id)).length;
-    threads.set(thread.id, { ...threads.get(thread.id)!, archivedAt: null, status: "error", updatedAt: threads.get(thread.id)!.updatedAt + 10 });
+    threads.set(thread.id, { ...threads.get(thread.id)!, archivedAt: null, status: "idle", updatedAt: threads.get(thread.id)!.updatedAt + 5 });
+    await cli("sync-now");
+    threads.set(thread.id, { ...threads.get(thread.id)!, status: "error", updatedAt: threads.get(thread.id)!.updatedAt + 10 });
     await cli("sync-now");
     const errUpdatedAt = threads.get(thread.id)!.updatedAt;
     const listCallsAfterError = listByIdCount();
@@ -3558,6 +3564,2927 @@ test("F13, F14, F15, F16, F17, F18: recovers multiple missed continuations acros
     const listCallsBeforeReenable = listByIdCount();
     await cli("sync-now");
     assert.equal(listByIdCount(), listCallsBeforeReenable);
+  }
+});
+
+test("v1.2.2: keeps quiet resumable turns idle until archived or PR terminal, stays loop-safe, preserves privacy fences, blocks casual PR citations, and avoids duplicating reply guidance", async t => {
+  // 1. Quiet resumable turn -> idle (not done), no loop, no fast-polling, automated continuation stays idle, private turns/interactions/errors blocked, follow-up resumes, archive -> done without duplicate summary.
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, requestTurn, acceptTurn, finishTurn, lastRequest } = fake(t, fetcher);
+    await connect({ cli, finish });
+    const start = fixture.commands.commands[0];
+    observed.commands = [start];
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    const longReply = `VERDICT: Ready.\n${"x".repeat(4500)}\n${"y".repeat(4500)}\nChecked: unit tests. Not checked: mobile.`;
+    finishTurn(thread.id, "start", longReply);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: longReply });
+    const firstPost = observed.posts.at(-1)!;
+    assert.equal(firstPost.status, "idle");
+    assert.equal(firstPost.prUrl, undefined);
+    assert.ok(String(firstPost.summary).startsWith("VERDICT: Ready."));
+    assert.ok(String(firstPost.summary).endsWith("Checked: unit tests. Not checked: mobile."));
+    assert.ok(String(firstPost.summary).length <= 7500);
+
+    // Repeated thread.idle and periodic sync-now must NOT convert idle -> done or spin events.list!
+    const countAfterFirst = observed.reports.length;
+    observed.commands = [];
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: longReply });
+    await cli("sync-now");
+    const eventsAfterSettle = harness.inspection.sdk.callsTo("threads.events.list").length;
+    await cli("sync-now");
+    await cli("sync-now");
+    assert.equal(observed.reports.length, countAfterFirst);
+    assert.equal(harness.inspection.sdk.callsTo("threads.events.list").length, eventsAfterSettle);
+
+    // Automated continuation delivers new summary still as idle (unarchived, no PR).
+    const sysReq = requestTurn(thread.id, [{ type: "text", text: "child verification complete", mentions: [] }], { initiator: "agent" });
+    acceptTurn(thread.id, sysReq, "auto-cont");
+    finishTurn(thread.id, "auto-cont", "Automated verification note.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "Automated verification note." });
+    assert.equal(observed.posts.at(-1)?.status, "idle");
+    assert.equal(observed.posts.at(-1)?.summary, "Automated verification note.");
+    const countAfterAuto = observed.reports.length;
+
+    // Private human turn, private interaction, and private failure on settled idle thread MUST NOT leak or clobber idle.
+    const humanReq = requestTurn(thread.id, [{ type: "text", text: "private side chat", mentions: [] }], { initiator: "user" });
+    acceptTurn(thread.id, humanReq, "human-side");
+    await harness.behavior.emitThreadEvent("interaction.pending", {
+      thread: threads.get(thread.id)!,
+      interaction: {
+        id: "int-private-idle", threadId: thread.id, turnId: "human-side", createdAt: 0, resolvedAt: null,
+        statusReason: null, resolution: null, status: "pending", providerId: "provider", providerRequestId: "req",
+        providerThreadId: "provider-thread", payload: { kind: "user_question", questions: [
+          { id: "q1", prompt: "PRIVATE_IDLE_QUESTION", allowFreeText: true, multiSelect: false },
+        ] },
+      },
+    });
+    finishTurn(thread.id, "human-side", "PRIVATE_IDLE_ANSWER");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "PRIVATE_IDLE_ANSWER" });
+    await harness.behavior.emitThreadEvent("thread.failed", { thread: { ...threads.get(thread.id)!, status: "error", latestAttentionAt: 99 }, error: "PRIVATE_IDLE_ERROR" });
+    assert.equal(observed.reports.length, countAfterAuto);
+    assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE_IDLE_/);
+
+    // Approved Context follow-up resumes running -> idle, then archiving reports done WITHOUT re-sending the summary.
+    observed.commands = [{ ...start, kind: "message", externalThreadId: thread.id, text: "Follow up on edge case.",
+      outboxId: "msg-idle-1", idempotencyKey: "msg-idle-1" }];
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "running");
+    finishTurn(thread.id, lastRequest(), "Follow-up answer ready.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "Follow-up answer ready." });
+    assert.equal(observed.posts.at(-1)?.status, "idle");
+    assert.equal(observed.posts.at(-1)?.summary, "Follow-up answer ready.");
+
+    // Archiving a message-resumed settled idle thread (observed via periodic sync) -> status: done with NO duplicate summary.
+    const postsBeforeArchive = observed.posts.length;
+    threads.set(thread.id, { ...threads.get(thread.id)!, archivedAt: 1796150009000 });
+    observed.commands = [];
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "done");
+    assert.equal(observed.reports.at(-1)?.summary, undefined);
+    assert.equal(observed.posts.length, postsBeforeArchive);
+  }
+
+  // 2. Live thread.archived event on settled idle & pr_opened threads, plus offline missed continuation + archive in one done report.
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, reload, cli, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    const start = fixture.commands.commands[0];
+    observed.commands = [start];
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Initial research summary.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "Initial research summary." });
+    assert.equal(observed.posts.at(-1)?.status, "idle");
+
+    // Offline automated continuation completes, then thread is archived while offline -> delivered as one done report with summary!
+    const req = requestTurn(thread.id, [{ type: "text", text: "final check", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, req, "final-auto");
+    finishTurn(thread.id, "final-auto", "Final automated check before archive.");
+    threads.set(thread.id, { ...threads.get(thread.id)!, archivedAt: 1796150010000 });
+    observed.commands = [];
+    const reportsBefore = observed.reports.length;
+    await reload();
+    await cli("sync-now");
+    const afterArchiveReports = observed.reports.slice(reportsBefore);
+    assert.equal(afterArchiveReports.length, 1);
+    assert.equal(afterArchiveReports[0]?.status, "done");
+    assert.equal(afterArchiveReports[0]?.summary, "Final automated check before archive.");
+  }
+
+  // 3. Live thread.archived on settled idle without missed turns -> emits done with no duplicate summary; hasRunning is false on settled idle.
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Settled quiet summary.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "Settled quiet summary." });
+    assert.equal(observed.posts.at(-1)?.status, "idle");
+    const archivedThread = { ...threads.get(thread.id)!, archivedAt: 1796150011000 };
+    threads.set(thread.id, archivedThread);
+    const postsBefore = observed.posts.length;
+    await harness.behavior.emitThreadEvent("thread.archived", { thread: archivedThread });
+    assert.equal(observed.reports.at(-1)?.status, "done");
+    assert.equal(observed.reports.at(-1)?.summary, undefined);
+    assert.equal(observed.posts.length, postsBefore);
+  }
+
+  // 4. Casual PR citations in research prose do NOT hijack prUrl or flip to pr_opened/done; open-PR thread ignores casual older PR citations.
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    const researchReply = "Delayed notice for PR #7657 (see https://github.com/example/test/pull/7657). Recommend keeping the current guard.";
+    finishTurn(thread.id, "start", researchReply);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: researchReply });
+    assert.equal(observed.posts.at(-1)?.status, "idle");
+    assert.equal(observed.posts.at(-1)?.prUrl, undefined);
+    assert.equal(observed.posts.at(-1)?.prState, undefined);
+
+    // Now an automated continuation opens its own PR, and a subsequent continuation casually cites PR #7657 -> tracked PR stays #8001!
+    const ownPr = "https://github.com/example/test/pull/8001";
+    const openReq = requestTurn(thread.id, [{ type: "text", text: "open pr", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, openReq, "open-own");
+    finishTurn(thread.id, "open-own", `Opened ${ownPr}`);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: `Opened ${ownPr}` });
+    assert.equal(observed.posts.at(-1)?.status, "pr_opened");
+    assert.equal(observed.posts.at(-1)?.prUrl, ownPr);
+
+    const citeReq = requestTurn(thread.id, [{ type: "text", text: "compare pr", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, citeReq, "cite-old");
+    finishTurn(thread.id, "cite-old", "Compared against https://github.com/example/test/pull/7657 — all checks green.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "Compared against https://github.com/example/test/pull/7657 — all checks green." });
+    assert.equal(observed.posts.at(-1)?.status, "pr_opened");
+    assert.equal(observed.posts.at(-1)?.prUrl, undefined);
+    assert.equal(observed.posts.at(-1)?.summary, "Compared against https://github.com/example/test/pull/7657 — all checks green.");
+  }
+
+  // 5. Prompt guidance avoids duplicating closing sentence when Context's server already includes it.
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish } = fake(t, fetcher);
+    await connect({ cli, finish });
+    const start = fixture.commands.commands[0];
+    const closingOnly = "End your final reply with what you checked, where, and what you did not check.";
+    const both = `Open your final reply with the verdict, recommendations, and any decisions needed. ${closingOnly}`;
+    observed.commands = [
+      { ...start, outboxId: "dedup-1", idempotencyKey: "dedup-1", taskId: "task-d1", text: `Review the parser.\n\n${closingOnly}` },
+      { ...start, outboxId: "dedup-2", idempotencyKey: "dedup-2", taskId: "task-d2", text: `Review the lexer.\n\n${both}` },
+    ];
+    await cli("sync-now");
+    const spawns = harness.inspection.sdk.callsTo("threads.spawn").map(call => String((call[0] as Parameters<Sdk["threads"]["spawn"]>[0]).prompt ?? ""));
+    assert.equal(spawns.length, 2);
+    assert.equal(spawns[0].split(closingOnly).length - 1, 1);
+    assert.ok(spawns[0].includes("Open your final reply with the verdict, recommendations, and any decisions needed."));
+    assert.equal(spawns[1].split(closingOnly).length - 1, 1);
+    assert.equal(spawns[1].split("Open your final reply with").length - 1, 1);
+  }
+
+  // 6. Journal.hasRunning returns false for settled idle rows (no 5s fast-poll spin).
+  {
+    const { bb, harness } = createFakePluginHost();
+    t.after(() => harness.lifecycle.dispose());
+    const journal = new Journal(bb.storage);
+    const db = bb.storage.database();
+    db.prepare("INSERT INTO tracking (scope, threadId, taskId, status, turn, idleSeq) VALUES (?, ?, ?, 'idle', 1, 4)")
+      .run("scope", "thr_settled_idle", "task_idle");
+    assert.equal(journal.hasRunning("scope"), false);
+    assert.equal(journal.settledIdleCandidates("scope").length, 1);
+    assert.equal(journal.recoverableThreads("scope", true).length, 0);
+  }
+});
+
+test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v1.2.1 upgrade takeover guard, bg-active continuations/follow-ups, archiving running follow-ups & superseded tasks, and negated PR verbs", async t => {
+  // F1: Parent goes idle with bg agent before turn/completed (idleSeq=0), runner restarts, private human turn finishes, child clears -> ZERO private leak!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, reload, cli, finish, threads, texts, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 1 };
+    threads.set(thread.id, thread);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Waiting before completion." });
+    assert.equal(observed.posts.at(-1)?.status, "running");
+
+    await reload();
+    const hReq = requestTurn(thread.id, [{ type: "text", text: "private question", mentions: [] }], { initiator: "user" });
+    acceptTurn(thread.id, hReq, "priv-f1");
+    finishTurn(thread.id, "priv-f1", "TOP_SECRET_F1_AFTER_RESTART");
+    texts.set(thread.id, "TOP_SECRET_F1_AFTER_RESTART");
+    threads.set(thread.id, { ...threads.get(thread.id)!, activeBackgroundAgentCount: 0 });
+    observed.commands = [];
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "idle");
+    assert.doesNotMatch(JSON.stringify(observed.reports), /TOP_SECRET_F1_AFTER_RESTART/);
+  }
+
+  // F2: Unarchived start emits idle before turn/completed (idleSeq=0), later completion recorded without another idle event -> periodic sync recovers it!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Preliminary pause." });
+    assert.equal(observed.posts.at(-1)?.status, "idle");
+    finishTurn(thread.id, "start", "Final answer recorded later.");
+    await cli("sync-now");
+    assert.equal(observed.posts.at(-1)?.status, "idle");
+    assert.equal(observed.posts.at(-1)?.summary, "Final answer recorded later.");
+  }
+
+  // F3: Direct upgrade from v1.2.1 (idle row with idleSeq > 0 while child is still active) blocks takeover by another conversation!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, run, finish, threads, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    const start = fixture.commands.commands[0];
+    observed.commands = [start];
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Settled before simulated 1.2.1 active child.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "Settled before simulated 1.2.1 active child." });
+    // Simulate a v1.2.1 upgraded row where status='idle', idleSeq>0, and BB still has activeBackgroundAgentCount: 1.
+    threads.set(thread.id, { ...threads.get(thread.id)!, activeBackgroundAgentCount: 1 });
+    observed.commands = [{ ...start, kind: "message", taskId: "task-takeover-f3", externalThreadId: thread.id,
+      outboxId: "outbox-f3", idempotencyKey: "idem-f3", text: "Take over." }];
+    assert.match((await run("sync-now")).stderr ?? "", /another conversation still needs this BB thread/);
+    assert.equal(harness.inspection.sdk.callsTo("threads.send").length, 0);
+  }
+
+  // F4: Settled start receives automated continuation whose parent finishes with active child -> reports running, blocks takeover, then settles to idle!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, run, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    const start = fixture.commands.commands[0];
+    observed.commands = [start];
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Initial settled reply.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "Initial settled reply." });
+    assert.equal(observed.posts.at(-1)?.status, "idle");
+
+    const contReq = requestTurn(thread.id, [{ type: "text", text: "auto wake", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, contReq, "auto-bg-f4");
+    finishTurn(thread.id, "auto-bg-f4", "Started child verifier.");
+    threads.set(thread.id, { ...threads.get(thread.id)!, activeBackgroundAgentCount: 1 });
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "Started child verifier." });
+    assert.equal(observed.posts.at(-1)?.status, "running");
+
+    observed.commands = [{ ...start, kind: "message", taskId: "task-takeover-f4", externalThreadId: thread.id,
+      outboxId: "outbox-f4", idempotencyKey: "idem-f4", text: "Hijack during child." }];
+    assert.match((await run("sync-now")).stderr ?? "", /another conversation still needs this BB thread/);
+    assert.equal(harness.inspection.sdk.callsTo("threads.send").length, 0);
+
+    observed.commands = [];
+    threads.set(thread.id, { ...threads.get(thread.id)!, activeBackgroundAgentCount: 0 });
+    await cli("sync-now");
+    assert.equal(observed.posts.at(-1)?.status, "idle");
+    assert.equal(observed.posts.at(-1)?.summary, "Started child verifier.");
+  }
+
+  // F5: Message-resumed follow-up finishes with active child -> reports running, blocks takeover, settles to idle when child clears!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, run, finish, threads, finishTurn, lastRequest } = fake(t, fetcher);
+    await connect({ cli, finish });
+    const start = fixture.commands.commands[0];
+    observed.commands = [start];
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Initial reply.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "Initial reply." });
+
+    observed.commands = [{ ...start, kind: "message", externalThreadId: thread.id, text: "Run check with child.",
+      outboxId: "msg-f5", idempotencyKey: "msg-f5" }];
+    await cli("sync-now");
+    finishTurn(thread.id, lastRequest(), "Follow-up waiting on child.");
+    threads.set(thread.id, { ...threads.get(thread.id)!, activeBackgroundAgentCount: 1 });
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "Follow-up waiting on child." });
+    assert.equal(observed.posts.at(-1)?.status, "running");
+
+    observed.commands = [{ ...start, kind: "message", taskId: "task-takeover-f5", externalThreadId: thread.id,
+      outboxId: "outbox-f5-takeover", idempotencyKey: "idem-f5-takeover", text: "Hijack follow-up." }];
+    assert.match((await run("sync-now")).stderr ?? "", /another conversation still needs this BB thread/);
+
+    observed.commands = [];
+    threads.set(thread.id, { ...threads.get(thread.id)!, activeBackgroundAgentCount: 0 });
+    await cli("sync-now");
+    assert.equal(observed.posts.at(-1)?.status, "idle");
+    assert.equal(observed.posts.at(-1)?.summary, "Follow-up waiting on child.");
+  }
+
+  // F6: Archiving a message-resumed thread while follow-up is queued (not yet accepted) reports done immediately.
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    const start = fixture.commands.commands[0];
+    observed.commands = [start];
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Initial reply.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "Initial reply." });
+
+    harness.sdk.stub("threads.send", async ({ threadId, input }: Parameters<Sdk["threads"]["send"]>[0]) => ({
+      ok: true, delivery: "queued",
+      queuedMessage: makeQueueEntry({ threadId, originPluginId: "bb-plugin-context-runner", content: input }),
+    }));
+    observed.commands = [{ ...start, kind: "message", externalThreadId: thread.id, text: "Queued follow-up.",
+      outboxId: "msg-f6", idempotencyKey: "msg-f6" }];
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "running");
+    const archivedThread = { ...threads.get(thread.id)!, status: "active" as const, archivedAt: 1796150099000 };
+    threads.set(thread.id, archivedThread);
+    await harness.behavior.emitThreadEvent("thread.archived", { thread: archivedThread });
+    assert.equal(observed.reports.at(-1)?.status, "done");
+  }
+
+  // F108: Live thread.archived arrives while accepted follow-up foreground turn is still active with 0 children ->
+  // MUST defer done and deliver the final answer once the foreground turn finishes!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    const start = fixture.commands.commands[0];
+    observed.commands = [start];
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 0 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Initial reply.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "Initial reply." });
+
+    let followUpReq = "";
+    harness.sdk.stub("threads.send", async ({ threadId, input }: Parameters<Sdk["threads"]["send"]>[0]) => {
+      followUpReq = requestTurn(threadId, input);
+      return { ok: true, delivery: "sent" };
+    });
+    observed.commands = [{ ...start, kind: "message", externalThreadId: thread.id, text: "Accepted follow-up.",
+      outboxId: "msg-f108", idempotencyKey: "msg-f108" }];
+    await cli("sync-now");
+    observed.commands = [];
+    acceptTurn(thread.id, followUpReq, "fu-f108");
+    const archivedThread = { ...threads.get(thread.id)!, status: "active" as const, archivedAt: 1796150099108, activeBackgroundAgentCount: 0 };
+    threads.set(thread.id, archivedThread);
+    await harness.behavior.emitThreadEvent("thread.archived", { thread: archivedThread });
+    assert.equal(observed.reports.some(r => r.status === "done"), false);
+
+    finishTurn(thread.id, "fu-f108", "F108 archived follow-up final answer.");
+    threads.set(thread.id, { ...archivedThread, status: "idle" });
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "F108 archived follow-up final answer." });
+    assert.equal(observed.reports.at(-1)?.status, "done");
+    assert.equal(observed.reports.at(-1)?.summary, "F108 archived follow-up final answer.");
+  }
+
+  // F7: Task A settles idle, Task B takes over thread, user archives thread -> BOTH Task A and Task B receive done!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, finishTurn, lastRequest } = fake(t, fetcher);
+    await connect({ cli, finish });
+    const start = fixture.commands.commands[0];
+    observed.commands = [start];
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Task A settled.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "Task A settled." });
+    assert.equal(observed.posts.at(-1)?.status, "idle");
+
+    observed.commands = [{ ...start, kind: "message", taskId: "task-b-f7", externalThreadId: thread.id,
+      outboxId: "msg-b-f7", idempotencyKey: "msg-b-f7", text: "Task B question." }];
+    await cli("sync-now");
+    finishTurn(thread.id, lastRequest(), "Task B settled.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "Task B settled." });
+    assert.equal(observed.posts.at(-1)?.taskId, "task-b-f7");
+    assert.equal(observed.posts.at(-1)?.status, "idle");
+
+    const beforeArchive = observed.reports.length;
+    const archivedThread = { ...threads.get(thread.id)!, archivedAt: 1796150100000 };
+    threads.set(thread.id, archivedThread);
+    observed.commands = [];
+    await cli("sync-now");
+    const archiveReports = observed.reports.slice(beforeArchive).filter(r => r.status === "done");
+    assert.deepEqual(new Set(archiveReports.map(r => r.taskId)), new Set([start.taskId, "task-b-f7"]));
+  }
+
+  // F8: Negated merge phrase on an open PR without linked PR status does NOT flip the PR to merged/done!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    const prUrl = "https://github.com/example/test/pull/12";
+    finishTurn(thread.id, "start", `Opened ${prUrl}`);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: `Opened ${prUrl}` });
+    assert.equal(observed.posts.at(-1)?.status, "pr_opened");
+
+    const negReq = requestTurn(thread.id, [{ type: "text", text: "status check", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, negReq, "neg-f8");
+    finishTurn(thread.id, "neg-f8", `I have not yet merged ${prUrl} because CI is running.`);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: `I have not yet merged ${prUrl} because CI is running.` });
+    const qReq2 = requestTurn(thread.id, [{ type: "text", text: "ask markdown", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, qReq2, "q-f22-md");
+    finishTurn(thread.id, "q-f22-md", `Merged [the PR](${prUrl})?`);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: `Merged [the PR](${prUrl})?` });
+    assert.equal(observed.posts.at(-1)?.status, "pr_opened");
+    assert.equal(observed.posts.at(-1)?.prState, "open");
+  }
+
+  // F13 & F14: Settled start reused privately with active background agent must NOT flip to running, leak private question, or leak private answer when child clears.
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Initial settled start.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "Initial settled start." });
+    const reportsAfterSettle = observed.reports.length;
+
+    const humanReq = requestTurn(thread.id, [{ type: "text", text: "private side task", mentions: [] }], { initiator: "user" });
+    acceptTurn(thread.id, humanReq, "priv-bg-f13");
+    finishTurn(thread.id, "priv-bg-f13", "PRIVATE_F13_BG_ANSWER");
+    threads.set(thread.id, { ...threads.get(thread.id)!, activeBackgroundAgentCount: 1 });
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "PRIVATE_F13_BG_ANSWER" });
+    await harness.behavior.emitThreadEvent("interaction.pending", {
+      thread: threads.get(thread.id)!,
+      interaction: {
+        id: "int-f14-private", threadId: thread.id, turnId: "priv-bg-f13", createdAt: 0, resolvedAt: null,
+        statusReason: null, resolution: null, status: "pending", providerId: "provider", providerRequestId: "req",
+        providerThreadId: "provider-thread", payload: { kind: "user_question", questions: [
+          { id: "q1", prompt: "PRIVATE_F14_BG_QUESTION", allowFreeText: true, multiSelect: false },
+        ] },
+      },
+    });
+    threads.set(thread.id, { ...threads.get(thread.id)!, activeBackgroundAgentCount: 0 });
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "PRIVATE_F13_BG_ANSWER" });
+    observed.commands = [];
+    await cli("sync-now");
+    assert.equal(observed.reports.length, reportsAfterSettle);
+    assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE_F13_BG_ANSWER|PRIVATE_F14_BG_QUESTION/);
+  }
+
+  // F17 & F36: Live thread.archived failure uses safe archive fallback for unrecognized Error (never leaking private paths)
+  // while preserving safe named causes (bbError / RunnerError).
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, fixtureState, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Settled before archive error.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "Settled before archive error." });
+    harness.sdk.stub("projects.list", async () => { throw new Error("ENOENT: /clients/acme-secret/repo"); });
+    await harness.behavior.emitThreadEvent("thread.archived", { thread: { ...threads.get(thread.id)!, archivedAt: 1796150200000 } });
+    const status = JSON.parse(await cli("status"));
+    assert.equal(status.lastError, "A BB thread archive could not be processed. BB will reconcile it during sync.");
+    assert.doesNotMatch(String(status.lastError), /acme-secret/);
+
+    harness.sdk.stub("projects.list", async () => { throw Object.assign(new Error("private"), { code: "provider_unavailable" }); });
+    await harness.behavior.emitThreadEvent("thread.archived", { thread: { ...threads.get(thread.id)!, archivedAt: 1796150200001 } });
+    const namedStatus = JSON.parse(await cli("status"));
+    assert.match(String(namedStatus.lastError), /configured provider is unavailable/);
+    fixtureState.unavailableProjects = false;
+  }
+
+  // F18: Archived idle start thread with a stale pending BB interaction during offline recovery reports done (not waiting_for_input).
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { reload, cli, finish, threads } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, archivedAt: 1796150300000 };
+    threads.set(thread.id, thread);
+    observed.commands = [];
+    const reloaded = await reload();
+    reloaded.sdk.stub("threads.list", async ({ archived }: Parameters<Sdk["threads"]["list"]>[0] = {}) =>
+      archived === true ? [{
+        ...thread, hasPendingInteraction: true,
+        activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 0, activeGoalCount: 0, activePlanModeCount: 0, activeWorkflowCount: 0 },
+      }] : []);
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "done");
+  }
+
+  // F19: Mixed-input follow-up that reported waiting_for_input transitions to running when parent completes with active child, then settles idle when child clears!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    const start = fixture.commands.commands[0];
+    observed.commands = [start];
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Initial reply.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "Initial reply." });
+
+    const ordinaryInput = [{ type: "text" as const, text: "Private input", mentions: [] }];
+    harness.sdk.stub("threads.send", async ({ threadId, input }: Parameters<Sdk["threads"]["send"]>[0]) => {
+      const req = requestTurn(threadId, [...ordinaryInput, ...input]);
+      acceptTurn(threadId, req, "mixed-bg-turn");
+      return { ok: true, delivery: "sent" };
+    });
+    observed.commands = [{ ...start, kind: "message", externalThreadId: thread.id, text: "Follow up.",
+      outboxId: "msg-f19", idempotencyKey: "msg-f19" }];
+    await cli("sync-now");
+    await harness.behavior.emitThreadEvent("interaction.pending", {
+      thread: threads.get(thread.id)!,
+      interaction: {
+        id: "int-f19", threadId: thread.id, turnId: "mixed-bg-turn", createdAt: 0, resolvedAt: null,
+        statusReason: null, resolution: null, status: "pending", providerId: "provider", providerRequestId: "req",
+        providerThreadId: "provider-thread", payload: { kind: "user_question", questions: [
+          { id: "q1", prompt: "Mixed question?", allowFreeText: true, multiSelect: false },
+        ] },
+      },
+    });
+    assert.equal(observed.reports.at(-1)?.status, "waiting_for_input");
+
+    finishTurn(thread.id, "mixed-bg-turn", "PRIVATE_MIXED_BG_ANSWER");
+    threads.set(thread.id, { ...threads.get(thread.id)!, activeBackgroundAgentCount: 1 });
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "PRIVATE_MIXED_BG_ANSWER" });
+    assert.equal(observed.reports.at(-1)?.status, "running");
+
+    observed.commands = [];
+    threads.set(thread.id, { ...threads.get(thread.id)!, activeBackgroundAgentCount: 0 });
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "idle");
+    assert.equal(observed.reports.at(-1)?.summary, undefined);
+    assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE_MIXED_BG_ANSWER/);
+  }
+
+  // F20: settledIdleCandidatesForThreads bounds SQLite scans to the active live thread window without scanning unrelated retained idle history.
+  {
+    const { bb, harness } = createFakePluginHost();
+    t.after(() => harness.lifecycle.dispose());
+    const journal = new Journal(bb.storage);
+    const db = bb.storage.database();
+    db.prepare("INSERT INTO tracking (scope, threadId, taskId, status, turn, idleSeq) VALUES (?, ?, ?, 'idle', 1, 2)")
+      .run("scope", "thr_shared", "task_a");
+    db.prepare("INSERT INTO tracking (scope, threadId, taskId, status, turn, idleSeq) VALUES (?, ?, ?, 'idle', 2, 5)")
+      .run("scope", "thr_shared", "task_b");
+    db.prepare("INSERT INTO tracking (scope, threadId, taskId, status, turn, idleSeq) VALUES (?, ?, ?, 'idle', 1, 3)")
+      .run("scope", "thr_old_offpage", "task_old");
+    const rows = journal.settledIdleCandidatesForThreads("scope", ["thr_shared"]);
+    assert.equal(rows.length, 2);
+    assert.equal(rows.find(r => r.taskId === "task_a")?.isLatest, 0);
+    assert.equal(rows.find(r => r.taskId === "task_b")?.isLatest, 1);
+    assert.equal(journal.settledIdleCandidatesForThreads("scope", []).length, 0);
+  }
+
+  // F21: Private user-question interaction while settled start is temporarily running for an automated continuation with a child is blocked!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Initial settled start.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "Initial settled start." });
+
+    const autoReq = requestTurn(thread.id, [{ type: "text", text: "auto wake", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, autoReq, "auto-f21");
+    finishTurn(thread.id, "auto-f21", "Launched child check.");
+    threads.set(thread.id, { ...threads.get(thread.id)!, activeBackgroundAgentCount: 1 });
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "Launched child check." });
+    assert.equal(observed.posts.at(-1)?.status, "running");
+
+    const humanReq = requestTurn(thread.id, [{ type: "text", text: "private side prompt", mentions: [] }], { initiator: "user" });
+    acceptTurn(thread.id, humanReq, "priv-f21");
+    const beforeInteraction = observed.reports.length;
+    await harness.behavior.emitThreadEvent("interaction.pending", {
+      thread: threads.get(thread.id)!,
+      interaction: {
+        id: "int-f21-priv", threadId: thread.id, turnId: "priv-f21", createdAt: 0, resolvedAt: null,
+        statusReason: null, resolution: null, status: "pending", providerId: "provider", providerRequestId: "req",
+        providerThreadId: "provider-thread", payload: { kind: "user_question", questions: [
+          { id: "q1", prompt: "PRIVATE_F21_QUESTION", allowFreeText: true, multiSelect: false },
+        ] },
+      },
+    });
+    await harness.behavior.emitThreadEvent("interaction.pending", {
+      thread: threads.get(thread.id)!,
+      interaction: {
+        id: "int-f21-priv-no-turn", threadId: thread.id, turnId: null, createdAt: 0, resolvedAt: null,
+        statusReason: null, resolution: null, status: "pending", providerId: "provider", providerRequestId: "req2",
+        providerThreadId: "provider-thread", payload: { kind: "user_question", questions: [
+          { id: "q2", prompt: "PRIVATE_F21_NO_TURN_QUESTION", allowFreeText: true, multiSelect: false },
+        ] },
+      } as unknown as Parameters<typeof harness.behavior.emitThreadEvent<"interaction.pending">>[1]["interaction"],
+    });
+    await harness.behavior.emitThreadEvent("interaction.pending", {
+      thread: threads.get(thread.id)!,
+      interaction: {
+        id: "int-f21-priv-unaccepted", threadId: thread.id, turnId: "unaccepted-turn", createdAt: 0, resolvedAt: null,
+        statusReason: null, resolution: null, status: "pending", providerId: "provider", providerRequestId: "req3",
+        providerThreadId: "provider-thread", payload: { kind: "user_question", questions: [
+          { id: "q3", prompt: "PRIVATE_F21_UNACCEPTED_QUESTION", allowFreeText: true, multiSelect: false },
+        ] },
+      },
+    });
+    assert.equal(observed.reports.length, beforeInteraction);
+    assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE_F21/);
+  }
+
+  // F22 & F23: Questions about open PR do not merge/close it, and "Opened [#12](url)." associates the PR!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    const prUrl = "https://github.com/example/test/pull/12";
+    finishTurn(thread.id, "start", `Opened [#12](${prUrl}).`);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: `Opened [#12](${prUrl}).` });
+    assert.equal(observed.posts.at(-1)?.status, "pr_opened");
+    assert.equal(observed.posts.at(-1)?.prUrl, prUrl);
+
+    const qReq = requestTurn(thread.id, [{ type: "text", text: "ask", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, qReq, "q-f22");
+    finishTurn(thread.id, "q-f22", `Have you merged ${prUrl}?`);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: `Have you merged ${prUrl}?` });
+    const qReq2 = requestTurn(thread.id, [{ type: "text", text: "ask markdown", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, qReq2, "q-f22-md");
+    finishTurn(thread.id, "q-f22-md", `Merged [the PR](${prUrl})?`);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: `Merged [the PR](${prUrl})?` });
+    assert.equal(observed.posts.at(-1)?.status, "pr_opened");
+    assert.equal(observed.posts.at(-1)?.prState, "open");
+  }
+
+  // F24: Task A settled idle, offline automated continuation completes, reconnect sync leases Task B message -> Task A receives its missed answer before Task B takes over!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, reload, cli, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    const start = fixture.commands.commands[0];
+    observed.commands = [start];
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Task A initial settled.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "Task A initial settled." });
+
+    // Offline automated continuation for Task A completes.
+    const aReq = requestTurn(thread.id, [{ type: "text", text: "auto finish", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, aReq, "auto-f24");
+    finishTurn(thread.id, "auto-f24", "Task A missed automated answer.");
+
+    await reload();
+    observed.commands = [{ ...start, kind: "message", taskId: "task-b-f24", externalThreadId: thread.id,
+      outboxId: "msg-b-f24", idempotencyKey: "msg-b-f24", text: "Task B takeover." }];
+    await cli("sync-now");
+    assert.equal(observed.posts.some(p => p.taskId === start.taskId && p.summary === "Task A missed automated answer."), true);
+    assert.equal(observed.reports.some(r => r.taskId === "task-b-f24" && r.status === "running"), true);
+  }
+
+  // F25 & F28: Preliminary empty or nonempty idle recovers newly available output without turn/completed,
+  // deduplicates unchanged output, and NEVER leaks private human output even if a later system request has no output yet!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, texts } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Preliminary summary." });
+    assert.equal(observed.reports.at(-1)?.status, "idle");
+    assert.equal(observed.reports.at(-1)?.summary, "Preliminary summary.");
+    texts.set(thread.id, "Available final output without turn/completed.");
+    await cli("sync-now");
+    assert.equal(observed.posts.at(-1)?.status, "idle");
+    assert.equal(observed.posts.at(-1)?.summary, "Available final output without turn/completed.");
+    const countAfterOutput = observed.posts.length;
+    await cli("sync-now");
+    assert.equal(observed.posts.length, countAfterOutput);
+  }
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, texts, requestTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: null });
+    assert.equal(observed.reports.at(-1)?.status, "idle");
+    requestTurn(thread.id, [{ type: "text", text: "private human turn", mentions: [] }], { initiator: "user" });
+    texts.set(thread.id, "PRIVATE_F28_HUMAN_ANSWER");
+    requestTurn(thread.id, [{ type: "text", text: "empty system wake", mentions: [] }], { initiator: "system" });
+    const countBefore = observed.posts.length;
+    await cli("sync-now");
+    assert.equal(observed.posts.length, countBefore);
+    assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE_F28_HUMAN_ANSWER/);
+  }
+
+  // F26 & F36: Unrecognized SDK failure during thread.idle reports safe "thread update" message (NOT "thread archive", NOT raw error path).
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    harness.sdk.stub("projects.list", async () => { throw new Error("ENOENT: /clients/private-client-id/repo"); });
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: { ...threads.get("thr_new")!, status: "idle" }, lastAssistantText: "Done." });
+    const status = JSON.parse(await cli("status"));
+    assert.equal(status.lastError, "A BB thread update could not be processed. BB will reconcile it during sync.");
+    assert.doesNotMatch(String(status.lastError), /archive|private-client-id/);
+  }
+
+  // F27: Unarchived off-page settled idle thread is NOT repeatedly queried via threads.list({ archived: true }) on ordinary periodic syncs!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, reload, cli, finish, threads, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Settled before going off-page.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "Settled before going off-page." });
+    // Push thr_new off the 200-thread openThreads page by adding 205 filler threads ahead of it.
+    const existingEntries = [...threads.entries()];
+    threads.clear();
+    for (let i = 0; i < 205; i++) {
+      const id = `thr_f27_filler_${i}`;
+      threads.set(id, makeThreadResponse({ id, projectId: project.id, status: "idle", title: id }));
+    }
+    for (const [id, item] of existingEntries) threads.set(id, item);
+    observed.commands = [];
+    const reloaded = await reload();
+    await cli("sync-now"); // Full sync once
+    const archiveLookupsBefore = reloaded.inspection.sdk.callsTo("threads.list")
+      .filter(([arg]) => (arg as { archived?: boolean; threadIds?: string[] } | undefined)?.archived === true &&
+        Boolean((arg as { threadIds?: string[] }).threadIds?.includes(thread.id))).length;
+    await cli("sync-now"); // Ordinary periodic sync 1
+    await cli("sync-now"); // Ordinary periodic sync 2
+    const archiveLookupsAfter = reloaded.inspection.sdk.callsTo("threads.list")
+      .filter(([arg]) => (arg as { archived?: boolean; threadIds?: string[] } | undefined)?.archived === true &&
+        Boolean((arg as { threadIds?: string[] }).threadIds?.includes(thread.id))).length;
+    assert.equal(archiveLookupsAfter, archiveLookupsBefore);
+
+    // F34: When the off-page thread is later archived with a missed live event and unchanged inventory,
+    // the periodic bounded off-page archive sweep discovers it and reports done!
+    threads.set(thread.id, { ...threads.get(thread.id)!, archivedAt: 1796150900000 });
+    const realNow = Date.now;
+    try {
+      Date.now = () => realNow() + 10 * 60_000 + 1;
+      await cli("sync-now");
+    } finally {
+      Date.now = realNow;
+    }
+    assert.equal(observed.reports.at(-1)?.status, "done");
+  }
+
+  // F29: Private human turn failure while an automated continuation has an active background child does NOT fail the Context task!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, records, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Initial settled start.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "Initial settled start." });
+
+    const autoReq = requestTurn(thread.id, [{ type: "text", text: "auto wake", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, autoReq, "auto-f29");
+    finishTurn(thread.id, "auto-f29", "Running verifier child.");
+    threads.set(thread.id, { ...threads.get(thread.id)!, activeBackgroundAgentCount: 1 });
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "Running verifier child." });
+    assert.equal(observed.posts.at(-1)?.status, "running");
+
+    const humanReq = requestTurn(thread.id, [{ type: "text", text: "private turn", mentions: [] }], { initiator: "user" });
+    acceptTurn(thread.id, humanReq, "priv-f29");
+    const seq = (records.at(-1)?.seq ?? 0) + 1;
+    records.push({
+      id: `ev-${seq}`, threadId: thread.id, seq, createdAt: Date.now(), scope: { kind: "turn", turnId: "priv-f29" },
+      type: "system/error", data: { code: "unknown", message: "Permission denied on private command" },
+    });
+    const countBeforeFail = observed.reports.length;
+    await harness.behavior.emitThreadEvent("thread.failed", {
+      thread: { ...threads.get(thread.id)!, status: "error", latestAttentionAt: 99 }, error: "Permission denied",
+    });
+    assert.equal(observed.reports.length, countBeforeFail);
+  }
+
+  // F30: Parent emits idle before turn/completed while child is active; child clears without turn/completed -> sync clears running to idle!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, texts } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 1 };
+    threads.set(thread.id, thread);
+    texts.set(thread.id, "Waiting for child without turn/completed.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Waiting for child without turn/completed." });
+    assert.equal(observed.posts.at(-1)?.status, "running");
+
+    threads.set(thread.id, { ...thread, activeBackgroundAgentCount: 0 });
+    await cli("sync-now");
+    assert.equal(observed.posts.at(-1)?.status, "idle");
+  }
+
+  // F31: Merged PR announcement while a background verifier is still active stays running until verifier clears, then emits done!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const prUrl = "https://github.com/example/test/pull/31";
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 1 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", `Merged ${prUrl}`);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: `Merged ${prUrl}` });
+    assert.equal(observed.posts.at(-1)?.status, "running");
+    assert.equal(observed.posts.at(-1)?.prState, "merged");
+
+    threads.set(thread.id, { ...thread, activeBackgroundAgentCount: 0 });
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "done");
+    assert.equal(observed.posts.at(-1)?.prState, "merged");
+  }
+
+  // F32: "I opened a PR: <url>" associates the PR and reports pr_opened!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    const prUrl = "https://github.com/example/test/pull/32";
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", `I opened a PR: ${prUrl}`);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: `I opened a PR: ${prUrl}` });
+    assert.equal(observed.posts.at(-1)?.status, "pr_opened");
+    assert.equal(observed.posts.at(-1)?.prUrl, prUrl);
+  }
+
+  // F33: Legacy v1.2.1 unarchived done start transitions to idle when a new automated continuation finishes without a PR!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, reload, cli, finish, threads, storage, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Legacy v1.2.1 completed turn.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Legacy v1.2.1 completed turn." });
+    // Simulate a pre-upgrade v1.2.1 row stored as status='done' with no PR and unarchived thread.
+    storage.database().prepare("UPDATE tracking SET status = 'done' WHERE threadId = ?").run(thread.id);
+    const reloaded = await reload();
+    const autoReq = requestTurn(thread.id, [{ type: "text", text: "post-upgrade auto", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, autoReq, "auto-f33");
+    finishTurn(thread.id, "auto-f33", "Post-upgrade automated continuation answer.");
+    await reloaded.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "Post-upgrade automated continuation answer." });
+    assert.equal(observed.posts.at(-1)?.status, "idle");
+    assert.equal(observed.posts.at(-1)?.summary, "Post-upgrade automated continuation answer.");
+  }
+
+  // F29 (stale automated error): Older automated error before idleSeq or superseded by a private human turn does NOT authorize a live private failure!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, records, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Settled start.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "Settled start." });
+
+    const autoReq = requestTurn(thread.id, [{ type: "text", text: "auto wake", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, autoReq, "auto-f29-stale");
+    const errSeq = (records.at(-1)?.seq ?? 0) + 1;
+    records.push({
+      id: `ev-${errSeq}`, threadId: thread.id, seq: errSeq, createdAt: Date.now(), scope: { kind: "turn", turnId: "auto-f29-stale" },
+      type: "provider/error", data: { providerThreadId: "provider-thread", message: "Transient rate limit", errorInfo: { category: "rate-limit", httpStatusCode: null, providerCode: null } },
+    });
+    finishTurn(thread.id, "auto-f29-stale", "Recovered and launched child.");
+    threads.set(thread.id, { ...threads.get(thread.id)!, activeBackgroundAgentCount: 1 });
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "Recovered and launched child." });
+    assert.equal(observed.posts.at(-1)?.status, "running");
+
+    // Private human turn fails without storing a new error record -> old automated error MUST NOT authorize failing the Context task!
+    requestTurn(thread.id, [{ type: "text", text: "private failing turn", mentions: [] }], { initiator: "user" });
+    const reportsBefore = observed.reports.length;
+    await harness.behavior.emitThreadEvent("thread.failed", {
+      thread: { ...threads.get(thread.id)!, status: "error", latestAttentionAt: 123 }, error: "Permission denied",
+    });
+    assert.equal(observed.reports.length, reportsBefore);
+  }
+
+  // F33 (no-text continuation): Legacy v1.2.1 unarchived PR-less done start upgrades to idle even when automated continuation has no assistant text (live & reconcile)!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, reload, cli, finish, threads, storage, records, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Legacy v1.2.1 done.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Legacy v1.2.1 done." });
+    storage.database().prepare("UPDATE tracking SET status = 'done' WHERE threadId = ?").run(thread.id);
+    const reloaded = await reload();
+    const autoReq = requestTurn(thread.id, [{ type: "text", text: "silent auto", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, autoReq, "silent-f33");
+    const doneSeq = (records.at(-1)?.seq ?? 0) + 1;
+    records.push({
+      id: `ev-${doneSeq}`, threadId: thread.id, seq: doneSeq, createdAt: Date.now(), scope: { kind: "turn", turnId: "silent-f33" },
+      type: "turn/completed", data: { providerThreadId: "provider-thread", status: "completed" },
+    });
+    threads.set(thread.id, { ...threads.get(thread.id)!, updatedAt: 500 });
+    observed.commands = [];
+    const reportsBefore = observed.reports.length;
+    await cli("sync-now");
+    assert.equal(observed.reports.length, reportsBefore + 1);
+    assert.equal(observed.reports.at(-1)?.status, "idle");
+    // Archiving now emits done, proving the persisted row truly transitioned from 'done' back to 'idle'.
+    await reloaded.behavior.emitThreadEvent("thread.archived", { thread: { ...threads.get(thread.id)!, archivedAt: 1796150999000 } });
+    assert.equal(observed.reports.length, reportsBefore + 2);
+    assert.equal(observed.reports.at(-1)?.status, "done");
+  }
+
+  // F35 (TOCTOU): Private human turn arriving between history check and threads.output is discarded and NEVER posted to Context!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, requestTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: null });
+    const countBefore = observed.reports.length;
+    harness.sdk.stub("threads.output", async () => {
+      // Simulate private human turn arriving right as threads.output is read!
+      requestTurn(thread.id, [{ type: "text", text: "private race turn", mentions: [] }], { initiator: "user" });
+      return { output: "PRIVATE_F35_RACE_ANSWER" };
+    });
+    await cli("sync-now");
+    assert.equal(observed.reports.length, countBefore);
+    assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE_F35_RACE_ANSWER/);
+  }
+
+  // F37: Open PR announced while verifier runs + private human turn finishes + verifier clears -> returns to pr_opened (NOT idle) without leaking private text!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const prUrl = "https://github.com/example/test/pull/37";
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 1 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", `- Opened PR #37: ${prUrl}`);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: `- Opened PR #37: ${prUrl}` });
+    assert.equal(observed.posts.at(-1)?.status, "running");
+    assert.equal(observed.posts.at(-1)?.prUrl, prUrl);
+
+    // Private human turn completes on parent, then verifier clears.
+    const hReq = requestTurn(thread.id, [{ type: "text", text: "private check", mentions: [] }], { initiator: "user" });
+    acceptTurn(thread.id, hReq, "priv-f37");
+    finishTurn(thread.id, "priv-f37", "PRIVATE_F37_ANSWER");
+    threads.set(thread.id, { ...thread, activeBackgroundAgentCount: 0 });
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "pr_opened");
+    assert.equal(observed.reports.at(-1)?.prState, "open");
+    assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE_F37_ANSWER/);
+  }
+
+  // F38: Background-waiting start reports legitimate waiting_for_input; question resolves & child finishes with missed live idle -> ordinary sync recovers settled idle!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 1 };
+    threads.set(thread.id, thread);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Waiting with child." });
+    assert.equal(observed.posts.at(-1)?.status, "running");
+
+    await harness.behavior.emitThreadEvent("interaction.pending", {
+      thread,
+      interaction: {
+        id: "int-f38", threadId: thread.id, turnId: null, createdAt: 0, resolvedAt: null,
+        statusReason: null, resolution: null, status: "pending", providerId: "provider", providerRequestId: "req-f38",
+        providerThreadId: "provider-thread", payload: { kind: "user_question", questions: [
+          { id: "q1", prompt: "Approve F38 migration?", allowFreeText: true, multiSelect: false },
+        ] },
+      } as unknown as Parameters<typeof harness.behavior.emitThreadEvent<"interaction.pending">>[1]["interaction"],
+    });
+    assert.equal(observed.posts.at(-1)?.status, "waiting_for_input");
+
+    // Question resolves and child clears with NO live idle event -> ordinary sync (unchanged inventory) must settle idle!
+    threads.set(thread.id, { ...thread, activeBackgroundAgentCount: 0 });
+    finishTurn(thread.id, "start", "F38 finished after approval.");
+    await cli("sync-now");
+    assert.equal(observed.posts.at(-1)?.status, "idle");
+    assert.equal(observed.posts.at(-1)?.summary, "F38 finished after approval.");
+  }
+
+  // F39: Missed automated continuation with no assistant text that leaves a child running transitions settled idle start to running during reconciliation!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, records, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Settled start before silent child launch.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Settled start before silent child launch." });
+    assert.equal(observed.posts.at(-1)?.status, "idle");
+
+    // Offline automated continuation completes with NO assistant message and leaves a background child running.
+    const autoReq = requestTurn(thread.id, [{ type: "text", text: "spawn child silently", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, autoReq, "silent-bg-f39");
+    const doneSeq = (records.at(-1)?.seq ?? 0) + 1;
+    records.push({
+      id: `ev-${doneSeq}`, threadId: thread.id, seq: doneSeq, createdAt: Date.now(), scope: { kind: "turn", turnId: "silent-bg-f39" },
+      type: "turn/completed", data: { providerThreadId: "provider-thread", status: "completed" },
+    });
+    threads.set(thread.id, { ...thread, updatedAt: 600, activeBackgroundAgentCount: 1 });
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "running");
+  }
+
+  // F40 & F41: Markdown bullet PR announcement associates PR, and query-param merge URL reports merged/done!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    const prUrl = "https://github.com/example/test/pull/40";
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", `Done:\n- Opened PR #40: ${prUrl}`);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: `Done:\n- Opened PR #40: ${prUrl}` });
+    assert.equal(observed.posts.at(-1)?.status, "pr_opened");
+    assert.equal(observed.posts.at(-1)?.prUrl, prUrl);
+
+    const mergeReq = requestTurn(thread.id, [{ type: "text", text: "merge check", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, mergeReq, "merge-f41");
+    finishTurn(thread.id, "merge-f41", `Merged ${prUrl}?tab=conversation`);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: `Merged ${prUrl}?tab=conversation` });
+    assert.equal(observed.posts.at(-1)?.status, "done");
+    assert.equal(observed.posts.at(-1)?.prState, "merged");
+  }
+
+  // F42 (P0): Private BB turn emitting an assistant message and finishing with status failed MUST NOT leak partial text on idle with null lastAssistantText!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, records, requestTurn, acceptTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    const privReq = requestTurn(thread.id, [{ type: "text", text: "private failing turn", mentions: [] }], { initiator: "user" });
+    acceptTurn(thread.id, privReq, "priv-failed-f42");
+    const msgSeq = (records.at(-1)?.seq ?? 0) + 1;
+    records.push({
+      id: `ev-${msgSeq}`, threadId: thread.id, seq: msgSeq, createdAt: Date.now(), scope: { kind: "turn", turnId: "priv-failed-f42" },
+      type: "item/completed", data: { providerThreadId: "provider-thread", item: { id: "m1", type: "agentMessage", text: "PRIVATE_F42_PARTIAL_LEAK" } },
+    });
+    const failSeq = (records.at(-1)?.seq ?? 0) + 1;
+    records.push({
+      id: `ev-${failSeq}`, threadId: thread.id, seq: failSeq, createdAt: Date.now(), scope: { kind: "turn", turnId: "priv-failed-f42" },
+      type: "turn/completed", data: { providerThreadId: "provider-thread", status: "failed" },
+    });
+    const before = observed.reports.length;
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: null });
+    assert.equal(observed.reports.length, before);
+    assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE_F42_PARTIAL_LEAK/);
+  }
+
+  // F29 & F43: Automated turn records provider/error followed by failed turn/completed, then a private human turn fails without a new error -> MUST NOT fail Context task!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, records, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Initial settled start.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "Initial settled start." });
+
+    const autoReq1 = requestTurn(thread.id, [{ type: "text", text: "auto launch child", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, autoReq1, "auto-f43-bg");
+    finishTurn(thread.id, "auto-f43-bg", "Child running.");
+    threads.set(thread.id, { ...threads.get(thread.id)!, activeBackgroundAgentCount: 1 });
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "Child running." });
+
+    const autoReq2 = requestTurn(thread.id, [{ type: "text", text: "auto transient fail", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, autoReq2, "auto-f43-err");
+    const errSeq = (records.at(-1)?.seq ?? 0) + 1;
+    records.push({
+      id: `ev-${errSeq}`, threadId: thread.id, seq: errSeq, createdAt: Date.now(), scope: { kind: "turn", turnId: "auto-f43-err" },
+      type: "provider/error", data: { providerThreadId: "provider-thread", message: "Transient failure", errorInfo: { category: "rate-limit", httpStatusCode: null, providerCode: null } },
+    });
+    const failDoneSeq = (records.at(-1)?.seq ?? 0) + 1;
+    records.push({
+      id: `ev-${failDoneSeq}`, threadId: thread.id, seq: failDoneSeq, createdAt: Date.now(), scope: { kind: "turn", turnId: "auto-f43-err" },
+      type: "turn/completed", data: { providerThreadId: "provider-thread", status: "failed" },
+    });
+    // Now a private human turn starts and triggers thread.failed without storing a new error record!
+    requestTurn(thread.id, [{ type: "text", text: "private turn after auto fail", mentions: [] }], { initiator: "user" });
+    const reportsBefore = observed.reports.length;
+    await harness.behavior.emitThreadEvent("thread.failed", {
+      thread: { ...threads.get(thread.id)!, status: "error", latestAttentionAt: 430 }, error: "Permission denied",
+    });
+    assert.equal(observed.reports.length, reportsBefore);
+  }
+
+  // F44: Open-PR task with active verifier does NOT transition to done when the PR merges on GitHub until verifier clears!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, finishTurn } = fake(t, fetcher);
+    const prUrl = "https://github.com/example/test/pull/44";
+    let prState: "open" | "merged" = "open";
+    harness.sdk.stub("plugins.callRpc", () => ({ env_f44: { outcome: "available", pullRequest: { url: prUrl, state: prState } } }));
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, environmentId: "env_f44", status: "idle" as const, activeBackgroundAgentCount: 0 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", `Opened ${prUrl}`);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: `Opened ${prUrl}` });
+    assert.equal(observed.posts.at(-1)?.status, "pr_opened");
+
+    // Verifier is running when GitHub PR merges!
+    prState = "merged";
+    threads.set(thread.id, { ...thread, activeBackgroundAgentCount: 1 });
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "running");
+    assert.equal(observed.reports.at(-1)?.prState, "merged");
+
+    // Verifier clears -> settles to done!
+    threads.set(thread.id, { ...thread, activeBackgroundAgentCount: 0 });
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "done");
+    assert.equal(observed.reports.at(-1)?.prState, "merged");
+  }
+
+  // F45: Upgraded v1.2.1 start with idle + positive idleSeq + waitingBackground=0 + active child reports running, then delivers done to legacy endpoint on clearance!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, reload, cli, finish, threads, storage, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 0 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "v1.2.1 parent finished with child.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "v1.2.1 parent finished with child." });
+    // Simulate upgraded v1.2.1 row: status='idle', idleSeq>0, waitingBackground=0, while child is still active in BB.
+    storage.database().prepare("UPDATE tracking SET status = 'idle', waitingBackground = 0 WHERE threadId = ?").run(thread.id);
+    threads.set(thread.id, { ...thread, activeBackgroundAgentCount: 1 });
+    observed.disabledTargetIds = undefined; // Simulate legacy endpoint!
+    await reload();
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "running");
+
+    // Child clears without another parent turn -> legacy endpoint receives done!
+    threads.set(thread.id, { ...thread, activeBackgroundAgentCount: 0 });
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "done");
+  }
+
+  // F47, F48, F49: Adjacent bullets with "No", inline-code PR URL, and fenced code block example!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    const prUrl = "https://github.com/example/test/pull/47";
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", `- No blockers\n- Opened \`${prUrl}\``);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: `- No blockers\n- Opened \`${prUrl}\`` });
+    assert.equal(observed.posts.at(-1)?.status, "pr_opened");
+    assert.equal(observed.posts.at(-1)?.prUrl, prUrl);
+
+    const exReq = requestTurn(thread.id, [{ type: "text", text: "review example", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, exReq, "ex-f49");
+    finishTurn(thread.id, "ex-f49", `Example:\n\`\`\`\nMerged ${prUrl}\n\`\`\``);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: `Example:\n\`\`\`\nMerged ${prUrl}\n\`\`\`` });
+    assert.equal(observed.posts.at(-1)?.status, "pr_opened");
+    assert.equal(observed.posts.at(-1)?.prState, "open");
+  }
+
+  // F50: Off-page unarchived settled idle thread completes an automated continuation while off-page -> periodic off-page sweep discovers and delivers it!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, reload, cli, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Settled before going off-page.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Settled before going off-page." });
+    const existingEntries = [...threads.entries()];
+    threads.clear();
+    for (let i = 0; i < 205; i++) {
+      const id = `thr_f50_filler_${i}`;
+      threads.set(id, makeThreadResponse({ id, projectId: project.id, status: "idle", title: id }));
+    }
+    for (const [id, item] of existingEntries) threads.set(id, item);
+    observed.commands = [];
+    await reload();
+    await cli("sync-now"); // Full sync once
+
+    // Off-page thread completes an automated continuation while still unarchived and off-page!
+    const autoReq = requestTurn(thread.id, [{ type: "text", text: "off-page auto", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, autoReq, "off-page-f50");
+    finishTurn(thread.id, "off-page-f50", "Delivered from off-page periodic sweep.");
+    threads.set(thread.id, { ...threads.get(thread.id)!, updatedAt: 9999 });
+
+    const realNow = Date.now;
+    try {
+      Date.now = () => realNow() + 10 * 60_000 + 1;
+      await cli("sync-now");
+    } finally {
+      Date.now = realNow;
+    }
+    assert.equal(observed.posts.at(-1)?.status, "idle");
+    assert.equal(observed.posts.at(-1)?.summary, "Delivered from off-page periodic sweep.");
+  }
+
+  // F44 (takeover guard): Open-PR task with active verifier refuses takeover by another Context conversation!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, run, finish, threads, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    const start = fixture.commands.commands[0];
+    observed.commands = [start];
+    await cli("sync-now");
+    const prUrl = "https://github.com/example/test/pull/440";
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 0 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", `Opened a draft PR: ${prUrl}`);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: `Opened a draft PR: ${prUrl}` });
+    assert.equal(observed.posts.at(-1)?.status, "pr_opened");
+    assert.equal(observed.posts.at(-1)?.prUrl, prUrl);
+
+    // Active verifier starts on the open-PR thread -> another task MUST be refused takeover!
+    threads.set(thread.id, { ...thread, activeBackgroundAgentCount: 1 });
+    observed.commands = [{ ...start, kind: "message", taskId: "task-b-f44", externalThreadId: thread.id,
+      outboxId: "msg-b-f44", idempotencyKey: "msg-b-f44", text: "Take over open PR with verifier." }];
+    assert.match((await run("sync-now")).stderr ?? "", /still needs this BB thread/);
+    assert.equal(observed.reports.some(r => r.taskId === "task-b-f44" && r.status === "running"), false);
+  }
+
+  // F51 (P0): Private human turn completes while open-PR verifier runs, gets suppressed, PR later changes while another child runs,
+  // and next verifier clearance MUST STILL suppress the private answer!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    const prUrl = "https://github.com/example/test/pull/51";
+    let prState: "open" | "merged" = "open";
+    harness.sdk.stub("plugins.callRpc", () => ({ env_f51: { outcome: "available", pullRequest: { url: prUrl, state: prState } } }));
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, environmentId: "env_f51", status: "idle" as const, activeBackgroundAgentCount: 1 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", `Opened ${prUrl}`);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: `Opened ${prUrl}` });
+    assert.equal(observed.posts.at(-1)?.status, "running");
+
+    // Private human turn completes while verifier runs, then verifier clears -> suppressed, returns to pr_opened.
+    const hReq = requestTurn(thread.id, [{ type: "text", text: "private f51", mentions: [] }], { initiator: "user" });
+    acceptTurn(thread.id, hReq, "priv-f51");
+    finishTurn(thread.id, "priv-f51", "PRIVATE_F51_NEVER_LEAK");
+    threads.set(thread.id, { ...thread, activeBackgroundAgentCount: 0 });
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "pr_opened");
+    assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE_F51_NEVER_LEAK/);
+
+    // PR merges while another child is active -> refresh sets running + waitingBackground, then child clears with NO new parent turn!
+    prState = "merged";
+    threads.set(thread.id, { ...thread, activeBackgroundAgentCount: 1 });
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "running");
+
+    threads.set(thread.id, { ...thread, activeBackgroundAgentCount: 0 });
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "done");
+    assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE_F51_NEVER_LEAK/);
+  }
+
+  // F52: Task A opens a PR, Task B takes over the thread and runs a verifier -> Task A's PR merge marks Task A done (NOT running)!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, finishTurn } = fake(t, fetcher);
+    const prUrl = "https://github.com/example/test/pull/52";
+    let prState: "open" | "merged" = "open";
+    harness.sdk.stub("plugins.callRpc", () => ({ env_f52: { outcome: "available", pullRequest: { url: prUrl, state: prState } } }));
+    await connect({ cli, finish });
+    const start = fixture.commands.commands[0];
+    observed.commands = [start];
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, environmentId: "env_f52", status: "idle" as const, activeBackgroundAgentCount: 0 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", `Opened ${prUrl}`);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: `Opened ${prUrl}` });
+    assert.equal(observed.posts.at(-1)?.status, "pr_opened");
+
+    // Task B takes over the thread and starts a background verifier.
+    observed.commands = [{ ...start, kind: "message", taskId: "task-b-f52", externalThreadId: thread.id,
+      outboxId: "msg-b-f52", idempotencyKey: "msg-b-f52", text: "Task B takeover." }];
+    await cli("sync-now");
+    observed.commands = [];
+    threads.set(thread.id, { ...thread, activeBackgroundAgentCount: 1 });
+
+    // Task A's PR merges while Task B's verifier is active -> Task A MUST become done immediately!
+    prState = "merged";
+    await cli("sync-now");
+    const taskAReports = observed.reports.filter(r => r.taskId === start.taskId);
+    assert.equal(taskAReports.at(-1)?.status, "done");
+    assert.equal(taskAReports.at(-1)?.prState, "merged");
+  }
+
+  // F53: Upgraded v1.2.1 runner on legacy endpoint whose child already cleared offline before v1.2.2's first sync delivers done!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, reload, cli, finish, threads, storage, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 0 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "v1.2.1 completed with child that cleared offline.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "v1.2.1 completed with child that cleared offline." });
+    // Simulate upgraded v1.2.1 row: status='idle', idleSeq>0, waitingBackground=0, legacyDoneSent=0, child ALREADY cleared (count=0).
+    storage.database().prepare("UPDATE tracking SET status = 'idle', waitingBackground = 0, legacyDoneSent = 0 WHERE threadId = ?").run(thread.id);
+    observed.disabledTargetIds = undefined; // Legacy endpoint!
+    await reload();
+    const reportsBefore = observed.reports.length;
+    await cli("sync-now");
+    assert.equal(observed.reports.length, reportsBefore + 1);
+    assert.equal(observed.reports.at(-1)?.status, "done");
+    // Next sync must NOT re-send done!
+    await cli("sync-now");
+    assert.equal(observed.reports.length, reportsBefore + 1);
+  }
+
+  // F55 (P0): Parent reports running with active child before first completion (idleSeq=0); private human turn completes and child clears ->
+  // row settles with idleSeq>0 so subsequent private user_question is NOT forwarded to Context and another conversation can take over!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 1 };
+    threads.set(thread.id, thread);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Waiting before first completion." });
+    assert.equal(observed.posts.at(-1)?.status, "running");
+
+    const hReq = requestTurn(thread.id, [{ type: "text", text: "private turn", mentions: [] }], { initiator: "user" });
+    acceptTurn(thread.id, hReq, "priv-f55");
+    finishTurn(thread.id, "priv-f55", "PRIVATE_F55_ANSWER");
+    threads.set(thread.id, { ...thread, activeBackgroundAgentCount: 0 });
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "idle");
+    assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE_F55_ANSWER/);
+
+    const beforeQuestion = observed.reports.length;
+    await harness.behavior.emitThreadEvent("interaction.pending", {
+      thread: threads.get(thread.id)!,
+      interaction: {
+        id: "int-f55-priv", threadId: thread.id, turnId: "priv-f55-q", createdAt: 0, resolvedAt: null,
+        statusReason: null, resolution: null, status: "pending", providerId: "provider", providerRequestId: "req-f55",
+        providerThreadId: "provider-thread", payload: { kind: "user_question", questions: [
+          { id: "q1", prompt: "PRIVATE_F55_QUESTION", allowFreeText: true, multiSelect: false },
+        ] },
+      },
+    });
+    assert.equal(observed.reports.length, beforeQuestion);
+    assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE_F55_QUESTION/);
+  }
+
+  // F56 (P0): Start reported preliminary idle (idleSeq=0, no turn/completed); private human turn emits thread.idle with private lastAssistantText + active child ->
+  // MUST NOT leak private text in a running report!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, requestTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 0 };
+    threads.set(thread.id, thread);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Preliminary start idle." });
+    assert.equal(observed.posts.at(-1)?.status, "idle");
+
+    requestTurn(thread.id, [{ type: "text", text: "private child turn", mentions: [] }], { initiator: "user" });
+    const countBefore = observed.reports.length;
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: { ...thread, activeBackgroundAgentCount: 1 }, lastAssistantText: "PRIVATE_F56_CHILD_TEXT",
+    });
+    assert.equal(observed.reports.length, countBefore);
+    assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE_F56_CHILD_TEXT/);
+  }
+
+  // F44 & F57: Missed automated continuation on unchanged open PR with active verifier reports running immediately on sync, then delivers summary when verifier clears!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, reload, cli, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    const prUrl = "https://github.com/example/test/pull/57";
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 0 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", `No issues\nI opened **the PR**: ${prUrl}`);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: `No issues\nI opened **the PR**: ${prUrl}` });
+    assert.equal(observed.posts.at(-1)?.status, "pr_opened");
+    assert.equal(observed.posts.at(-1)?.prUrl, prUrl);
+
+    const autoReq = requestTurn(thread.id, [{ type: "text", text: "verify open pr", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, autoReq, "auto-f57");
+    finishTurn(thread.id, "auto-f57", "F57 verification passed.");
+    threads.set(thread.id, { ...thread, updatedAt: 700, activeBackgroundAgentCount: 1 });
+    await reload();
+    await cli("sync-now");
+    assert.equal(observed.posts.at(-1)?.status, "running");
+    assert.equal(observed.posts.at(-1)?.summary, "F57 verification passed.");
+
+    threads.set(thread.id, { ...thread, updatedAt: 700, activeBackgroundAgentCount: 0 });
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "pr_opened");
+  }
+
+  // F59: Legacy idle row needing upgrade-time done receipt + offline automated continuation that opens a PR ->
+  // MUST replay PR continuation first (pr_opened) and NEVER send done before pr_opened!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, reload, cli, finish, threads, storage, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 0 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "v1.2.1 parent finished.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "v1.2.1 parent finished." });
+    storage.database().prepare("UPDATE tracking SET status = 'idle', waitingBackground = 0, legacyDoneSent = 0 WHERE threadId = ?").run(thread.id);
+
+    const prUrl = "https://github.com/example/test/pull/59";
+    const autoReq = requestTurn(thread.id, [{ type: "text", text: "open pr offline", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, autoReq, "auto-f59");
+    finishTurn(thread.id, "auto-f59", `Opened ${prUrl}`);
+    threads.set(thread.id, { ...thread, updatedAt: 800 });
+
+    observed.disabledTargetIds = undefined; // Legacy endpoint!
+    await reload();
+    const before = observed.reports.length;
+    await cli("sync-now");
+    const delivered = observed.reports.slice(before);
+    assert.equal(delivered.some(r => r.status === "done"), false);
+    assert.equal(delivered.at(-1)?.status, "pr_opened");
+    assert.equal(delivered.at(-1)?.prUrl, prUrl);
+  }
+
+  // F60: Completed quiet turn delivered as idle to extended endpoint; endpoint later rolls back to legacy without another BB turn ->
+  // legacy endpoint receives terminal done!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 0 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Completed on extended endpoint.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Completed on extended endpoint." });
+    assert.equal(observed.posts.at(-1)?.status, "idle");
+
+    // Endpoint rolls back to legacy without another BB turn!
+    observed.disabledTargetIds = undefined;
+    const before = observed.reports.length;
+    await cli("sync-now");
+    assert.equal(observed.reports.length, before + 1);
+    assert.equal(observed.reports.at(-1)?.status, "done");
+    // Second legacy sync must NOT duplicate done!
+    await cli("sync-now");
+    assert.equal(observed.reports.length, before + 1);
+  }
+
+  // F63: Two automated continuations complete without live delivery while waiting on a child ->
+  // child clearance delivers BOTH summaries in order without skipping the earlier one!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 1 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Initial turn launched child.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Initial turn launched child." });
+    assert.equal(observed.posts.at(-1)?.status, "running");
+
+    const auto1 = requestTurn(thread.id, [{ type: "text", text: "auto 1", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, auto1, "auto-f63-1");
+    finishTurn(thread.id, "auto-f63-1", "F63 first missed automated result.");
+    const auto2 = requestTurn(thread.id, [{ type: "text", text: "auto 2", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, auto2, "auto-f63-2");
+    finishTurn(thread.id, "auto-f63-2", "F63 second missed automated result.");
+
+    threads.set(thread.id, { ...thread, activeBackgroundAgentCount: 0 });
+    await cli("sync-now");
+    assert.equal(observed.posts.some(p => p.summary === "F63 first missed automated result."), true);
+    assert.equal(observed.posts.some(p => p.summary === "F63 second missed automated result."), true);
+    assert.equal(observed.posts.at(-1)?.status, "idle");
+  }
+
+  // F64: Open-PR verifier reports running; owned automated turn fails with provider/error while child clears and live failure is missed ->
+  // sync reports failed with named provider error (NOT pr_opened)!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, reload, cli, finish, threads, records, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    const prUrl = "https://github.com/example/test/pull/64";
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 0 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", `I’ve opened ${prUrl}`);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: `I’ve opened ${prUrl}` });
+    assert.equal(observed.posts.at(-1)?.status, "pr_opened");
+
+    const verReq = requestTurn(thread.id, [{ type: "text", text: "start verifier", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, verReq, "auto-f64-ver");
+    finishTurn(thread.id, "auto-f64-ver", "Verifier running.");
+    threads.set(thread.id, { ...thread, updatedAt: 900, activeBackgroundAgentCount: 1 });
+    await reload();
+    await cli("sync-now");
+    assert.equal(observed.posts.at(-1)?.status, "running");
+
+    const failReq = requestTurn(thread.id, [{ type: "text", text: "verifier follow-up", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, failReq, "auto-f64-fail");
+    const errSeq = (records.at(-1)?.seq ?? 0) + 1;
+    records.push({
+      id: `ev-${errSeq}`, threadId: thread.id, seq: errSeq, createdAt: Date.now(), scope: { kind: "turn", turnId: "auto-f64-fail" },
+      type: "provider/error", data: { providerThreadId: "provider-thread", message: "Rate limit hit", errorInfo: { category: "rate-limit", httpStatusCode: null, providerCode: null } },
+    });
+    threads.set(thread.id, { ...thread, status: "error", latestAttentionAt: 640, activeBackgroundAgentCount: 0 });
+    await cli("sync-now");
+    assert.equal(observed.posts.at(-1)?.status, "failed");
+    assert.match(String(observed.posts.at(-1)?.summary), /rate limit/i);
+  }
+
+  // F65: Approved Context follow-up completes quietly and delivers idle to extended endpoint; endpoint rolls back to legacy ->
+  // legacy endpoint receives terminal done for the follow-up!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    const start = fixture.commands.commands[0];
+    observed.commands = [start];
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 0 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Initial start settled.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Initial start settled." });
+
+    let followUpReq = "";
+    harness.sdk.stub("threads.send", async ({ threadId, input }: Parameters<Sdk["threads"]["send"]>[0]) => {
+      followUpReq = requestTurn(threadId, input);
+      return { ok: true, delivery: "sent" };
+    });
+    observed.commands = [{ ...start, kind: "message", externalThreadId: thread.id,
+      outboxId: "msg-f65", idempotencyKey: "msg-f65", text: "Follow-up task." }];
+    await cli("sync-now");
+    observed.commands = [];
+    acceptTurn(thread.id, followUpReq, "fu-f65");
+    finishTurn(thread.id, "fu-f65", "Follow-up completed quietly.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Follow-up completed quietly." });
+    assert.equal(observed.posts.at(-1)?.status, "idle");
+
+    // Endpoint rolls back to legacy without another BB turn -> follow-up receives terminal done!
+    observed.disabledTargetIds = undefined;
+    const before = observed.reports.length;
+    await cli("sync-now");
+    assert.equal(observed.reports.length, before + 1);
+    assert.equal(observed.reports.at(-1)?.status, "done");
+    await cli("sync-now");
+    assert.equal(observed.reports.length, before + 1);
+
+    // F65 (second command after prior legacy done receipt): upgrade back to extended, run a second follow-up, then roll back to legacy -> MUST reset legacyDoneSent and deliver done again!
+    observed.disabledTargetIds = [];
+    observed.commands = [{ ...start, kind: "message", externalThreadId: thread.id,
+      outboxId: "msg-f65-2", idempotencyKey: "msg-f65-2", text: "Second follow-up task." }];
+    await cli("sync-now");
+    observed.commands = [];
+    acceptTurn(thread.id, followUpReq, "fu-f65-2");
+    finishTurn(thread.id, "fu-f65-2", "Second follow-up completed quietly.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Second follow-up completed quietly." });
+    assert.equal(observed.posts.at(-1)?.status, "idle");
+
+    observed.disabledTargetIds = undefined;
+    const before2 = observed.reports.length;
+    await cli("sync-now");
+    assert.equal(observed.reports.length, before2 + 1);
+    assert.equal(observed.reports.at(-1)?.status, "done");
+  }
+
+  // F63 (intermediate sync while child still active) & F70 (first missed reply merges PR, second has final verification summary):
+  // BOTH replies reach Context when child clears!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const prUrl = "https://github.com/example/test/pull/70";
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 1 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Launched child verifier.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Launched child verifier." });
+
+    const auto1 = requestTurn(thread.id, [{ type: "text", text: "merge pr", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, auto1, "auto-f70-1");
+    finishTurn(thread.id, "auto-f70-1", `Merged ${prUrl}`);
+    const auto2 = requestTurn(thread.id, [{ type: "text", text: "final verify", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, auto2, "auto-f70-2");
+    finishTurn(thread.id, "auto-f70-2", "F70 final post-merge verification result.");
+
+    // Sync ONCE while child is still active (advances idleSeq to auto-f70-2, NOT reconcileSeq!).
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "running");
+
+    // Child clears -> MUST replay Merged PR (auto-f70-1) AND deliver F70 final verification result (auto-f70-2) via reportAddendum!
+    threads.set(thread.id, { ...thread, activeBackgroundAgentCount: 0 });
+    await cli("sync-now");
+    assert.equal(observed.reports.some(r => r.prUrl === prUrl && r.prState === "merged"), true);
+    assert.equal(observed.posts.some(p => p.summary === "F70 final post-merge verification result." && p.status === "done"), true);
+  }
+
+  // F69: No-PR parent waiting on child -> child clears while BB is in error from unattributable private turn ->
+  // clears running to idle AND allows another conversation to take over the error-state thread!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, requestTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    const start = fixture.commands.commands[0];
+    observed.commands = [start];
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 1 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Running verifier without PR.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Running verifier without PR." });
+    assert.equal(observed.posts.at(-1)?.status, "running");
+
+    requestTurn(thread.id, [{ type: "text", text: "private failing turn", mentions: [] }], { initiator: "user" });
+    threads.set(thread.id, { ...thread, status: "error", latestAttentionAt: 690, activeBackgroundAgentCount: 0 });
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "idle");
+
+    // Task B from another conversation takes over the now-settled thread even though BB status is still "error" (0 children)!
+    observed.commands = [{
+      ...start,
+      kind: "message",
+      taskId: "task_f69_other",
+      externalThreadId: thread.id,
+      outboxId: "msg-f69-takeover",
+      idempotencyKey: "msg-f69-takeover",
+      text: "Take over after error clear.",
+    }];
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.taskId, "task_f69_other");
+    assert.equal(observed.reports.at(-1)?.status, "running");
+  }
+
+  // F72: Accepted system continuation on a settled idle thread asks a user question (live + offline recovery) ->
+  // forwarded to Context as waiting_for_input; private human interaction remains blocked!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 0 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Settled idle before continuation question.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Settled idle before continuation question." });
+    assert.equal(observed.posts.at(-1)?.status, "idle");
+
+    // Private human interaction on settled idle thread MUST remain blocked.
+    const humanReq = requestTurn(thread.id, [{ type: "text", text: "private human turn", mentions: [] }], { initiator: "user" });
+    acceptTurn(thread.id, humanReq, "turn-f72-human");
+    const beforeHuman = observed.reports.length;
+    await harness.behavior.emitThreadEvent("interaction.pending", {
+      thread,
+      interaction: {
+        id: "int-f72-human", threadId: thread.id, turnId: "turn-f72-human", status: "pending", createdAt: Date.now(),
+        resolvedAt: null, statusReason: null, resolution: null,
+        providerId: "provider", providerRequestId: "req-f72-human", providerThreadId: "provider-thread",
+        payload: { kind: "user_question", questions: [{ id: "q1", prompt: "PRIVATE_F72_QUESTION", allowFreeText: true, multiSelect: false }] },
+      },
+    });
+    assert.equal(observed.reports.length, beforeHuman);
+
+    // Automated system continuation asks a user question -> live event MUST forward to Context!
+    const autoReq = requestTurn(thread.id, [{ type: "text", text: "system continuation", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, autoReq, "turn-f72-auto");
+    await harness.behavior.emitThreadEvent("interaction.pending", {
+      thread,
+      interaction: {
+        id: "int-f72-auto", threadId: thread.id, turnId: "turn-f72-auto", status: "pending", createdAt: Date.now(),
+        resolvedAt: null, statusReason: null, resolution: null,
+        providerId: "provider", providerRequestId: "req-f72-auto", providerThreadId: "provider-thread",
+        payload: { kind: "user_question", questions: [{ id: "q1", prompt: "Should I proceed with the migration?", allowFreeText: true, multiSelect: false }] },
+      },
+    });
+    assert.equal(observed.reports.at(-1)?.status, "waiting_for_input");
+    assert.equal(observed.reports.at(-1)?.question, "Should I proceed with the migration?");
+  }
+
+  // F73: Accepted system continuation on a settled idle thread hits a provider rate limit (live AND offline sync) ->
+  // reported to Context as failed with named cause; private human failure remains blocked!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, records, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 0, updatedAt: 100 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Settled idle before continuation failure.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Settled idle before continuation failure." });
+    assert.equal(observed.posts.at(-1)?.status, "idle");
+
+    // Private human turn error MUST remain blocked.
+    const humanReq = requestTurn(thread.id, [{ type: "text", text: "private fail", mentions: [] }], { initiator: "user" });
+    acceptTurn(thread.id, humanReq, "turn-f73-human");
+    const hErrSeq = (records.at(-1)?.seq ?? 0) + 1;
+    records.push({
+      id: `ev-${hErrSeq}`, threadId: thread.id, seq: hErrSeq, createdAt: Date.now(), scope: { kind: "turn", turnId: "turn-f73-human" },
+      type: "provider/error", data: { providerThreadId: "provider-thread", message: "Rate limit", errorInfo: { category: "rate-limit", httpStatusCode: 429, providerCode: null } },
+    });
+    const beforeHuman = observed.reports.length;
+    await harness.behavior.emitThreadEvent("thread.failed", {
+      thread: { ...thread, status: "error", latestAttentionAt: 731, updatedAt: 110 }, error: "Rate limit",
+    });
+    assert.equal(observed.reports.length, beforeHuman);
+
+    // Automated system continuation hits rate limit -> offline sync MUST report failed!
+    const autoReq = requestTurn(thread.id, [{ type: "text", text: "auto fail", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, autoReq, "turn-f73-auto");
+    const aErrSeq = (records.at(-1)?.seq ?? 0) + 1;
+    records.push({
+      id: `ev-${aErrSeq}`, threadId: thread.id, seq: aErrSeq, createdAt: Date.now(), scope: { kind: "turn", turnId: "turn-f73-auto" },
+      type: "provider/error", data: { providerThreadId: "provider-thread", message: "Rate limit", errorInfo: { category: "rate-limit", httpStatusCode: 429, providerCode: null } },
+    });
+    threads.set(thread.id, { ...thread, status: "error", latestAttentionAt: 732, updatedAt: 120 });
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "failed");
+    assert.match(String(observed.reports.at(-1)?.summary ?? ""), /rate limit/i);
+  }
+
+  // F74: Parent reports running with child BEFORE first completion (idleSeq === 0), then private request arrives and BB enters error ->
+  // recovery clears waitingBackground WITHOUT setting idleSeq to the private request seq and WITHOUT sending bogus legacy done!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = undefined; // Legacy endpoint!
+    const { harness, cli, finish, threads, storage, requestTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 1 };
+    threads.set(thread.id, thread);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: null });
+    assert.equal(observed.reports.at(-1)?.status, "running");
+
+    // Private request (NOT a completed turn) followed by BB error and child clearance!
+    requestTurn(thread.id, [{ type: "text", text: "private request before completion", mentions: [] }], { initiator: "user" });
+    threads.set(thread.id, { ...thread, status: "error", latestAttentionAt: 740, activeBackgroundAgentCount: 0 });
+    await cli("sync-now");
+    assert.equal(observed.reports.some(r => r.status === "done"), false);
+    const row = storage.database().prepare("SELECT status, idleSeq, waitingBackground FROM tracking WHERE threadId = ?")
+      .get(thread.id) as { status: string; idleSeq: number; waitingBackground: number };
+    assert.equal(row.status, "idle");
+    assert.equal(row.idleSeq, 0);
+    assert.equal(row.waitingBackground, 0);
+
+    // F81: Upgrade to extended endpoint and let another Context conversation take over this error-state thread with 0 children!
+    observed.disabledTargetIds = [];
+    await cli("sync-now");
+    observed.commands = [{
+      ...fixture.commands.commands[0],
+      kind: "message",
+      taskId: "task_f81_other",
+      externalThreadId: thread.id,
+      outboxId: "msg-f81-takeover",
+      idempotencyKey: "msg-f81-takeover",
+      text: "Take over after F74 error clear.",
+    }];
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.taskId, "task_f81_other");
+    assert.equal(observed.reports.at(-1)?.status, "running");
+  }
+
+  // F77 & F84: Pending legacy done retry for command A succeeds AFTER command B is recorded on the same task/thread ->
+  // MUST NOT mark command B as legacyDoneSent when B finishes on extended and rolls back to legacy!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = undefined; // Start on legacy endpoint!
+    const { harness, cli, finish, threads, storage, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    const start = fixture.commands.commands[0];
+    observed.commands = [start];
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 0 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Command A finished.");
+    observed.reportHttpStatus = 503; // Fail #1: during Command A's live idle event.
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Command A finished." });
+    assert.equal(observed.reportHttpStatus, undefined);
+    assert.equal(observed.reports.some(r => r.summary === "Command A finished." && r.status === "done"), false);
+
+    // Inject Fail #2 so syncOnce's pre-dispatch flush STILL fails to deliver A;
+    // then dispatch() records Command B first, and dispatch()'s post-complete flush delivers A's stale done AFTER B is recorded!
+    let followUpReq = "";
+    let aDeliveredBeforeB = true;
+    harness.sdk.stub("threads.send", async ({ threadId, input }: Parameters<Sdk["threads"]["send"]>[0]) => {
+      aDeliveredBeforeB = observed.reports.some(r => r.summary === "Command A finished." && r.status === "done");
+      followUpReq = requestTurn(threadId, input);
+      return { ok: true, delivery: "sent" };
+    });
+    observed.reportHttpStatus = 503; // Consumed by syncOnce's initial flush BEFORE dispatch!
+    observed.commands = [{
+      ...start, kind: "message", externalThreadId: thread.id,
+      outboxId: "msg-f77-b", idempotencyKey: "msg-f77-b", text: "Command B on same task.",
+    }];
+    await cli("sync-now");
+    observed.commands = [];
+    assert.equal(aDeliveredBeforeB, false);
+    assert.equal(observed.reports.some(r => r.summary === "Command A finished." && r.status === "done"), true);
+    const afterA = storage.database().prepare("SELECT legacyDoneSent FROM tracking WHERE threadId = ?")
+      .get(thread.id) as { legacyDoneSent: number };
+    assert.equal(afterA.legacyDoneSent, 0);
+
+    // Upgrade to extended endpoint; Command B finishes quietly and delivers idle!
+    observed.disabledTargetIds = [];
+    await cli("sync-now");
+    acceptTurn(thread.id, followUpReq, "fu-f77-b");
+    finishTurn(thread.id, "fu-f77-b", "Command B finished quietly.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Command B finished quietly." });
+    assert.equal(observed.posts.at(-1)?.status, "idle");
+
+    // Roll back to legacy -> Command B MUST still emit its own legacy done receipt!
+    observed.disabledTargetIds = undefined;
+    const before = observed.reports.length;
+    await cli("sync-now");
+    assert.equal(observed.reports.length, before + 1);
+    assert.equal(observed.reports.at(-1)?.status, "done");
+  }
+
+  // F78: Settled idle thread is archived while its foreground continuation is still active ->
+  // offline reconciliation MUST NOT emit done until the continuation completes, then emits done with its final result!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 0, updatedAt: 200 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Initial settled start.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Initial settled start." });
+    assert.equal(observed.posts.at(-1)?.status, "idle");
+
+    // Foreground automated continuation starts running, and the thread is archived while it is still active!
+    const autoReq = requestTurn(thread.id, [{ type: "text", text: "finalizing continuation", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, autoReq, "turn-f78-auto");
+    threads.set(thread.id, { ...thread, status: "active", archivedAt: 780, updatedAt: 210 });
+    await cli("sync-now");
+    assert.equal(observed.reports.some(r => r.status === "done"), false);
+
+    // Continuation finishes -> next sync delivers final result with status done!
+    finishTurn(thread.id, "turn-f78-auto", "F78 final archived continuation result.");
+    threads.set(thread.id, { ...thread, status: "idle", archivedAt: 780, updatedAt: 220 });
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "done");
+    assert.equal(observed.reports.at(-1)?.summary, "F78 final archived continuation result.");
+  }
+
+  // F79: Parent running with active verifier is archived -> MUST stay running until verifier clears, then emit done!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 1 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Verifier running before archive.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Verifier running before archive." });
+    assert.equal(observed.posts.at(-1)?.status, "running");
+
+    // Live archive while verifier is still active -> MUST NOT emit done!
+    const archivedWithBg = { ...thread, archivedAt: 790 };
+    threads.set(thread.id, archivedWithBg);
+    await harness.behavior.emitThreadEvent("thread.archived", { thread: archivedWithBg });
+    assert.equal(observed.reports.some(r => r.status === "done"), false);
+
+    // Offline sync while verifier is still active -> STILL MUST NOT emit done!
+    await cli("sync-now");
+    assert.equal(observed.reports.some(r => r.status === "done"), false);
+
+    // Verifier clears -> next sync emits done!
+    threads.set(thread.id, { ...archivedWithBg, activeBackgroundAgentCount: 0 });
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "done");
+  }
+
+  // F80: Settled start forwards automated continuation's question (waiting_for_input with waitingBackground=0);
+  // live idle after answer is missed -> ordinary sync MUST recover the final answer and settle back to idle!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 0 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Settled before F80 question.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Settled before F80 question." });
+
+    const autoReq = requestTurn(thread.id, [{ type: "text", text: "auto question", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, autoReq, "turn-f80-auto");
+    await harness.behavior.emitThreadEvent("interaction.pending", {
+      thread,
+      interaction: {
+        id: "int-f80-auto", threadId: thread.id, turnId: "turn-f80-auto", status: "pending", createdAt: Date.now(),
+        resolvedAt: null, statusReason: null, resolution: null,
+        providerId: "provider", providerRequestId: "req-f80-auto", providerThreadId: "provider-thread",
+        payload: { kind: "user_question", questions: [{ id: "q1", prompt: "F80 proceed?", allowFreeText: true, multiSelect: false }] },
+      },
+    });
+    assert.equal(observed.reports.at(-1)?.status, "waiting_for_input");
+
+    // Question answered & continuation finishes without live thread.idle -> ordinary sync recovers it!
+    finishTurn(thread.id, "turn-f80-auto", "F80 final continuation answer.");
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "idle");
+    assert.equal(observed.reports.at(-1)?.summary, "F80 final continuation answer.");
+  }
+
+  // F82 & F90: Existing v1.2.1 start stored as done (unarchived, PR-less) upgrades and reconnects to extended endpoint
+  // with NO new turn -> emits a NEW correcting idle report without duplicating the old summary, and persists idle!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, reload, cli, finish, threads, storage, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 0, updatedAt: 820 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "v1.2.1 quiet done reply.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "v1.2.1 quiet done reply." });
+    // Simulate pre-upgrade v1.2.1 row: status='done', idleSeq=0, reconcileUpdatedAt already equal to thread.updatedAt!
+    storage.database().prepare("UPDATE tracking SET status = 'done', idleSeq = 0, reconcileUpdatedAt = ? WHERE threadId = ?")
+      .run(threads.get(thread.id)!.updatedAt, thread.id);
+    const reloaded = await reload();
+    const reportsBefore = observed.reports.length;
+    const postsBefore = observed.posts.length;
+    await cli("sync-now");
+    assert.equal(observed.reports.length, reportsBefore + 1);
+    assert.equal(observed.reports.at(-1)?.status, "idle");
+    assert.equal(observed.posts.length, postsBefore); // Did not duplicate the old summary text!
+    // Archiving now emits done, proving the persisted row truly transitioned from 'done' to 'idle'.
+    await reloaded.behavior.emitThreadEvent("thread.archived", { thread: { ...threads.get(thread.id)!, archivedAt: 825 } });
+    assert.equal(observed.reports.length, reportsBefore + 2);
+    assert.equal(observed.reports.at(-1)?.status, "done");
+  }
+
+  // F83 & F88: Quiet start delivers done on legacy -> upgrades to extended (F88 emits correcting idle without new turn!) ->
+  // automated continuation finishes directly (idle -> idle, no running report) -> rolls back to legacy -> emits legacy done!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = undefined; // Start on legacy!
+    const { harness, cli, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 0 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Initial legacy done.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Initial legacy done." });
+    assert.equal(observed.reports.at(-1)?.status, "done");
+
+    // F88: Upgrade to extended with NO new turn -> emits correcting idle report (no duplicate summary) and stays quiet!
+    observed.disabledTargetIds = [];
+    const beforeUpgrade = observed.reports.length;
+    const postsBeforeUpgrade = observed.posts.length;
+    await cli("sync-now");
+    assert.equal(observed.reports.length, beforeUpgrade + 1);
+    assert.equal(observed.reports.at(-1)?.status, "idle");
+    assert.equal(observed.posts.length, postsBeforeUpgrade);
+    await cli("sync-now");
+    assert.equal(observed.reports.length, beforeUpgrade + 1);
+
+    // F95: Roll back to legacy, then upgrade to extended a SECOND time with no new turn -> MUST still deliver done and then idle!
+    observed.disabledTargetIds = undefined;
+    const beforeRollback1 = observed.reports.length;
+    await cli("sync-now");
+    assert.equal(observed.reports.length, beforeRollback1 + 1);
+    assert.equal(observed.reports.at(-1)?.status, "done");
+    observed.disabledTargetIds = [];
+    const beforeUpgrade2 = observed.reports.length;
+    await cli("sync-now");
+    assert.equal(observed.reports.length, beforeUpgrade2 + 1);
+    assert.equal(observed.reports.at(-1)?.status, "idle");
+
+    // F83: Automated continuation completes directly without an intervening running report!
+    const autoReq = requestTurn(thread.id, [{ type: "text", text: "direct continuation", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, autoReq, "turn-f83-auto");
+    finishTurn(thread.id, "turn-f83-auto", "F83 direct idle continuation.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "F83 direct idle continuation." });
+    assert.equal(observed.posts.at(-1)?.status, "idle");
+
+    // Roll back to legacy -> MUST emit done for the newer completion!
+    observed.disabledTargetIds = undefined;
+    const before = observed.reports.length;
+    await cli("sync-now");
+    assert.equal(observed.reports.length, before + 1);
+    assert.equal(observed.reports.at(-1)?.status, "done");
+  }
+
+  // F86: Message-resumed follow-up finishes foreground turn with active verifier -> archiving (live & offline) MUST NOT emit done until verifier clears!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    const start = fixture.commands.commands[0];
+    observed.commands = [start];
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 0 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Initial start.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Initial start." });
+
+    let followUpReq = "";
+    harness.sdk.stub("threads.send", async ({ threadId, input }: Parameters<Sdk["threads"]["send"]>[0]) => {
+      followUpReq = requestTurn(threadId, input);
+      return { ok: true, delivery: "sent" };
+    });
+    observed.commands = [{
+      ...start, kind: "message", externalThreadId: thread.id,
+      outboxId: "msg-f86", idempotencyKey: "msg-f86", text: "Follow-up with verifier.",
+    }];
+    await cli("sync-now");
+    observed.commands = [];
+    acceptTurn(thread.id, followUpReq, "fu-f86");
+    finishTurn(thread.id, "fu-f86", "Follow-up foreground finished with child.");
+    const withChild = { ...threads.get(thread.id)!, status: "idle" as const, activeBackgroundAgentCount: 1 };
+    threads.set(thread.id, withChild);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: withChild, lastAssistantText: "Follow-up foreground finished with child." });
+    assert.equal(observed.posts.at(-1)?.status, "running");
+
+    // Archive while verifier is active (live + offline sync) -> MUST NOT emit done!
+    const archivedWithChild = { ...withChild, archivedAt: 860 };
+    threads.set(thread.id, archivedWithChild);
+    await harness.behavior.emitThreadEvent("thread.archived", { thread: archivedWithChild });
+    assert.equal(observed.reports.some(r => r.status === "done"), false);
+    await cli("sync-now");
+    assert.equal(observed.reports.some(r => r.status === "done"), false);
+
+    // Verifier clears -> next sync emits done!
+    threads.set(thread.id, { ...archivedWithChild, activeBackgroundAgentCount: 0 });
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "done");
+  }
+
+  // F87: Settled start's automated continuation asks a question offline; reconnect sync claims takeover from Task B ->
+  // MUST forward Task A's question and block Task B's takeover!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, reload, cli, run, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    const start = fixture.commands.commands[0];
+    observed.commands = [start];
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 0 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Settled before F87 offline question.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Settled before F87 offline question." });
+
+    const autoReq = requestTurn(thread.id, [{ type: "text", text: "auto question offline", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, autoReq, "turn-f87-auto");
+    const reloaded = await reload();
+    reloaded.sdk.stub("threads.list", async ({ archived }: Parameters<Sdk["threads"]["list"]>[0] = {}) =>
+      archived === true ? [] : [{
+        ...threads.get(thread.id)!, hasPendingInteraction: true,
+        activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 0, activeGoalCount: 0, activePlanModeCount: 0, activeWorkflowCount: 0 },
+      }]);
+    reloaded.sdk.stub("threads.interactions.list", async () => [{
+      id: "int-f87-auto", threadId: thread.id, turnId: "turn-f87-auto", status: "pending", createdAt: Date.now(),
+      resolvedAt: null, statusReason: null, resolution: null,
+      providerId: "provider", providerRequestId: "req-f87-auto", providerThreadId: "provider-thread",
+      payload: { kind: "user_question", questions: [{ id: "q1", prompt: "F87 unblock continuation?", allowFreeText: true, multiSelect: false }] },
+    }]);
+    observed.commands = [{
+      ...start, kind: "message", taskId: "task_f87_other", externalThreadId: thread.id,
+      outboxId: "msg-f87-takeover", idempotencyKey: "msg-f87-takeover", text: "Task B takeover attempt.",
+    }];
+    await run("sync-now");
+    assert.equal(observed.reports.some(r => r.taskId === start.taskId && r.status === "waiting_for_input" && r.question === "F87 unblock continuation?"), true);
+    assert.equal(observed.reports.some(r => r.taskId === "task_f87_other"), false);
+  }
+
+  // F89: Pre-upgrade v1.2.1 follow-up (non-null followUpClaimId, PR-less, done) upgrades to resumable idle on reconnect!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, reload, cli, finish, threads, storage, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    const start = fixture.commands.commands[0];
+    observed.commands = [start];
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 0, updatedAt: 890 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Initial start.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Initial start." });
+
+    let followUpReq = "";
+    harness.sdk.stub("threads.send", async ({ threadId, input }: Parameters<Sdk["threads"]["send"]>[0]) => {
+      followUpReq = requestTurn(threadId, input);
+      return { ok: true, delivery: "sent" };
+    });
+    observed.commands = [{
+      ...start, kind: "message", externalThreadId: thread.id,
+      outboxId: "msg-f89", idempotencyKey: "msg-f89", text: "v1.2.1 follow-up.",
+    }];
+    await cli("sync-now");
+    observed.commands = [];
+    acceptTurn(thread.id, followUpReq, "fu-f89");
+    finishTurn(thread.id, "fu-f89", "v1.2.1 follow-up done reply.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "v1.2.1 follow-up done reply." });
+    storage.database().prepare("UPDATE tracking SET status = 'done', idleSeq = 0, reconcileUpdatedAt = ? WHERE threadId = ?")
+      .run(threads.get(thread.id)!.updatedAt, thread.id);
+    const reloaded = await reload();
+    const reportsBefore = observed.reports.length;
+    const postsBefore = observed.posts.length;
+    await cli("sync-now");
+    assert.equal(observed.reports.length, reportsBefore + 1);
+    assert.equal(observed.reports.at(-1)?.status, "idle");
+    assert.equal(observed.posts.length, postsBefore);
+    await reloaded.behavior.emitThreadEvent("thread.archived", { thread: { ...threads.get(thread.id)!, archivedAt: 895 } });
+    assert.equal(observed.reports.length, reportsBefore + 2);
+    assert.equal(observed.reports.at(-1)?.status, "done");
+  }
+
+  // F87 (legacy client/turn/start): Settled start's legacy system turn asks a question without turn/input/accepted ->
+  // dispatch forwards the question and blocks Task B's takeover!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, reload, cli, run, finish, threads, records, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    const start = fixture.commands.commands[0];
+    observed.commands = [start];
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 0 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Settled before F87 legacy start.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Settled before F87 legacy start." });
+
+    const startSeq = (records.at(-1)?.seq ?? 0) + 1;
+    records.push({
+      id: `ev-${startSeq}`, threadId: thread.id, seq: startSeq, createdAt: Date.now(), scope: { kind: "thread" },
+      type: "client/turn/start", data: { source: "tell", direction: "outbound", initiator: "system", request: { method: "turn/start", params: {} } },
+    });
+    const startedSeq = startSeq + 1;
+    records.push({
+      id: `ev-${startedSeq}`, threadId: thread.id, seq: startedSeq, createdAt: Date.now(), scope: { kind: "turn", turnId: "turn-f87-legacy" },
+      type: "turn/started", data: { providerThreadId: "provider-thread" },
+    });
+    const reloaded = await reload();
+    reloaded.sdk.stub("threads.list", async ({ archived }: Parameters<Sdk["threads"]["list"]>[0] = {}) =>
+      archived === true ? [] : [{
+        ...threads.get(thread.id)!, hasPendingInteraction: true,
+        activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 0, activeGoalCount: 0, activePlanModeCount: 0, activeWorkflowCount: 0 },
+      }]);
+    reloaded.sdk.stub("threads.interactions.list", async () => [{
+      id: "int-f87-legacy", threadId: thread.id, turnId: "turn-f87-legacy", status: "pending", createdAt: Date.now(),
+      resolvedAt: null, statusReason: null, resolution: null,
+      providerId: "provider", providerRequestId: "req-f87-legacy", providerThreadId: "provider-thread",
+      payload: { kind: "user_question", questions: [{ id: "q1", prompt: "F87 legacy question?", allowFreeText: true, multiSelect: false }] },
+    }]);
+    observed.commands = [{
+      ...start, kind: "message", taskId: "task_f87_legacy_other", externalThreadId: thread.id,
+      outboxId: "msg-f87-legacy-takeover", idempotencyKey: "msg-f87-legacy-takeover", text: "Task B takeover.",
+    }];
+    await run("sync-now");
+    assert.equal(observed.reports.some(r => r.taskId === start.taskId && r.status === "waiting_for_input" && r.question === "F87 legacy question?"), true);
+    assert.equal(observed.reports.some(r => r.taskId === "task_f87_legacy_other"), false);
+  }
+
+  // F94 (P0): Parent waits on child after completion; private turn with unattributable turn/input/accepted (no request/start) completes ->
+  // MUST NOT post private text to Context when child clears!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, records, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 1 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Initial parent with child.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Initial parent with child." });
+    assert.equal(observed.posts.at(-1)?.status, "running");
+
+    // Private turn has turn/input/accepted with NO clientRequestId and NO client/turn/requested or client/turn/start!
+    const accSeq = (records.at(-1)?.seq ?? 0) + 1;
+    records.push({
+      id: `ev-${accSeq}`, threadId: thread.id, seq: accSeq, createdAt: Date.now(), scope: { kind: "turn", turnId: "private-f94" },
+      type: "turn/input/accepted", data: { clientRequestId: null, input: [{ type: "text", text: "private", mentions: [] }] },
+    } as unknown as EventRow);
+    finishTurn(thread.id, "private-f94", "PRIVATE_F94_SECRET_LEAK");
+    threads.set(thread.id, { ...threads.get(thread.id)!, activeBackgroundAgentCount: 0 });
+    await cli("sync-now");
+    assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE_F94_SECRET_LEAK/);
+    assert.equal(observed.reports.at(-1)?.status, "idle");
+  }
+
+  // F96: Pre-upgrade PR-less done follow-up is temporarily active during first extended sync, then becomes idle ->
+  // next ordinary sync MUST deliver its correcting idle receipt!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, reload, cli, finish, threads, storage, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    const start = fixture.commands.commands[0];
+    observed.commands = [start];
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 0, updatedAt: 960 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Initial start.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Initial start." });
+
+    let followUpReq = "";
+    harness.sdk.stub("threads.send", async ({ threadId, input }: Parameters<Sdk["threads"]["send"]>[0]) => {
+      followUpReq = requestTurn(threadId, input);
+      return { ok: true, delivery: "sent" };
+    });
+    observed.commands = [{
+      ...start, kind: "message", externalThreadId: thread.id,
+      outboxId: "msg-f96", idempotencyKey: "msg-f96", text: "v1.2.1 follow-up.",
+    }];
+    await cli("sync-now");
+    observed.commands = [];
+    acceptTurn(thread.id, followUpReq, "fu-f96");
+    finishTurn(thread.id, "fu-f96", "v1.2.1 follow-up done.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "v1.2.1 follow-up done." });
+    storage.database().prepare("UPDATE tracking SET status = 'done', idleSeq = 0, reconcileUpdatedAt = ? WHERE threadId = ?")
+      .run(threads.get(thread.id)!.updatedAt, thread.id);
+    await reload();
+    // Temporarily active during first extended sync!
+    threads.set(thread.id, { ...threads.get(thread.id)!, status: "active" });
+    const reportsBefore = observed.reports.length;
+    await cli("sync-now");
+    assert.equal(observed.reports.length, reportsBefore);
+    // Becomes idle before next ordinary sync -> MUST upgrade to idle!
+    threads.set(thread.id, { ...threads.get(thread.id)!, status: "idle" });
+    await cli("sync-now");
+    assert.equal(observed.reports.length, reportsBefore + 1);
+    assert.equal(observed.reports.at(-1)?.status, "idle");
+  }
+
+  // F98: Follow-up archived while foreground turn is still running with a child (idleSeq=0, waitingBackground=0 before archive) ->
+  // persists waitingBackground=1 so ordinary sync recovers final done when foreground + child finish without live event!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    const start = fixture.commands.commands[0];
+    observed.commands = [start];
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 0 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Initial start.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Initial start." });
+
+    let followUpReq = "";
+    harness.sdk.stub("threads.send", async ({ threadId, input }: Parameters<Sdk["threads"]["send"]>[0]) => {
+      followUpReq = requestTurn(threadId, input);
+      return { ok: true, delivery: "sent" };
+    });
+    observed.commands = [{
+      ...start, kind: "message", externalThreadId: thread.id,
+      outboxId: "msg-f98", idempotencyKey: "msg-f98", text: "Active follow-up with child.",
+    }];
+    await cli("sync-now");
+    observed.commands = [];
+    acceptTurn(thread.id, followUpReq, "fu-f98");
+    // Archived while foreground is STILL active AND child is active (before completion)!
+    const archivedActive = { ...threads.get(thread.id)!, status: "active" as const, archivedAt: 980, activeBackgroundAgentCount: 1 };
+    threads.set(thread.id, archivedActive);
+    await harness.behavior.emitThreadEvent("thread.archived", { thread: archivedActive });
+    assert.equal(observed.reports.some(r => r.status === "done"), false);
+
+    // Poll 1: Child clears while accepted foreground turn is STILL active -> MUST stay running (NOT premature done)!
+    threads.set(thread.id, { ...archivedActive, status: "active", activeBackgroundAgentCount: 0 });
+    await cli("sync-now");
+    assert.equal(observed.reports.some(r => r.status === "done"), false);
+
+    // Poll 2: Foreground finishes without live thread.idle -> ordinary sync MUST recover final done with answer!
+    finishTurn(thread.id, "fu-f98", "F98 archived follow-up final answer.");
+    threads.set(thread.id, { ...archivedActive, status: "idle", activeBackgroundAgentCount: 0 });
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "done");
+    assert.equal(observed.reports.at(-1)?.summary, "F98 archived follow-up final answer.");
+  }
+
+  // F102 (P0): Private legacy turn has a pending question without acceptance; newer system client/turn/start arrives ->
+  // MUST NOT approve the older private turn's question!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, reload, cli, run, finish, threads, records, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    const start = fixture.commands.commands[0];
+    observed.commands = [start];
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 0 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Settled before F102.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Settled before F102." });
+
+    const sameTs = Date.now();
+    const startSeq = (records.at(-1)?.seq ?? 0) + 1;
+    records.push({
+      id: `ev-${startSeq}`, threadId: thread.id, seq: startSeq, createdAt: sameTs, scope: { kind: "thread" },
+      type: "client/turn/start", data: { source: "tell", direction: "outbound", initiator: "system", request: { method: "turn/start", params: {} } },
+    });
+    const reloaded = await reload();
+    reloaded.sdk.stub("threads.list", async ({ archived }: Parameters<Sdk["threads"]["list"]>[0] = {}) =>
+      archived === true ? [] : [{
+        ...threads.get(thread.id)!, hasPendingInteraction: true, updatedAt: threads.get(thread.id)!.updatedAt + 10,
+        activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 0, activeGoalCount: 0, activePlanModeCount: 0, activeWorkflowCount: 0 },
+      }]);
+    reloaded.sdk.stub("threads.interactions.list", async () => [{
+      id: "int-f102-private", threadId: thread.id, turnId: "turn-f102-private", status: "pending", createdAt: sameTs,
+      resolvedAt: null, statusReason: null, resolution: null,
+      providerId: "provider", providerRequestId: "req-f102-private", providerThreadId: "provider-thread",
+      payload: { kind: "user_question", questions: [{ id: "q1", prompt: "PRIVATE_F102_SECRET_QUESTION?", allowFreeText: true, multiSelect: false }] },
+    }]);
+    await run("sync-now");
+    assert.equal(observed.reports.some(r => String(r.question ?? "").includes("PRIVATE_F102_SECRET_QUESTION")), false);
+    assert.equal(observed.reports.some(r => r.status === "waiting_for_input"), false);
+  }
+
+  // F103: Settled start resumes in an automated foreground turn -> sync sees thread active and reports running;
+  // private human active turn on a settled start MUST stay idle, and a previously rejected human request MUST NOT veto an accepted system turn!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, records, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    const start = fixture.commands.commands[0];
+    observed.commands = [start];
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 0, updatedAt: 100 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Initial settled start.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Initial settled start." });
+    assert.equal(observed.reports.at(-1)?.status, "idle");
+
+    // 1. Private human foreground turn starts -> MUST NOT report running!
+    const reportsBeforeHuman = observed.reports.length;
+    const humanReq = requestTurn(thread.id, [{ type: "text", text: "private side question", mentions: [] }], { initiator: "user" });
+    acceptTurn(thread.id, humanReq, "turn-f103-human");
+    threads.set(thread.id, { ...thread, status: "active", updatedAt: 110 });
+    await cli("sync-now");
+    assert.equal(observed.reports.length, reportsBeforeHuman);
+    assert.equal(observed.reports.at(-1)?.status, "idle");
+    finishTurn(thread.id, "turn-f103-human", "Private human reply.");
+    threads.set(thread.id, { ...thread, status: "idle", updatedAt: 120 });
+    await cli("sync-now");
+    assert.equal(observed.reports.length, reportsBeforeHuman);
+
+    // 2. Previously rejected human request followed by an independently accepted automated foreground turn -> MUST report running!
+    const rejectedHumanReq = requestTurn(thread.id, [{ type: "text", text: "rejected private attempt", mentions: [] }], { initiator: "user" });
+    const rejSeq = (records.at(-1)?.seq ?? 0) + 1;
+    records.push({
+      id: `ev-${rejSeq}`, threadId: thread.id, seq: rejSeq, createdAt: Date.now(), scope: { kind: "thread" },
+      type: "client/turn/rejected", data: { requestId: rejectedHumanReq, reason: "busy", message: "Rejected." },
+    });
+    const autoReq = requestTurn(thread.id, [{ type: "text", text: "automated wake", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, autoReq, "turn-f103-auto");
+    threads.set(thread.id, { ...thread, status: "active", updatedAt: 130 });
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "running");
+
+    finishTurn(thread.id, "turn-f103-auto", "F103 automated continuation finished.");
+    threads.set(thread.id, { ...thread, status: "idle", updatedAt: 140 });
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "idle");
+    assert.equal(observed.reports.at(-1)?.summary, "F103 automated continuation finished.");
+  }
+
+  // F104: Locally idle follow-up with legacyDoneSent=1 is off-page and temporarily active during first extended sync,
+  // then becomes quiet -> off-page sweep / ordinary sync MUST deliver the correcting idle receipt!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    const { harness, reload, cli, run, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    const start = fixture.commands.commands[0];
+    observed.commands = [start];
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 0, updatedAt: 100 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Initial start.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Initial start." });
+
+    let followUpReq = "";
+    harness.sdk.stub("threads.send", async ({ threadId, input }: Parameters<Sdk["threads"]["send"]>[0]) => {
+      followUpReq = requestTurn(threadId, input);
+      return { ok: true, delivery: "sent" };
+    });
+    observed.commands = [{
+      ...start, kind: "message", externalThreadId: thread.id,
+      outboxId: "msg-f104", idempotencyKey: "msg-f104", text: "Follow-up on legacy endpoint.",
+    }];
+    await cli("sync-now");
+    observed.commands = [];
+    acceptTurn(thread.id, followUpReq, "fu-f104");
+    finishTurn(thread.id, "fu-f104", "F104 follow-up done on legacy.");
+    threads.set(thread.id, { ...thread, status: "idle", updatedAt: 110 });
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "F104 follow-up done on legacy." });
+    assert.equal(observed.reports.at(-1)?.status, "done");
+
+    // Upgrade to extended endpoint while follow-up is off the open-thread page and temporarily active!
+    observed.disabledTargetIds = [];
+    const reportsBeforeUpgrade = observed.reports.length;
+    threads.set(thread.id, { ...thread, status: "active", updatedAt: 120 });
+    const reloaded = await reload();
+    reloaded.sdk.stub("threads.list", async ({ threadIds, archived }: Parameters<Sdk["threads"]["list"]>[0] = {}) => {
+      const current = threads.get(thread.id)!;
+      if (!threadIds) return []; // off-page!
+      if (archived === true) return [];
+      return threadIds.includes(thread.id)
+        ? [{ ...current, hasPendingInteraction: false, activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 0, activeGoalCount: 0, activePlanModeCount: 0, activeWorkflowCount: 0 } }]
+        : [];
+    });
+    await run("sync-now");
+    assert.equal(observed.reports.length, reportsBeforeUpgrade);
+
+    // Restart (emptying pendingDoneThreads) and let follow-up become quiet -> off-page sweep MUST deliver idle!
+    threads.set(thread.id, { ...thread, status: "idle", updatedAt: 130 });
+    const realNow = Date.now;
+    let fakeNow = realNow();
+    Date.now = () => fakeNow;
+    try {
+      const reloaded2 = await reload();
+      reloaded2.sdk.stub("threads.list", async ({ threadIds, archived }: Parameters<Sdk["threads"]["list"]>[0] = {}) => {
+        const current = threads.get(thread.id)!;
+        if (!threadIds) return []; // off-page!
+        if (archived === true) return [];
+        return threadIds.includes(thread.id)
+          ? [{ ...current, hasPendingInteraction: false, activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 0, activeGoalCount: 0, activePlanModeCount: 0, activeWorkflowCount: 0 } }]
+          : [];
+      });
+      // First sync after restart with thread active (sets reconciledInventory), then quiet + advance clock past off-page sweep interval!
+      threads.set(thread.id, { ...thread, status: "active", updatedAt: 125 });
+      await run("sync-now");
+      threads.set(thread.id, { ...thread, status: "idle", updatedAt: 130 });
+      fakeNow += 6 * 60_000;
+      await run("sync-now");
+      assert.equal(observed.reports.length, reportsBeforeUpgrade + 1);
+      assert.equal(observed.reports.at(-1)?.status, "idle");
+    } finally {
+      Date.now = realNow;
+    }
+  }
+
+  // F111: Newly started Context thread is archived while its first foreground turn is executing (idleSeq=0, 0 children) ->
+  // MUST defer done and deliver the initial turn's final answer when it finishes!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "active" as const, archivedAt: 1110, activeBackgroundAgentCount: 0 };
+    threads.set(thread.id, thread);
+    await harness.behavior.emitThreadEvent("thread.archived", { thread });
+    assert.equal(observed.reports.some(r => r.status === "done"), false);
+
+    finishTurn(thread.id, "start", "F111 first turn final answer.");
+    threads.set(thread.id, { ...thread, status: "idle" });
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "F111 first turn final answer." });
+    assert.equal(observed.reports.at(-1)?.status, "done");
+    assert.equal(observed.reports.at(-1)?.summary, "F111 first turn final answer.");
+  }
+
+  // F114: Settled start resumes in an accepted system turn, then a human request is rejected as busy before first sync ->
+  // sync MUST still report running while the system turn executes!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, records, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 0, updatedAt: 100 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Initial settled start.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Initial settled start." });
+    assert.equal(observed.reports.at(-1)?.status, "idle");
+
+    const sysReq = requestTurn(thread.id, [{ type: "text", text: "automated wake", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, sysReq, "turn-f114-sys");
+    const busyHumanReq = requestTurn(thread.id, [{ type: "text", text: "busy human attempt", mentions: [] }], { initiator: "user" });
+    const rejSeq = (records.at(-1)?.seq ?? 0) + 1;
+    records.push({
+      id: `ev-${rejSeq}`, threadId: thread.id, seq: rejSeq, createdAt: Date.now(), scope: { kind: "thread" },
+      type: "client/turn/rejected", data: { requestId: busyHumanReq, reason: "busy", message: "Busy." },
+    });
+    threads.set(thread.id, { ...thread, status: "active", updatedAt: 110 });
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "running");
+
+    finishTurn(thread.id, "turn-f114-sys", "F114 system turn finished.");
+    threads.set(thread.id, { ...thread, status: "idle", updatedAt: 120 });
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "idle");
+    assert.equal(observed.reports.at(-1)?.summary, "F114 system turn finished.");
+  }
+
+  // F117: Archived fresh Context start (idleSeq=0, no continuation request) emits a turn-scoped provider error ->
+  // MUST report failed (both live and on sync) rather than suppressing the failure and reporting done!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, records } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "active" as const, archivedAt: 1170, activeBackgroundAgentCount: 0 };
+    threads.set(thread.id, thread);
+    await harness.behavior.emitThreadEvent("thread.archived", { thread });
+    assert.equal(observed.reports.some(r => r.status === "done"), false);
+
+    const errSeq = (records.at(-1)?.seq ?? 0) + 1;
+    records.push({
+      id: `ev-${errSeq}`, threadId: thread.id, seq: errSeq, createdAt: Date.now(), scope: { kind: "turn", turnId: "start-f117" },
+      type: "provider/error", data: { providerThreadId: "provider-thread", message: "Rate limit reached", errorInfo: { category: "rate-limit", httpStatusCode: 429, providerCode: null } },
+    });
+    threads.set(thread.id, { ...thread, status: "error", latestAttentionAt: 1171 });
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "failed");
+    assert.equal(observed.reports.some(r => r.status === "done"), false);
+  }
+
+  // F124: Queued follow-up still in BB's queue when thread is archived -> defers done until accepted & completed!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    const start = fixture.commands.commands[0];
+    observed.commands = [start];
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 0 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Initial reply.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "Initial reply." });
+
+    let queuedEntries: ReturnType<typeof makeQueueEntry>[] = [];
+    let queuedInput: Parameters<Sdk["threads"]["send"]>[0]["input"] = [];
+    harness.sdk.stub("threads.send", async ({ threadId, input }: Parameters<Sdk["threads"]["send"]>[0]) => {
+      queuedInput = input;
+      const entry = makeQueueEntry({ threadId, originPluginId: "bb-plugin-context-runner", content: input });
+      queuedEntries = [entry];
+      return { ok: true, delivery: "queued", queuedMessage: entry };
+    });
+    harness.sdk.stub("threads.queuedMessages.list", async () => queuedEntries);
+    observed.commands = [{ ...start, kind: "message", externalThreadId: thread.id, text: "Queued follow-up.",
+      outboxId: "msg-f124", idempotencyKey: "msg-f124" }];
+    await cli("sync-now");
+    observed.commands = [];
+
+    const archivedThread = { ...threads.get(thread.id)!, status: "active" as const, archivedAt: 1240, activeBackgroundAgentCount: 0 };
+    threads.set(thread.id, archivedThread);
+    await harness.behavior.emitThreadEvent("thread.archived", { thread: archivedThread });
+    assert.equal(observed.reports.some(r => r.status === "done"), false);
+
+    // Queue drains, follow-up runs and finishes -> delivers done with final answer!
+    const fuReq = requestTurn(thread.id, queuedInput);
+    queuedEntries = [];
+    acceptTurn(thread.id, fuReq, "fu-f124");
+    finishTurn(thread.id, "fu-f124", "F124 queued follow-up final answer.");
+    threads.set(thread.id, { ...archivedThread, status: "idle" });
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "done");
+    assert.equal(observed.reports.at(-1)?.summary, "F124 queued follow-up final answer.");
+  }
+
+  // F125: Archived active Context start with a pending interaction -> forwards question (waiting_for_input) and stays in flight!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { reload, cli, run, finish, threads } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "active" as const, archivedAt: 1250, activeBackgroundAgentCount: 0 };
+    threads.set(thread.id, thread);
+    const reloaded = await reload();
+    reloaded.sdk.stub("threads.list", async ({ archived }: Parameters<Sdk["threads"]["list"]>[0] = {}) =>
+      archived === true ? [{
+        ...threads.get(thread.id)!, hasPendingInteraction: threads.get(thread.id)!.status === "active",
+        activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 0, activeGoalCount: 0, activePlanModeCount: 0, activeWorkflowCount: 0 },
+      }] : []);
+    reloaded.sdk.stub("threads.interactions.list", async () => [{
+      id: "int-f125", threadId: thread.id, turnId: "start-f125", status: "pending", createdAt: Date.now(),
+      resolvedAt: null, statusReason: null, resolution: null,
+      providerId: "provider", providerRequestId: "req-f125", providerThreadId: "provider-thread",
+      payload: { kind: "user_question", questions: [{ id: "q1", prompt: "F125 archived active question?", allowFreeText: true, multiSelect: false }] },
+    }]);
+    await run("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "waiting_for_input");
+    assert.equal(observed.reports.at(-1)?.question, "F125 archived active question?");
+    assert.equal(observed.reports.some(r => r.status === "done"), false);
+
+    // Once thread stops/goes idle -> periodic sync reports done!
+    threads.set(thread.id, { ...thread, status: "idle" });
+    await run("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "done");
+  }
+
+  // F126: During original Context start (no turn/input/accepted), BB rejects a human request as busy ->
+  // original start completion MUST still deliver its answer!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, records, requestTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = threads.get("thr_new")!;
+    const busyHumanReq = requestTurn(thread.id, [{ type: "text", text: "busy human", mentions: [] }], { initiator: "user" });
+    const rejSeq = (records.at(-1)?.seq ?? 0) + 1;
+    records.push({
+      id: `ev-${rejSeq}`, threadId: thread.id, seq: rejSeq, createdAt: Date.now(), scope: { kind: "thread" },
+      type: "client/turn/rejected", data: { requestId: busyHumanReq, reason: "busy", message: "Busy." },
+    });
+    finishTurn(thread.id, "start", "F126 original start answer.");
+    threads.set(thread.id, { ...thread, status: "idle" });
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "F126 original start answer." });
+    assert.equal(observed.reports.at(-1)?.status, "idle");
+    assert.equal(observed.reports.at(-1)?.summary, "F126 original start answer.");
+  }
+
+  // F127: Archived active first Context turn records a thread-scoped system/error -> sync MUST report failed (not done)!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, records } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "active" as const, archivedAt: 1270, activeBackgroundAgentCount: 0 };
+    threads.set(thread.id, thread);
+    await harness.behavior.emitThreadEvent("thread.archived", { thread });
+    assert.equal(observed.reports.some(r => r.status === "done"), false);
+
+    const errSeq = (records.at(-1)?.seq ?? 0) + 1;
+    records.push({
+      id: `ev-${errSeq}`, threadId: thread.id, seq: errSeq, createdAt: Date.now(), scope: { kind: "thread" },
+      type: "system/error", data: { code: "provider_process_exited", message: "Provider exited unexpectedly." },
+    });
+    threads.set(thread.id, { ...thread, status: "error", latestAttentionAt: 1271 });
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "failed");
+    assert.equal(observed.reports.some(r => r.status === "done"), false);
+  }
+
+  // F133: Archived follow-up leaves queue and acquires matching client/turn/requested before turn/input/accepted ->
+  // MUST NOT report premature done!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    const start = fixture.commands.commands[0];
+    observed.commands = [start];
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 0 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Initial reply.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "Initial reply." });
+
+    let followUpReq = "";
+    harness.sdk.stub("threads.send", async ({ threadId, input }: Parameters<Sdk["threads"]["send"]>[0]) => {
+      followUpReq = requestTurn(threadId, input);
+      return { ok: true, delivery: "sent" };
+    });
+    observed.commands = [{ ...start, kind: "message", externalThreadId: thread.id, text: "Requested but not yet accepted.",
+      outboxId: "msg-f133", idempotencyKey: "msg-f133" }];
+    await cli("sync-now");
+    observed.commands = [];
+
+    const archivedThread = { ...threads.get(thread.id)!, status: "idle" as const, archivedAt: 1330, activeBackgroundAgentCount: 0 };
+    threads.set(thread.id, archivedThread);
+    await harness.behavior.emitThreadEvent("thread.archived", { thread: archivedThread });
+    assert.equal(observed.reports.some(r => r.status === "done"), false);
+    await cli("sync-now");
+    assert.equal(observed.reports.some(r => r.status === "done"), false);
+
+    acceptTurn(thread.id, followUpReq, "fu-f133");
+    await harness.behavior.emitThreadEvent("thread.archived", { thread: archivedThread });
+    assert.equal(observed.reports.some(r => r.status === "done"), false);
+    finishTurn(thread.id, "fu-f133", "F133 accepted after archive answer.");
+    threads.set(thread.id, { ...archivedThread, status: "idle" });
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "done");
+    assert.equal(observed.reports.at(-1)?.summary, "F133 accepted after archive answer.");
+  }
+
+  // F134: Live thread.archived on active first Context turn sets waitingBackground, then first turn posts a turn-scoped
+  // pending question with no separate request/acceptance -> live interaction event MUST forward the question!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "active" as const, archivedAt: 1340, activeBackgroundAgentCount: 0 };
+    threads.set(thread.id, thread);
+    await harness.behavior.emitThreadEvent("thread.archived", { thread });
+    assert.equal(observed.reports.some(r => r.status === "done"), false);
+
+    await harness.behavior.emitThreadEvent("interaction.pending", {
+      thread,
+      interaction: {
+        id: "int-f134", threadId: thread.id, turnId: "start-f134", status: "pending", createdAt: Date.now(),
+        resolvedAt: null, statusReason: null, resolution: null,
+        providerId: "provider", providerRequestId: "req-f134", providerThreadId: "provider-thread",
+        payload: { kind: "user_question", questions: [{ id: "q1", prompt: "F134 live question after archive?", allowFreeText: true, multiSelect: false }] },
+      },
+    });
+    assert.equal(observed.reports.at(-1)?.status, "waiting_for_input");
+    assert.equal(observed.reports.at(-1)?.question, "F134 live question after archive?");
   }
 });
 
