@@ -140,8 +140,8 @@ test("wire bounds include the exact maximums and enforce unique advertisements",
   assert.ok(syncResult.safeParse({ ...fixture.commands, commands: Array(20).fill({ ...commands, text: "x".repeat(8000) }) }).success);
   assert.ok(!syncResult.safeParse({ ...fixture.commands, commands: Array(21).fill(commands) }).success);
   assert.ok(!syncResult.safeParse({ ...fixture.commands, commands: [{ ...commands, text: "x".repeat(8001) }] }).success);
-  assert.ok(reportInput.safeParse({ ...fixture.report, summary: "s".repeat(4000), question: "q".repeat(2000) }).success);
-  assert.ok(!reportInput.safeParse({ ...fixture.report, summary: "s".repeat(4001) }).success);
+  assert.ok(reportInput.safeParse({ ...fixture.report, summary: "s".repeat(7500), question: "q".repeat(2000) }).success);
+  assert.ok(!reportInput.safeParse({ ...fixture.report, summary: "s".repeat(7501) }).success);
   assert.ok(!reportInput.safeParse({ ...fixture.report, question: "q".repeat(2001) }).success);
   assert.ok(!reportInput.safeParse({ ...fixture.report, summary: " " }).success);
 });

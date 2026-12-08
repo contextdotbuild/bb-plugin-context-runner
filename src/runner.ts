@@ -8,14 +8,16 @@ import {
   beginAuthorization, exchange, isTimeout, loadBrowserAttempt, loadConnection, loopbackCallback, matchesBrowserState, revoke, runnerEndpoint,
   RunnerError, type Authorization, type Connection, type Fetch,
 } from "./oauth.ts";
-import { bounded, fingerprint, idleProgress, isObservingTaskStatus, openStatus, projectTargets, repoAllowlist, threadUrl, type Progress, type Thread } from "./policy.ts";
+import { bounded, boundSummary, fingerprint, idleProgress, isAutomatedContinuationInitiator, isObservingTaskStatus, openStatus, projectTargets, repoAllowlist, threadUrl, type Progress, type Thread } from "./policy.ts";
 import {
-  CODING_AGENT_CONTRACT_VERSION as version, extendedThreadLimit, httpsUrl, legacyThreadLimit,
-  reasoningLevelOption, runOptionId, runOptionModelLimit, runOptionNameLimit,
+  CODING_AGENT_CONTRACT_VERSION as version, extendedThreadLimit, httpsUrl, LEGACY_SUMMARY_LIMIT, legacyThreadLimit,
+  reasoningLevelOption, runOptionId, runOptionModelLimit, runOptionNameLimit, SUMMARY_LIMIT,
   type ClaimedCommand, type Command, type DirectoryRequest, type OpenThread, type Report, type RunOptions, type Workspace,
 } from "./protocol.ts";
 import { hostContract, type RunnerStatus, type StartConnect } from "./rpc.ts";
 import { Secrets } from "./secrets.ts";
+
+const CLOSING_CHECK_PROMPT = "End your final reply with what you checked, where, and what you did not check.";
 
 const bbRefusals = new Map([
   ["provider_not_found", "BB could not find the configured provider. Check the runner provider in config."],
@@ -658,7 +660,7 @@ export class Runner {
         } }
         : { type: "project-default" },
       title: command.title,
-      prompt: `${command.title ? `Context task: ${command.title}\n` : ""}Context Huddle: ${command.workUrl}\nRequested by: ${command.authorName}\n\n${command.text}`,
+      prompt: `${command.title ? `Context task: ${command.title}\n` : ""}Context Huddle: ${command.workUrl}\nRequested by: ${command.authorName}\n\n${command.text}\n\n${CLOSING_CHECK_PROMPT}`,
       providerId,
       model: selectedModel,
       reasoningLevel: command.options?.reasoningLevel || inheritedReasoning,
@@ -881,17 +883,27 @@ export class Runner {
     this.reportError = this.reportRefusal ?? lastError;
   }
 
-  private async sendReport(active: ConnectionState, report: Report, savedCommandId: string | null | undefined, legacyCommand: boolean, signal: AbortSignal) {
-    if (!report.reportId || !report.taskId) return active.client.report(report, signal);
-    const { outboxId, ...taskReport } = report;
-    if (!active.extendedSync) return active.client.report(taskReport, signal);
-    const commandId = outboxId ?? savedCommandId;
-    if (!commandId) return active.client.report(taskReport, signal);
+  private async deliverReport(active: ConnectionState, report: Report, signal: AbortSignal) {
     try {
-      await active.client.report({ ...taskReport, outboxId: commandId }, signal);
+      await active.client.report(report, signal);
+    } catch (error) {
+      if (!(error instanceof RunnerError) || (error.code !== "runner_input_invalid" && error.code !== "-32602") ||
+          !report.summary || report.summary.length <= LEGACY_SUMMARY_LIMIT) throw error;
+      await active.client.report({ ...report, summary: boundSummary(report.summary, LEGACY_SUMMARY_LIMIT) }, signal);
+    }
+  }
+
+  private async sendReport(active: ConnectionState, report: Report, savedCommandId: string | null | undefined, legacyCommand: boolean, signal: AbortSignal) {
+    if (!report.reportId || !report.taskId) return this.deliverReport(active, report, signal);
+    const { outboxId, ...taskReport } = report;
+    if (!active.extendedSync) return this.deliverReport(active, taskReport, signal);
+    const commandId = outboxId ?? savedCommandId;
+    if (!commandId) return this.deliverReport(active, taskReport, signal);
+    try {
+      await this.deliverReport(active, { ...taskReport, outboxId: commandId }, signal);
     } catch (error) {
       if ((outboxId && !legacyCommand) || !(error instanceof RunnerError) || error.code !== "runner_task_unavailable") throw error;
-      await active.client.report(taskReport, signal);
+      await this.deliverReport(active, taskReport, signal);
     }
   }
 
@@ -900,7 +912,7 @@ export class Runner {
     const active = this.connection;
     if (!active?.scope) return;
     const tracked = this.journal.tracked(active.scope, thread.id, taskId);
-    if (!tracked || !isObservingTaskStatus(tracked.status)) return;
+    if (!tracked || (!isObservingTaskStatus(tracked.status) && !(tracked.status === "done" && progress.status === "done"))) return;
     const signal = AbortSignal.any([this.stop.signal, this.connectionStop.signal]);
     const settings = await this.readConfig("require");
     const projects = await this.targets(settings.allowedRepos, signal);
@@ -1090,18 +1102,77 @@ export class Runner {
     return groups.every(group => approvedFollowUpText(group, texts));
   }
 
+  private async automatedContinuation(threadId: string, signal: AbortSignal): Promise<boolean> {
+    const [start] = await this.bb.sdk.threads.events.list({
+      threadId, types: ["client/turn/start"], limit: "1", order: "desc", signal,
+    });
+    return start?.type === "client/turn/start" && isAutomatedContinuationInitiator(start.data.initiator);
+  }
+
   private async idle(thread: Thread, tracked: Tracking, text: string | null) {
-    if (tracked.status === "pr_opened") return this.refreshPullRequest(thread, tracked);
-    if (tracked.followUpClaimId !== null) return this.observeFollowUp(thread, tracked);
     const signal = AbortSignal.any([this.stop.signal, this.connectionStop.signal]);
+    if (tracked.status === "pr_opened") {
+      await this.refreshPullRequest(thread, tracked);
+      const scope = this.connection?.scope;
+      const current = scope ? this.journal.tracked(scope, thread.id, tracked.taskId) : undefined;
+      if (!current || current.followUpClaimId !== null || !text?.trim()) return;
+      if (!await this.automatedContinuation(thread.id, signal)) return;
+      const [record] = await this.bb.sdk.threads.events.list({
+        threadId: thread.id, types: ["turn/completed"], limit: "1", order: "desc", signal,
+      });
+      const completed = record?.type === "turn/completed" && record.data.status === "completed";
+      if (current.status === "done") {
+        await this.reportAddendum(thread, current, text, record?.seq, completed);
+      } else if (current.status === "pr_opened") {
+        const observation = `idle:${record?.seq ?? current.turn}:${fingerprint(text)}`;
+        await this.reportIdle(thread, current, text, observation, completed);
+      }
+      return;
+    }
+    if (tracked.status === "done") {
+      if (tracked.followUpClaimId !== null || !text?.trim()) return;
+      if (!await this.automatedContinuation(thread.id, signal)) return;
+      const [record] = await this.bb.sdk.threads.events.list({
+        threadId: thread.id, types: ["turn/completed"], limit: "1", order: "desc", signal,
+      });
+      const completed = record?.type === "turn/completed" && record.data.status === "completed";
+      await this.reportAddendum(thread, tracked, text, record?.seq, completed);
+      return;
+    }
+    if (tracked.followUpClaimId !== null) return this.observeFollowUp(thread, tracked);
     if (await this.hasQueuedFollowUp(thread, signal)) return;
     const [record] = await this.bb.sdk.threads.events.list({
       threadId: thread.id, types: ["turn/completed"], limit: "1", order: "desc", signal,
     });
-    const completed = record?.type === "turn/completed" && record.data.status === "completed";
+    const completed = record?.type === "turn/completed" && record.data.status === "completed" &&
+      (thread.activeBackgroundAgentCount ?? 0) === 0;
     if (tracked.status === "idle" && !completed) return;
     const observation = `idle:${record?.seq ?? tracked.turn}:${fingerprint(text)}`;
     await this.reportIdle(thread, tracked, text, observation, completed);
+  }
+
+  private async reportAddendum(thread: Thread, tracked: Tracking, text: string, seq: number | undefined, completed: boolean) {
+    if (!completed) return;
+    const scope = this.connection?.scope;
+    if (!scope) return;
+    const redacted = this.redact(text).trim();
+    if (!redacted) return;
+    const observation = `addendum:${seq ?? tracked.turn}:${fingerprint(text)}`;
+    if (this.journal.hasReport(scope, fingerprint(thread.id, tracked.taskId, observation))) return;
+    const progress = idleProgress(redacted, true);
+    const linked = await this.linkedPullRequest(thread.environmentId);
+    const prUrl = progress.prUrl ?? linked?.url ?? tracked.prUrl;
+    const prState = prUrl ? (linked?.url === prUrl ? linked.state : progress.prState ?? tracked.prState ?? "open") : undefined;
+    const changed = Boolean(prUrl && (tracked.prUrl !== prUrl || tracked.prState !== prState));
+    const summary = progress.summary ?? (changed ? undefined : boundSummary(redacted, SUMMARY_LIMIT));
+    if (!summary && !changed) return;
+    const report: Progress = {
+      status: "done",
+      ...(summary ? { summary } : {}),
+      ...(changed && prUrl ? { prUrl, prState } : {}),
+    };
+    const revision = changed ? `pr:${tracked.prRevision + 1}` : undefined;
+    await this.observe(thread, report, observation, revision);
   }
 
   private async reportIdle(thread: Thread, tracked: Tracking, text: string | null, observation: string, completed: boolean) {
@@ -1221,14 +1292,14 @@ export class Runner {
   }
 
   registerEvents() {
-    const run = (threadId: string, task: (tracked: Tracking) => Promise<void>) => {
+    const run = (threadId: string, task: (tracked: Tracking) => Promise<void>, allowDone = false) => {
       const scope = this.connection?.scope;
       return this.exclusive(async () => {
         await this.restoreConnection();
         const activeScope = this.connection?.scope;
         if (!activeScope || (scope && scope !== activeScope)) return;
         const tracked = this.journal.tracked(activeScope, threadId);
-        if (!tracked || !isObservingTaskStatus(tracked.status)) return;
+        if (!tracked || (!isObservingTaskStatus(tracked.status) && !(allowDone && tracked.status === "done"))) return;
         await task(tracked);
       }).catch(() => {
         if (!this.stop.signal.aborted) {
@@ -1237,7 +1308,7 @@ export class Runner {
         }
       });
     };
-    this.bb.events.on("thread.idle", ({ thread, lastAssistantText }) => run(thread.id, tracked => this.idle(thread, tracked, lastAssistantText)));
+    this.bb.events.on("thread.idle", ({ thread, lastAssistantText }) => run(thread.id, tracked => this.idle(thread, tracked, lastAssistantText), true));
     this.bb.events.on("thread.failed", ({ thread, error }) => run(thread.id, tracked => this.failure(thread, tracked, error)));
     this.bb.events.on("turn.failed", ({ threadId, requestId, errorInfo }) => run(threadId, async tracked => {
       if (tracked.status === "pr_opened" || tracked.followUpClaimId === null) return;
