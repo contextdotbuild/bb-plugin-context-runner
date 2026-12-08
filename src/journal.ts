@@ -26,6 +26,7 @@ type Tracking = {
   commandId: string | null;
   legacyCommand: 0 | 1;
   followUpClaimId: number | null; followUpBaseline: number | null; followUpTextHash: string | null;
+  reconcileSeq: number; reconcileUpdatedAt: number; idleSeq: number; prSeq: number;
 };
 
 const noOptionsSignature = fingerprint(undefined, undefined, undefined, undefined, undefined);
@@ -133,6 +134,14 @@ export class Journal {
     `, `
       ALTER TABLE claims ADD COLUMN optionsSignature TEXT;
     `]);
+    const columns = new Set((this.db.prepare("PRAGMA table_info(tracking)").all() as { name: string }[]).map(col => col.name));
+    if (columns.has("legacyCommand")) {
+      for (const name of ["reconcileSeq", "reconcileUpdatedAt", "idleSeq", "prSeq"]) {
+        if (!columns.has(name)) {
+          this.db.prepare(`ALTER TABLE tracking ADD COLUMN ${name} INTEGER NOT NULL DEFAULT 0`).run();
+        }
+      }
+    }
   }
 
   private identity(command: ClaimedCommand) {
@@ -211,10 +220,11 @@ export class Journal {
       this.db.prepare("UPDATE claims SET threadId = ?, status = ?, followUpTextHash = ? WHERE id = ?")
         .run(threadId, status, followUpTextHash, claim.id);
       this.db.prepare(`
-        INSERT INTO tracking (scope, threadId, taskId, projectId, status, followUpClaimId, commandId, turn, legacyCommand)
-        VALUES (?, ?, ?, ?, ?, ?, ?, (SELECT coalesce(max(turn), 0) + 1 FROM tracking WHERE scope = ? AND threadId = ?), ?)
+        INSERT INTO tracking (scope, threadId, taskId, projectId, status, followUpClaimId, commandId, turn, legacyCommand, reconcileSeq, reconcileUpdatedAt, idleSeq, prSeq)
+        VALUES (?, ?, ?, ?, ?, ?, ?, (SELECT coalesce(max(turn), 0) + 1 FROM tracking WHERE scope = ? AND threadId = ?), ?, 0, 0, 0, 0)
         ON CONFLICT (scope, threadId, taskId) DO UPDATE SET status = excluded.status, projectId = excluded.projectId,
-          followUpClaimId = excluded.followUpClaimId, commandId = excluded.commandId, turn = excluded.turn, legacyCommand = excluded.legacyCommand
+          followUpClaimId = excluded.followUpClaimId, commandId = excluded.commandId, turn = excluded.turn,
+          legacyCommand = excluded.legacyCommand, reconcileSeq = 0, reconcileUpdatedAt = 0, idleSeq = 0, prSeq = 0
       `).run(claim.scope, threadId, taskId, projectId, status, followUpTextHash === null ? null : claim.id, outboxId, claim.scope, threadId, Number(legacyCommand));
       this.enqueue(claim.scope, `ack:${outboxId}`, report, projectId);
     })();
@@ -268,9 +278,31 @@ export class Journal {
     return this.db.prepare(`
       SELECT tracking.*, claims.baseline AS followUpBaseline, claims.followUpTextHash FROM tracking
       LEFT JOIN claims ON claims.id = tracking.followUpClaimId
-      WHERE tracking.scope = ? AND (tracking.status = 'pr_opened' OR (? = 0 AND tracking.status IN ('running', 'idle', 'waiting_for_input')
-        AND tracking.turn = (SELECT max(latest.turn) FROM tracking AS latest WHERE latest.scope = tracking.scope AND latest.threadId = tracking.threadId)))
+      WHERE tracking.scope = ? AND (
+        tracking.status = 'pr_opened'
+        OR (tracking.status = 'done' AND tracking.prUrl IS NOT NULL AND tracking.prState IS NOT NULL AND tracking.prState NOT IN ('merged', 'closed'))
+        OR (tracking.status = 'idle' AND tracking.followUpClaimId IS NULL
+          AND tracking.turn = (SELECT max(latest.turn) FROM tracking AS latest WHERE latest.scope = tracking.scope AND latest.threadId = tracking.threadId))
+        OR (? = 0 AND tracking.status IN ('running', 'idle', 'waiting_for_input')
+          AND tracking.turn = (SELECT max(latest.turn) FROM tracking AS latest WHERE latest.scope = tracking.scope AND latest.threadId = tracking.threadId))
+      )
     `).all(scope, Number(onlyPullRequests)) as Tracking[];
+  }
+
+  doneContinuationCandidates(scope: string): Tracking[] {
+    return this.db.prepare(`
+      SELECT tracking.*, claims.baseline AS followUpBaseline, claims.followUpTextHash FROM tracking
+      LEFT JOIN claims ON claims.id = tracking.followUpClaimId
+      WHERE tracking.scope = ? AND tracking.status = 'done' AND tracking.followUpClaimId IS NULL
+        AND tracking.turn = (SELECT max(latest.turn) FROM tracking AS latest WHERE latest.scope = tracking.scope AND latest.threadId = tracking.threadId)
+    `).all(scope) as Tracking[];
+  }
+
+  advanceReconcileCursor(scope: string, threadId: string, taskId: string, seq: number, threadUpdatedAt: number) {
+    this.db.prepare(`
+      UPDATE tracking SET reconcileSeq = max(reconcileSeq, ?), reconcileUpdatedAt = max(reconcileUpdatedAt, ?)
+      WHERE scope = ? AND threadId = ? AND taskId = ?
+    `).run(seq, threadUpdatedAt, scope, threadId, taskId);
   }
 
   setProject(scope: string, threadId: string, projectId: string) {
@@ -279,7 +311,11 @@ export class Journal {
   }
 
   hasRunning(scope: string): boolean {
-    return Boolean(this.db.prepare("SELECT 1 FROM tracking WHERE scope = ? AND status = 'running' LIMIT 1").get(scope));
+    return Boolean(this.db.prepare(`
+      SELECT 1 FROM tracking WHERE scope = ? AND status IN ('running', 'idle')
+        AND turn = (SELECT max(latest.turn) FROM tracking AS latest WHERE latest.scope = tracking.scope AND latest.threadId = tracking.threadId)
+      LIMIT 1
+    `).get(scope));
   }
 
   enqueue(scope: string, key: string, report: Report, projectId?: string, legacyCommand = false): boolean {
@@ -321,12 +357,14 @@ export class Journal {
     return Boolean(this.db.prepare("SELECT 1 FROM reports WHERE scope = ? AND key = ?").get(scope, key));
   }
 
-  observe(scope: string, key: string, report: Omit<ThreadReport, "reportId"> & { taskId: string }, legacyCommand: boolean, extraKey?: string, wireStatus = report.status) {
+  observe(scope: string, key: string, report: Omit<ThreadReport, "reportId"> & { taskId: string }, legacyCommand: boolean, extraKey?: string, wireStatus = report.status, cursor?: { idleSeq?: number; prSeq?: number }) {
     this.db.transaction(() => {
       if (!this.enqueue(scope, key, { ...report, reportId: key, status: wireStatus }, undefined, legacyCommand)) return;
       if (extraKey) this.db.prepare("INSERT OR IGNORE INTO reports (scope, key) VALUES (?, ?)").run(scope, extraKey);
-      this.db.prepare("UPDATE tracking SET status = ? WHERE scope = ? AND threadId = ? AND taskId = ?")
-        .run(report.status, scope, report.externalThreadId, report.taskId);
+      this.db.prepare(`
+        UPDATE tracking SET status = ?, idleSeq = max(idleSeq, ?), prSeq = max(prSeq, ?)
+        WHERE scope = ? AND threadId = ? AND taskId = ?
+      `).run(report.status, cursor?.idleSeq ?? 0, cursor?.prSeq ?? 0, scope, report.externalThreadId, report.taskId);
       if (report.prUrl && report.prState) {
         this.db.prepare("UPDATE tracking SET prUrl = ?, prState = ?, prRevision = prRevision + 1 WHERE scope = ? AND threadId = ? AND taskId = ?")
           .run(report.prUrl, report.prState, scope, report.externalThreadId, report.taskId);

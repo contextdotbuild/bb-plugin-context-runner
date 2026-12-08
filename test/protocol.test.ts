@@ -180,3 +180,36 @@ test("only accepts exact GitHub pull request URLs for host lookup", () => {
     assert.ok(!gitHubPullRequestUrl.safeParse(url).success, url);
   }
 });
+
+test("parseClaimedSync preserves valid commands and maps invalid start option fields to specific refusals", () => {
+  const baseCommand = fixture.commands.commands[0];
+  const valid = parseClaimedSync(fixture.commands);
+  assert.ok(valid);
+  assert.equal(valid.commands.length, 1);
+
+  assert.equal(parseClaimedSync({ not: "a sync response" }), undefined);
+  assert.equal(parseClaimedSync({ ...fixture.commands, commands: ["bad"] }), undefined);
+  assert.equal(parseClaimedSync({ ...fixture.commands, commands: [{ ...baseCommand, kind: "unknown", options: { model: " " } }] }), undefined);
+  let reads = 0;
+  const shifting = Object.defineProperty({ ...baseCommand, options: { model: " " } }, "taskId", {
+    enumerable: true,
+    get() { return ++reads === 1 ? baseCommand.taskId : ""; },
+  });
+  assert.equal(parseClaimedSync({ ...fixture.commands, commands: [shifting] }), undefined);
+
+  const { title: _title, ...followUpBase } = baseCommand;
+  const cases: Array<[Record<string, unknown>, string]> = [
+    [{ ...followUpBase, kind: "message", externalThreadId: "thr_1", options: { model: "gpt-6" } }, "Run options apply only to coding starts."],
+    [{ ...baseCommand, options: { baseBranch: "bad branch name" } }, "Context returned an invalid coding base branch."],
+    [{ ...baseCommand, options: { model: " " } }, "Context returned an invalid coding model."],
+    [{ ...baseCommand, options: { providerId: " " } }, "Context returned an invalid coding provider."],
+    [{ ...baseCommand, options: { reasoningLevel: "turbo" } }, "Context returned an unsupported coding reasoning level."],
+    [{ ...baseCommand, options: { unknownKey: "x" } }, "Coding start options support only providerId, model, reasoningLevel and baseBranch."],
+    [{ ...baseCommand, options: "not-an-object" }, "Coding start options must be an object."],
+  ];
+  for (const [cmd, expected] of cases) {
+    const parsed = parseClaimedSync({ ...fixture.commands, commands: [cmd] });
+    assert.ok(parsed);
+    assert.equal(parsed.commands[0]?.optionRefusal, expected);
+  }
+});

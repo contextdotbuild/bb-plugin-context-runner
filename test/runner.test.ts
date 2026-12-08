@@ -260,7 +260,7 @@ function fake(t: TestContext, fetcher: Fetch, options: {
     threadId, id: `event-${records.length + 1}`, seq: records.length + 1, createdAt: 1,
     scope: turnId ? { kind: "turn" as const, turnId } : { kind: "thread" as const },
   });
-  function requestTurn(threadId: string, input: SendInput, routing?: Pick<RequestData, "target" | "inputGroups">) {
+  function requestTurn(threadId: string, input: SendInput, routing?: Partial<Pick<RequestData, "target" | "inputGroups" | "initiator" | "retryOfRequestId">>) {
     const requestId = `request-${records.length + 1}`;
     records.push({ ...row(threadId), type: "client/turn/requested", data: {
       input, requestId, initiator: "user", senderThreadId: null, source: "tell", target: { kind: "new-turn" },
@@ -282,6 +282,8 @@ function fake(t: TestContext, fetcher: Fetch, options: {
       } });
     }
     records.push({ ...row(threadId, turnId), type: "turn/completed", data: { providerThreadId: "provider-thread", status: "completed" } });
+    const existing = threads.get(threadId);
+    if (existing) threads.set(threadId, { ...existing, updatedAt: existing.updatedAt + 1 });
   }
   function rejectTurn(threadId: string, requestId: string, reason: string) {
     records.push({ ...row(threadId), type: "client/turn/rejected", data: { requestId, reason, message: "The provider refused the approved input." } });
@@ -320,7 +322,17 @@ function fake(t: TestContext, fetcher: Fetch, options: {
             (!originPluginId || thread.originPluginId === originPluginId) &&
             (archived === undefined || archived === (thread.archivedAt !== null)))
             .slice(offset, limit === undefined ? undefined : offset + limit)
-            .map(thread => ({ ...thread, hasPendingInteraction: false })),
+            .map(thread => ({
+              ...thread,
+              hasPendingInteraction: false,
+              activity: {
+                activeBackgroundAgentCount: thread.activeBackgroundAgentCount ?? 0,
+                activeBackgroundCommandCount: 0,
+                activeGoalCount: 0,
+                activePlanModeCount: 0,
+                activeWorkflowCount: 0,
+              },
+            })),
         get: async ({ threadId }: Parameters<Sdk["threads"]["get"]>[0]) => threads.get(threadId),
         events: { list: async ({ threadId, afterSeq, beforeSeq, types, limit, order }: Parameters<Sdk["threads"]["events"]["list"]>[0]) => {
           const matching = records.filter(record => record.threadId === threadId &&
@@ -1715,6 +1727,7 @@ test("associates an already-running follow-up with its completed claim when upgr
   assert.equal(upgraded.tracked(scope, threadId)?.followUpBaseline, 41);
   assert.equal(upgraded.tracked(scope, threadId)?.commandId, start.outboxId);
   assert.deepEqual(upgraded.recoverableThreads(scope).map(row => row.threadId), [threadId]);
+  assert.deepEqual(upgraded.recoverableThreads(scope, true).map(row => row.threadId), []);
 });
 
 test("restricts command targets and cancel scope, and uses the configured HTTPS base", async t => {
@@ -2763,9 +2776,9 @@ test("preserves summary and closing verification section alongside a PR link", a
   assert.ok(summary.includes("Ready for review on staging."));
 });
 
-test("reports automated post-done and pr_opened continuations while still ignoring private user turns", async t => {
+test("reports automated post-done and pr_opened continuations via client/turn/requested and legacy start, blocks mixed/human turns, preserves merged PR state, and deduplicates replays", async t => {
   const { observed, fetcher } = await contextMock(t);
-  const { harness, cli, finish, threads, records, finishTurn } = fake(t, fetcher);
+  const { harness, cli, finish, threads, records, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
   await connect({ cli, finish });
   const start = fixture.commands.commands[0];
   observed.commands = [start];
@@ -2774,51 +2787,138 @@ test("reports automated post-done and pr_opened continuations while still ignori
   const idle = { ...thread, status: "idle" as const };
   threads.set(thread.id, idle);
   const emit = harness.behavior.emitThreadEvent;
-  const pushTurnStart = (initiator: "user" | "system" | "agent") => {
+  const pushLegacyStart = (initiator: "user" | "system" | "agent") => {
     const seq = (records.at(-1)?.seq ?? 0) + 1;
     records.push({
       id: `ev-${seq}`, threadId: thread.id, seq, createdAt: Date.now(), scope: { kind: "thread" }, type: "client/turn/start",
       data: { direction: "outbound", initiator, source: "tell", request: { method: "turn/start", params: {} } },
     });
   };
-  finishTurn(thread.id, "start", "Opened https://github.com/example/test/pull/7447");
-  await emit("thread.idle", { thread: idle, lastAssistantText: "Opened https://github.com/example/test/pull/7447" });
+  const prUrl = "https://github.com/example/test/pull/7447";
+  finishTurn(thread.id, "start", `Opened ${prUrl}`);
+  await emit("thread.idle", { thread: idle, lastAssistantText: `Opened ${prUrl}` });
   assert.equal(observed.posts.at(-1)?.status, "pr_opened");
 
-  // Automated continuation while PR is open reports the new verification summary.
-  pushTurnStart("agent");
+  // F1: Modern BB automated continuation via client/turn/requested while PR is open reports the verification summary.
+  const openReq = requestTurn(thread.id, [{ type: "text", text: "child check done", mentions: [] }], { initiator: "agent" });
+  acceptTurn(thread.id, openReq, "pr-walk");
   finishTurn(thread.id, "pr-walk", "Checks green while PR is open.");
   await emit("thread.idle", { thread: idle, lastAssistantText: "Checks green while PR is open." });
   assert.equal(observed.posts.at(-1)?.status, "pr_opened");
   assert.equal(observed.posts.at(-1)?.summary, "Checks green while PR is open.");
 
-  // Transition to done via merged PR.
-  pushTurnStart("system");
-  finishTurn(thread.id, "merge-turn", "Merged https://github.com/example/test/pull/7447");
-  await emit("thread.idle", { thread: idle, lastAssistantText: "Merged https://github.com/example/test/pull/7447" });
+  // Transition to done via merged PR using modern client/turn/requested.
+  const mergeReq = requestTurn(thread.id, [{ type: "text", text: "merged", mentions: [] }], { initiator: "system" });
+  acceptTurn(thread.id, mergeReq, "merge-turn");
+  finishTurn(thread.id, "merge-turn", `Merged ${prUrl}`);
+  await emit("thread.idle", { thread: idle, lastAssistantText: `Merged ${prUrl}` });
   assert.equal(observed.posts.at(-1)?.status, "done");
   assert.equal(observed.posts.at(-1)?.prState, "merged");
 
-  // Private user-initiated BB turn after done must NOT be forwarded.
+  // F6: Re-delivering the exact same idle event after done must NOT send a duplicate addendum.
   const afterDoneCount = observed.posts.length;
-  pushTurnStart("user");
-  finishTurn(thread.id, "user-turn", "Private human BB side chat.");
+  await emit("thread.idle", { thread: idle, lastAssistantText: `Merged ${prUrl}` });
+  assert.equal(observed.posts.length, afterDoneCount);
+
+  // F2: Legacy agent client/turn/start followed by a newer private human client/turn/requested MUST stay blocked.
+  pushLegacyStart("agent");
+  const humanReq = requestTurn(thread.id, [{ type: "text", text: "private question", mentions: [] }], { initiator: "user" });
+  finishTurn(thread.id, "human-turn", "Private human BB side chat.");
   await emit("thread.idle", { thread: idle, lastAssistantText: "Private human BB side chat." });
   assert.equal(observed.posts.length, afterDoneCount);
 
-  // Automated system/agent continuation (e.g. post-merge staging walk) MUST be reported as a done addendum.
-  pushTurnStart("system");
-  finishTurn(thread.id, "walk-turn", "Post-merge staging walk passed with zero residue.");
-  await emit("thread.idle", { thread: idle, lastAssistantText: "Post-merge staging walk passed with zero residue." });
+  // F2 (mixed turn): Automated turn steered by a human request MUST fail closed.
+  const sysReq = requestTurn(thread.id, [{ type: "text", text: "auto wake", mentions: [] }], { initiator: "system" });
+  acceptTurn(thread.id, sysReq, "mixed-turn");
+  acceptTurn(thread.id, humanReq, "mixed-turn");
+  finishTurn(thread.id, "mixed-turn", "Answer containing private steered context.");
+  await emit("thread.idle", { thread: idle, lastAssistantText: "Answer containing private steered context." });
+  assert.equal(observed.posts.length, afterDoneCount);
+
+  // F1 + F5: Automated system continuation citing the merged PR URL without a merge verb posts addendum without downgrading prState to open.
+  const walkReq = requestTurn(thread.id, [{ type: "text", text: "walk done", mentions: [] }], { initiator: "system" });
+  acceptTurn(thread.id, walkReq, "walk-turn");
+  finishTurn(thread.id, "walk-turn", `Post-merge staging walk for ${prUrl} passed with zero residue.`);
+  await emit("thread.idle", { thread: idle, lastAssistantText: `Post-merge staging walk for ${prUrl} passed with zero residue.` });
   assert.equal(observed.posts.length, afterDoneCount + 1);
   assert.equal(observed.posts.at(-1)?.status, "done");
-  assert.equal(observed.posts.at(-1)?.summary, "Post-merge staging walk passed with zero residue.");
+  assert.equal(observed.posts.at(-1)?.prState, undefined);
+  assert.equal(observed.posts.at(-1)?.summary, `Post-merge staging walk for ${prUrl} passed with zero residue.`);
+});
+
+test("F3 & F4: finishes done when background agent clears without new text and recovers missed post-done and pr_opened continuations on reload", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  observed.disabledTargetIds = [];
+  const { harness, reload, cli, finish, threads, texts, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+  await connect({ cli, finish });
+  observed.commands = fixture.commands.commands;
+  await cli("sync-now");
+  const thread = threads.get("thr_new")!;
+
+  // F3: Turn finishes with 1 background agent active -> reports idle.
+  const waiting = { ...thread, status: "idle" as const, activeBackgroundAgentCount: 1 };
+  threads.set(thread.id, waiting);
+  finishTurn(thread.id, "start", "Waiting on child verification lane.");
+  await harness.behavior.emitThreadEvent("thread.idle", { thread: waiting, lastAssistantText: "Waiting on child verification lane." });
+  assert.equal(observed.posts.at(-1)?.status, "idle");
+
+  // Background agent clears WITHOUT a new parent turn or text change -> MUST now report done!
+  const cleared = { ...thread, status: "idle" as const, activeBackgroundAgentCount: 0 };
+  threads.set(thread.id, cleared);
+  await harness.behavior.emitThreadEvent("thread.idle", { thread: cleared, lastAssistantText: "Waiting on child verification lane." });
+  assert.equal(observed.posts.at(-1)?.status, "done");
+  assert.equal(observed.posts.at(-1)?.summary, "Waiting on child verification lane.");
+
+  // F4: Runner reloads (simulating restart) after a post-done automated continuation completed while offline.
+  const beforeReloadCount = observed.posts.length;
+  const offlineReq = requestTurn(thread.id, [{ type: "text", text: "staging deploy done", mentions: [] }], { initiator: "system" });
+  acceptTurn(thread.id, offlineReq, "offline-walk");
+  const missedText = "Recovered staging walk after runner restart.";
+  finishTurn(thread.id, "offline-walk", missedText);
+  texts.set(thread.id, missedText);
+  observed.commands = [];
+  await reload();
+  await cli("sync-now");
+  assert.equal(observed.posts.length, beforeReloadCount + 1);
+  assert.equal(observed.posts.at(-1)?.status, "done");
+  assert.equal(observed.posts.at(-1)?.summary, missedText);
+
+  // Subsequent reload without any new turn must NOT re-post the recovered addendum.
+  await reload();
+  await cli("sync-now");
+  assert.equal(observed.posts.length, beforeReloadCount + 1);
+});
+
+test("F4: recovers a missed automated continuation on an open-PR task after reload", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  const { harness, reload, cli, finish, threads, texts, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+  await connect({ cli, finish });
+  observed.commands = fixture.commands.commands;
+  await cli("sync-now");
+  const thread = threads.get("thr_new")!;
+  const idle = { ...thread, status: "idle" as const };
+  threads.set(thread.id, idle);
+  const prUrl = "https://github.com/example/test/pull/7726";
+  finishTurn(thread.id, "start", `Opened ${prUrl}`);
+  await harness.behavior.emitThreadEvent("thread.idle", { thread: idle, lastAssistantText: `Opened ${prUrl}` });
+  assert.equal(observed.posts.at(-1)?.status, "pr_opened");
+
+  const req = requestTurn(thread.id, [{ type: "text", text: "ci green", mentions: [] }], { initiator: "system" });
+  acceptTurn(thread.id, req, "ci-check");
+  const missedOpenPrNote = "All CI checks green while PR is open.";
+  finishTurn(thread.id, "ci-check", missedOpenPrNote);
+  texts.set(thread.id, missedOpenPrNote);
+  observed.commands = [];
+  await reload();
+  await cli("sync-now");
+  assert.equal(observed.posts.at(-1)?.status, "pr_opened");
+  assert.equal(observed.posts.at(-1)?.summary, missedOpenPrNote);
 });
 
 test("keeps task idle while background agents are active and retries legacy 4000-char servers cleanly", async t => {
   const { observed, fetcher } = await contextMock(t);
   observed.disabledTargetIds = [];
-  const { harness, cli, finish, threads, finishTurn } = fake(t, fetcher);
+  const { harness, cli, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
   await connect({ cli, finish });
   observed.commands = fixture.commands.commands;
   await cli("sync-now");
@@ -2834,6 +2934,8 @@ test("keeps task idle while background agents are active and retries legacy 4000
   const ready = { ...thread, status: "idle" as const, activeBackgroundAgentCount: 0 };
   threads.set(thread.id, ready);
   observed.reportRefusal = fixture.refusals.invalid;
+  const finalReq = requestTurn(thread.id, [{ type: "text", text: "child done", mentions: [] }], { initiator: "system" });
+  acceptTurn(thread.id, finalReq, "final");
   finishTurn(thread.id, "final", longText);
   await harness.behavior.emitThreadEvent("thread.idle", { thread: ready, lastAssistantText: longText });
   const retriedSummary = String(observed.posts.at(-1)?.summary ?? "");
@@ -2841,6 +2943,622 @@ test("keeps task idle while background agents are active and retries legacy 4000
   assert.ok(retriedSummary.length > 0 && retriedSummary.length <= 4000);
   assert.ok(retriedSummary.startsWith("START_"));
   assert.ok(retriedSummary.endsWith("_VERIFIED_TAIL"));
+});
+
+test("F11 & F12: blocks thread-wide private text on empty system turn and blocks system retries of human turns", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  observed.disabledTargetIds = [];
+  const { harness, reload, cli, finish, threads, texts, records, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+  await connect({ cli, finish });
+  observed.commands = fixture.commands.commands;
+  await cli("sync-now");
+  const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+  threads.set(thread.id, thread);
+  finishTurn(thread.id, "start", "Initial task done.");
+  await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Initial task done." });
+  assert.equal(observed.posts.at(-1)?.status, "done");
+  const basePosts = observed.posts.length;
+
+  // F11: Private human turn writes secret text; later system turn completes with NO assistant message of its own.
+  const humanReq = requestTurn(thread.id, [{ type: "text", text: "private question", mentions: [] }], { initiator: "user" });
+  acceptTurn(thread.id, humanReq, "human-turn");
+  finishTurn(thread.id, "human-turn", "TOP_SECRET_PRIVATE_ANSWER");
+  texts.set(thread.id, "TOP_SECRET_PRIVATE_ANSWER");
+  const emptySysReq = requestTurn(thread.id, [{ type: "text", text: "empty system tick", mentions: [] }], { initiator: "system" });
+  acceptTurn(thread.id, emptySysReq, "empty-sys-turn");
+  finishTurn(thread.id, "empty-sys-turn");
+  await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "TOP_SECRET_PRIVATE_ANSWER" });
+  assert.equal(observed.posts.length, basePosts);
+
+  // F12: System-initiated retry of a human request MUST also stay blocked.
+  const retryReq = requestTurn(thread.id, [{ type: "text", text: "private question", mentions: [] }], {
+    initiator: "system", retryOfRequestId: humanReq,
+  });
+  acceptTurn(thread.id, retryReq, "human-retry-turn");
+  finishTurn(thread.id, "human-retry-turn", "TOP_SECRET_RETRIED_ANSWER");
+  texts.set(thread.id, "TOP_SECRET_RETRIED_ANSWER");
+  await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "TOP_SECRET_RETRIED_ANSWER" });
+  assert.equal(observed.posts.length, basePosts);
+
+  // Reload recovery must also refuse both turns.
+  observed.commands = [];
+  await reload();
+  await cli("sync-now");
+  assert.equal(observed.posts.length, basePosts);
+  assert.equal(records.some(r => r.type === "turn/completed"), true);
+
+  // System retry of a genuine system request IS allowed.
+  const rootSysReq = requestTurn(thread.id, [{ type: "text", text: "run staging walk", mentions: [] }], { initiator: "system" });
+  const sysRetryReq = requestTurn(thread.id, [{ type: "text", text: "run staging walk", mentions: [] }], {
+    initiator: "system", retryOfRequestId: rootSysReq,
+  });
+  acceptTurn(thread.id, sysRetryReq, "sys-retry-turn");
+  finishTurn(thread.id, "sys-retry-turn", "Retried automated staging walk passed.");
+  await reload();
+  await cli("sync-now");
+  assert.equal(observed.posts.length, basePosts + 1);
+  assert.equal(observed.posts.at(-1)?.summary, "Retried automated staging walk passed.");
+});
+
+test("F13, F14, F15, F16, F17, F18: recovers multiple missed continuations across a human turn, promotes idle on periodic sync, protects legacy snapshot, bounds done recovery, isolates superseded PR tasks, and handles reopened PRs", async t => {
+  // F16: Legacy connection must NOT advertise idle thread with active background agents as done.
+  {
+    const { observed, fetcher } = await contextMock(t);
+    const { harness, cli, finish, threads, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 1 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Background child still working.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Background child still working." });
+    await cli("sync-now");
+    const advertised = (observed.syncs.at(-1)?.openThreads as { externalThreadId: string; status: string }[] | undefined)
+      ?.find(row => row.externalThreadId === thread.id);
+    assert.equal(advertised?.status, "running");
+  }
+
+  // F15: Periodic sync (unchanged inventory) promotes idle -> done once activeBackgroundAgentCount clears to 0 without a new idle event.
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, texts, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 1 };
+    threads.set(thread.id, thread);
+    texts.set(thread.id, "Parent done, waiting on child.");
+    finishTurn(thread.id, "start", "Parent done, waiting on child.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Parent done, waiting on child." });
+    assert.equal(observed.posts.at(-1)?.status, "idle");
+
+    // Child finishes silently without emitting thread.idle. Next ordinary sync-now must promote idle -> done!
+    threads.set(thread.id, { ...thread, activeBackgroundAgentCount: 0 });
+    await cli("sync-now");
+    assert.equal(observed.posts.at(-1)?.status, "done");
+    assert.equal(observed.posts.at(-1)?.summary, "Parent done, waiting on child.");
+  }
+
+  // F14 & F18: Multiple automated continuations offline + a private human turn after them + Reopened PR transition.
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, reload, cli, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    const prUrl = "https://github.com/example/test/pull/7799";
+    finishTurn(thread.id, "start", `Closed ${prUrl}`);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: `Closed ${prUrl}` });
+    assert.equal(observed.posts.at(-1)?.status, "done");
+    assert.equal(observed.posts.at(-1)?.prState, "closed");
+    const basePosts = observed.posts.length;
+
+    // Two automated continuations finish while offline, then a private human turn finishes after them.
+    const req1 = requestTurn(thread.id, [{ type: "text", text: "check 1", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, req1, "auto-1");
+    finishTurn(thread.id, "auto-1", "Offline automated check 1 passed.");
+    const req2 = requestTurn(thread.id, [{ type: "text", text: "reopen", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, req2, "auto-2");
+    finishTurn(thread.id, "auto-2", `Reopened ${prUrl}`);
+    const humanReq = requestTurn(thread.id, [{ type: "text", text: "human side chat", mentions: [] }], { initiator: "user" });
+    acceptTurn(thread.id, humanReq, "human-3");
+    finishTurn(thread.id, "human-3", "PRIVATE_AFTER_AUTOMATED_CHECKS");
+
+    observed.commands = [];
+    await reload();
+    await cli("sync-now");
+    const recovered = observed.posts.slice(basePosts);
+    assert.equal(recovered.length, 2);
+    assert.equal(recovered[0]?.summary, "Offline automated check 1 passed.");
+    assert.equal(recovered[1]?.summary, `Reopened ${prUrl}`);
+    assert.equal(recovered[1]?.prState, "open");
+    assert.equal(recovered.some(p => String(p.summary ?? "").includes("PRIVATE_AFTER_AUTOMATED_CHECKS")), false);
+  }
+
+  // F13: Superseded Task A with an open PR does NOT hijack Task B on the same thread during reload recovery.
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, reload, cli, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    const start = fixture.commands.commands[0];
+    observed.commands = [start];
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Opened https://github.com/example/test/pull/7788");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Opened https://github.com/example/test/pull/7788" });
+    assert.equal(observed.posts.at(-1)?.taskId, start.taskId);
+    assert.equal(observed.posts.at(-1)?.status, "pr_opened");
+
+    // Task B sends a follow-up on the same thread and completes.
+    const followUp = { ...start, kind: "message" as const, taskId: "task_b", outboxId: "outbox_b", idempotencyKey: "idem_b",
+      externalThreadId: thread.id, text: "Check task B." };
+    observed.commands = [followUp];
+    await cli("sync-now");
+    const bReq = requestTurn(thread.id, [{ type: "text", text: "follow-up done", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, bReq, "b-auto");
+    finishTurn(thread.id, "b-auto", "Latest automated note without PR link.");
+
+    observed.commands = [];
+    const postsBeforeReload = observed.posts.length;
+    await reload();
+    await cli("sync-now");
+    const newTaskBPrPosts = observed.posts.slice(postsBeforeReload).filter(
+      p => p.taskId === "task_b" && (p.prUrl || p.prState || p.status === "pr_opened"),
+    );
+    assert.equal(newTaskBPrPosts.length, 0);
+  }
+
+  // F19: Idle parent waiting on background child must NOT leak a later private human turn when child clears.
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, texts, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 1 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Parent waiting on background agent.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "Parent waiting on background agent." });
+    assert.equal(observed.posts.at(-1)?.status, "idle");
+
+    // Human gets a private answer while idle event is missed, then child clears.
+    const humanReq = requestTurn(thread.id, [{ type: "text", text: "private q", mentions: [] }], { initiator: "user" });
+    acceptTurn(thread.id, humanReq, "private-turn");
+    finishTurn(thread.id, "private-turn", "PRIVATE_WHILE_IDLE_SECRET");
+    texts.set(thread.id, "PRIVATE_WHILE_IDLE_SECRET");
+    threads.set(thread.id, { ...threads.get(thread.id)!, activeBackgroundAgentCount: 0 });
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "done");
+    assert.equal(observed.posts.some(p => String(p.summary ?? "").includes("PRIVATE_WHILE_IDLE_SECRET")), false);
+  }
+
+  // F23, F24, F26, F31, F34: >20 offline turns, missed check BEFORE a live check still recovered,
+  // older missed Close does NOT regress live Reopen even WITHOUT any live PR lookup, and legacy system/manager/user_message.
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, reload, cli, finish, threads, records, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    const prUrl = "https://github.com/example/test/pull/7801";
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    const baseThread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(baseThread.id, baseThread);
+    finishTurn(baseThread.id, "start", `Closed ${prUrl}`);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(baseThread.id)!, lastAssistantText: `Closed ${prUrl}` });
+    assert.equal(observed.posts.at(-1)?.prState, "closed");
+
+    // F34 + F24 + F31: Missed earlier automated check + missed older Close (with distinct summary), followed by live Reopen (NO live PR RPC!).
+    const missedCheckReq = requestTurn(baseThread.id, [{ type: "text", text: "missed check", mentions: [] }], { initiator: "system" });
+    acceptTurn(baseThread.id, missedCheckReq, "missed-check");
+    finishTurn(baseThread.id, "missed-check", "Earlier missed check before live reopen.");
+    const missedCloseReq = requestTurn(baseThread.id, [{ type: "text", text: "old close", mentions: [] }], { initiator: "system" });
+    acceptTurn(baseThread.id, missedCloseReq, "old-close");
+    finishTurn(baseThread.id, "old-close", `Closed ${prUrl}\nOld missed close note.`);
+    const reopenReq = requestTurn(baseThread.id, [{ type: "text", text: "reopen", mentions: [] }], { initiator: "system" });
+    acceptTurn(baseThread.id, reopenReq, "live-reopen");
+    finishTurn(baseThread.id, "live-reopen", `Reopened ${prUrl}`);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(baseThread.id)!, lastAssistantText: `Reopened ${prUrl}` });
+    assert.equal(observed.posts.at(-1)?.prState, "open");
+    assert.equal(observed.posts.at(-1)?.status, "done");
+
+    // F23 + F26: Automated turn with legacy system/manager/user_message followed by 22 private human turns offline.
+    const mgrReq = requestTurn(baseThread.id, [{ type: "text", text: "legacy mgr check", mentions: [] }], { initiator: "system" });
+    acceptTurn(baseThread.id, mgrReq, "mgr-turn");
+    records.push({
+      threadId: baseThread.id, id: `mgr-${records.length + 1}`, seq: records.length + 1, createdAt: 1,
+      scope: { kind: "turn", turnId: "mgr-turn" }, type: "system/manager/user_message",
+      data: { turnId: "mgr-turn", text: "Legacy manager verification passed." },
+    });
+    records.push({
+      threadId: baseThread.id, id: `mgr-done-${records.length + 1}`, seq: records.length + 1, createdAt: 1,
+      scope: { kind: "turn", turnId: "mgr-turn" }, type: "turn/completed",
+      data: { providerThreadId: "provider-thread", status: "completed" },
+    });
+    for (let i = 0; i < 22; i++) {
+      const hReq = requestTurn(baseThread.id, [{ type: "text", text: `private ${i}`, mentions: [] }], { initiator: "user" });
+      acceptTurn(baseThread.id, hReq, `human-burst-${i}`);
+      finishTurn(baseThread.id, `human-burst-${i}`, `PRIVATE_BURST_${i}`);
+    }
+
+    observed.commands = [];
+    const postsBefore = observed.posts.length;
+    await reload();
+    await cli("sync-now");
+    const afterPosts = observed.posts.slice(postsBefore);
+    assert.equal(afterPosts.some(p => p.summary === "Earlier missed check before live reopen."), true);
+    assert.equal(afterPosts.some(p => String(p.summary ?? "").includes("Old missed close note.")), false);
+    assert.equal(afterPosts.some(p => String(p.summary ?? "").includes(`Closed ${prUrl}`)), false);
+    assert.equal(afterPosts.some(p => p.summary === "Legacy manager verification passed."), true);
+    assert.equal(afterPosts.some(p => p.prState === "closed"), false);
+    assert.deepEqual(afterPosts.filter(p => p.prState !== undefined), []);
+    assert.equal(afterPosts.some(p => String(p.summary ?? "").includes("PRIVATE_BURST_")), false);
+  }
+
+  // F40 & F41: Older missed PR A does not replace newer live PR B, and live explicit Reopen on already-open PR blocks earlier missed Close.
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, reload, cli, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    const prA = "https://github.com/example/test/pull/7810";
+    const prB = "https://github.com/example/test/pull/7811";
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", `Closed ${prA}`);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: `Closed ${prA}` });
+
+    // Missed older PR A mention + missed older Close on PR B, followed by live PR B open + live explicit Reopen on PR B (already open!).
+    const rOldA = requestTurn(thread.id, [{ type: "text", text: "old A", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, rOldA, "old-a");
+    finishTurn(thread.id, "old-a", `Opened ${prA}\nOld PR A note.`);
+    const rLiveB = requestTurn(thread.id, [{ type: "text", text: "new B", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, rLiveB, "live-b");
+    finishTurn(thread.id, "live-b", `Opened ${prB}`);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: `Opened ${prB}` });
+    assert.equal(observed.posts.at(-1)?.prUrl, prB);
+    assert.equal(observed.posts.at(-1)?.prState, "open");
+
+    const rMissedCloseB = requestTurn(thread.id, [{ type: "text", text: "close B", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, rMissedCloseB, "missed-close-b");
+    finishTurn(thread.id, "missed-close-b", `Closed ${prB}\nMissed close B note.`);
+    const rLiveReopenB = requestTurn(thread.id, [{ type: "text", text: "reopen B", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, rLiveReopenB, "live-reopen-b");
+    finishTurn(thread.id, "live-reopen-b", `Reopened ${prB}`);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: `Reopened ${prB}` });
+
+    observed.commands = [];
+    const postsBefore = observed.posts.length;
+    const f51Harness = await reload();
+    await cli("sync-now");
+    const recovered = observed.posts.slice(postsBefore);
+    assert.equal(recovered.some(p => String(p.summary ?? "").includes("Old PR A note.")), true);
+    assert.equal(recovered.some(p => String(p.summary ?? "").includes("Missed close B note.")), false);
+    assert.equal(recovered.some(p => p.prUrl === prA), false);
+    assert.equal(recovered.some(p => p.prState === "closed"), false);
+
+    // F51 & F52: Missed earlier explicit turn whose PR URL and state AGREE with the newer live state still delivers its unique verification text.
+    const rMissedMerge = requestTurn(thread.id, [{ type: "text", text: "missed merge", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, rMissedMerge, "missed-merge-b");
+    finishTurn(thread.id, "missed-merge-b", `Merged ${prB}\nStaging verification failed on step 2.`);
+    const rLiveMerge = requestTurn(thread.id, [{ type: "text", text: "live merge", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, rLiveMerge, "live-merge-b");
+    finishTurn(thread.id, "live-merge-b", `Merged ${prB}`);
+    const beforeLiveMerge = observed.posts.length;
+    await f51Harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: `Merged ${prB}` });
+    assert.equal(observed.posts.length, beforeLiveMerge + 1);
+    assert.equal(observed.posts.at(-1)?.prState, "merged");
+    const beforeAgreeRecovery = observed.posts.length;
+    await reload();
+    await cli("sync-now");
+    const agreedRecovered = observed.posts.slice(beforeAgreeRecovery);
+    assert.equal(agreedRecovered.some(p => String(p.summary ?? "").includes("Staging verification failed on step 2.")), true);
+  }
+
+  // F42: Open-PR task with missed verification paused behind an active background agent retries on ordinary periodic sync once child clears.
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, reload, cli, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    const prUrl = "https://github.com/example/test/pull/7812";
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 0 };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", `Opened ${prUrl}`);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: `Opened ${prUrl}` });
+
+    const rCheck = requestTurn(thread.id, [{ type: "text", text: "bg check", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, rCheck, "open-pr-bg");
+    finishTurn(thread.id, "open-pr-bg", "Verification while PR open after child clears.");
+    threads.set(thread.id, { ...threads.get(thread.id)!, activeBackgroundAgentCount: 1 });
+    observed.commands = [];
+    await reload();
+    await cli("sync-now");
+    assert.equal(observed.posts.some(p => p.summary === "Verification while PR open after child clears."), false);
+    // Child clears without another idle event; next ordinary unchanged-inventory sync-now MUST deliver it!
+    threads.set(thread.id, { ...threads.get(thread.id)!, activeBackgroundAgentCount: 0 });
+    await cli("sync-now");
+    assert.equal(observed.posts.some(p => p.summary === "Verification while PR open after child clears."), true);
+
+    // F42, F47, F48, F49, F50: Open-PR thread enters pending set while child active, enters error (deletes pending ID without delivering),
+    // and when it later returns to idle with updatedAt > reconcileUpdatedAt, ordinary poll recovers the deferred verification once.
+    const reconciledUpdatedAt = threads.get(thread.id)!.updatedAt;
+    const rCheck2 = requestTurn(thread.id, [{ type: "text", text: "bg check 2", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, rCheck2, "open-pr-bg-2");
+    finishTurn(thread.id, "open-pr-bg-2", "Paused open-PR check that then errors.");
+    const deferredUpdatedAt = threads.get(thread.id)!.updatedAt;
+    threads.set(thread.id, { ...threads.get(thread.id)!, activeBackgroundAgentCount: 1 });
+    const f47Reloaded = await reload();
+    await cli("sync-now");
+    threads.set(thread.id, { ...threads.get(thread.id)!, status: "error", activeBackgroundAgentCount: 0 });
+    await cli("sync-now");
+    assert.equal(observed.posts.some(p => p.summary === "Paused open-PR check that then errors."), false);
+    const f47EventsWhileErrored = f47Reloaded.inspection.sdk.callsTo("threads.events.list").length;
+    await cli("sync-now");
+    assert.equal(f47Reloaded.inspection.sdk.callsTo("threads.events.list").length, f47EventsWhileErrored);
+    assert.equal(observed.posts.some(p => p.summary === "Paused open-PR check that then errors."), false);
+    // F49: Prove error cleared pendingDoneThreads: at updatedAt === reconciledUpdatedAt, idle poll makes 0 event calls.
+    threads.set(thread.id, { ...threads.get(thread.id)!, status: "idle", updatedAt: reconciledUpdatedAt });
+    await cli("sync-now");
+    assert.equal(f47Reloaded.inspection.sdk.callsTo("threads.events.list").length, f47EventsWhileErrored);
+    assert.equal(observed.posts.some(p => p.summary === "Paused open-PR check that then errors."), false);
+    // F48 & F50: With the actual deferredUpdatedAt > reconciledUpdatedAt, ordinary poll delivers once then stops re-scanning!
+    const postsBeforeIdleRecovery = observed.posts.length;
+    threads.set(thread.id, { ...threads.get(thread.id)!, status: "idle", updatedAt: deferredUpdatedAt });
+    await cli("sync-now");
+    assert.equal(observed.posts.length, postsBeforeIdleRecovery + 1);
+    assert.equal(observed.posts.at(-1)?.summary, "Paused open-PR check that then errors.");
+    const f48EventsAfterDelivered = f47Reloaded.inspection.sdk.callsTo("threads.events.list").length;
+    await cli("sync-now");
+    assert.equal(f47Reloaded.inspection.sdk.callsTo("threads.events.list").length, f48EventsAfterDelivered);
+  }
+
+  // F25 + F32 (isolated): Reopened PR on done task refreshes to merged on periodic sync with ZERO new assistant messages!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    const prUrl = "https://github.com/example/test/pull/7802";
+    let prState = "closed";
+    harness.sdk.stub("plugins.callRpc", () => ({ env_only_pr: { outcome: "available", pullRequest: { url: prUrl, state: prState } } }));
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, environmentId: "env_only_pr", status: "idle" as const };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", `Closed ${prUrl}`);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: `Closed ${prUrl}` });
+    prState = "open";
+    const reopenReq = requestTurn(thread.id, [{ type: "text", text: "reopen", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, reopenReq, "reopen-only");
+    finishTurn(thread.id, "reopen-only", `Reopened ${prUrl}`);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: `Reopened ${prUrl}` });
+    assert.equal(observed.posts.at(-1)?.prState, "open");
+
+    // GitHub PR merges with NO new turns/messages; ordinary periodic sync must report merged!
+    observed.commands = [];
+    const postsBefore = observed.posts.length;
+    prState = "merged";
+    await cli("sync-now");
+    const mergedPosts = observed.posts.slice(postsBefore);
+    assert.equal(mergedPosts.length, 1);
+    assert.equal(mergedPosts[0]?.status, "done");
+    assert.equal(mergedPosts[0]?.prState, "merged");
+  }
+
+  // F30: Idle row with idleSeq=0 after upgrade + earlier private human output + empty system turn MUST NOT leak private output!
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, cli, finish, threads, texts, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 1 };
+    threads.set(thread.id, thread);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Waiting (idleSeq=0)." });
+    const hReq = requestTurn(thread.id, [{ type: "text", text: "private", mentions: [] }], { initiator: "user" });
+    acceptTurn(thread.id, hReq, "priv-0");
+    finishTurn(thread.id, "priv-0", "SECRET_IDLE_SEQ_ZERO_ANSWER");
+    texts.set(thread.id, "SECRET_IDLE_SEQ_ZERO_ANSWER");
+    const sysReq = requestTurn(thread.id, [{ type: "text", text: "empty sys", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, sysReq, "empty-sys-0");
+    finishTurn(thread.id, "empty-sys-0");
+    threads.set(thread.id, { ...threads.get(thread.id)!, activeBackgroundAgentCount: 0 });
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "done");
+    assert.equal(observed.posts.some(p => String(p.summary ?? "").includes("SECRET_IDLE_SEQ_ZERO_ANSWER")), false);
+  }
+
+  // F35: Idle tracked parent with missed pending interaction reports waiting_for_input during recovery.
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, reload, cli, finish, threads } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    observed.commands = [];
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 1 };
+    threads.set(thread.id, thread);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Paused." });
+    const reloaded = await reload();
+    reloaded.sdk.stub("threads.list", async () => [{
+      ...thread, hasPendingInteraction: true,
+      activity: { activeBackgroundAgentCount: 1, activeBackgroundCommandCount: 0, activeGoalCount: 0, activePlanModeCount: 0, activeWorkflowCount: 0 },
+    }]);
+    reloaded.sdk.stub("threads.interactions.list", async () => [{
+      id: "int-idle-1", threadId: thread.id, status: "pending", createdAt: 1, updatedAt: 1,
+      payload: { kind: "user_question", questions: [{ id: "q1", prompt: "Should I proceed with the migration?" }] },
+    }]);
+    await cli("sync-now");
+    assert.equal(observed.posts.at(-1)?.status, "waiting_for_input");
+    assert.equal(observed.posts.at(-1)?.question, "Should I proceed with the migration?");
+  }
+
+  // F33, F36, F37, F38: Mid-recovery failure preserves cursor so remaining addendum resumes on restart;
+  // off-page running done continuation stays tracked across periodic syncs; upgrade from intermediate updatedAt schema works.
+  {
+    const { bb, harness } = createFakePluginHost();
+    t.after(() => harness.lifecycle.dispose());
+    const journal = new Journal(bb.storage);
+    const db = bb.storage.database();
+    for (let i = 0; i < 30; i++) {
+      db.prepare("INSERT INTO tracking (scope, threadId, taskId, status, turn, reconcileSeq, reconcileUpdatedAt) VALUES (?, ?, ?, 'done', 1, 5, 1000)")
+        .run("scope", `thr_done_${i}`, `task_${i}`);
+    }
+    db.prepare("INSERT INTO tracking (scope, threadId, taskId, status, turn) VALUES (?, ?, ?, 'idle', 1)")
+      .run("scope", "thr_superseded", "task_old");
+    db.prepare("INSERT INTO tracking (scope, threadId, taskId, status, turn) VALUES (?, ?, ?, 'done', 2)")
+      .run("scope", "thr_superseded", "task_new");
+    assert.equal(journal.doneContinuationCandidates("scope").length, 31);
+    assert.equal(journal.hasRunning("scope"), false);
+    journal.advanceReconcileCursor("scope", "thr_done_29", "task_29", 12, 2000);
+    assert.equal(journal.tracked("scope", "thr_done_29")?.reconcileSeq, 12);
+    assert.equal(journal.tracked("scope", "thr_done_29")?.reconcileUpdatedAt, 2000);
+    // F38 & F39: Build an actual intermediate-schema DB (migrations 0..9 + updatedAt, WITHOUT the 4 new columns) before opening Journal!
+    const intermediateHost = createFakePluginHost();
+    t.after(() => intermediateHost.harness.lifecycle.dispose());
+    const intStorage = intermediateHost.bb.storage;
+    const intDb = intStorage.database();
+    new Journal({
+      ...intStorage,
+      database: () => intDb,
+      migrate: (database, migrations) => {
+        intStorage.migrate(database, [...migrations, "ALTER TABLE tracking ADD COLUMN updatedAt INTEGER NOT NULL DEFAULT 0;"]);
+        // Drop the 4 columns by recreating tracking with ONLY the intermediate schema (no reconcileSeq/reconcileUpdatedAt/idleSeq/prSeq).
+      },
+    });
+    // Explicitly recreate tracking with the exact intermediate schema (updatedAt, none of the 4 new columns) and reopen Journal!
+    intDb.exec(`
+      DROP TABLE tracking;
+      CREATE TABLE tracking (
+        scope TEXT NOT NULL, threadId TEXT NOT NULL, taskId TEXT NOT NULL, status TEXT NOT NULL,
+        projectId TEXT, turn INTEGER NOT NULL, prUrl TEXT, prState TEXT, prRevision INTEGER NOT NULL DEFAULT 0,
+        followUpClaimId INTEGER REFERENCES claims(id), commandId TEXT, legacyCommand INTEGER NOT NULL DEFAULT 0,
+        updatedAt INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (scope, threadId, taskId)
+      );
+      INSERT INTO tracking (scope, threadId, taskId, status, turn, updatedAt) VALUES ('scope', 'thr_mid', 'task_mid', 'done', 1, 999);
+    `);
+    const upgradedFromIntermediate = new Journal(intStorage);
+    const midRow = upgradedFromIntermediate.tracked("scope", "thr_mid");
+    assert.equal(midRow?.reconcileSeq, 0);
+    assert.equal(midRow?.reconcileUpdatedAt, 0);
+    assert.equal(midRow?.idleSeq, 0);
+    assert.equal(midRow?.prSeq, 0);
+  }
+  // F33 & F36 & F37: Mid-recovery failure resumes second check on unchanged updatedAt;
+  // off-page running done continuation stays tracked across periodic syncs; unavailable remote target does not advance cursor.
+  {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const { harness, reload, cli, run, finish, threads, records, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+    await connect({ cli, finish });
+    observed.commands = fixture.commands.commands;
+    await cli("sync-now");
+    const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+    threads.set(thread.id, thread);
+    finishTurn(thread.id, "start", "Initial work complete.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "Initial work complete." });
+    const basePosts = observed.posts.length;
+
+    // Queue 2 offline automated checks; first succeeds, second hits transient 503 during reload recovery (F33).
+    const r1 = requestTurn(thread.id, [{ type: "text", text: "check 1", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, r1, "f33-1");
+    finishTurn(thread.id, "f33-1", "Offline check 1 of 2.");
+    const r2 = requestTurn(thread.id, [{ type: "text", text: "check 2", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, r2, "f33-2");
+    finishTurn(thread.id, "f33-2", "Offline check 2 of 2.");
+    observed.commands = [];
+    const flaky = await reload();
+    // F37: Target is enabled when reconcile starts, then disabled on the sharing recheck inside observe() -> cursor MUST NOT advance!
+    let disableInsideObserve = true;
+    flaky.sdk.stub("threads.get", async ({ threadId }) => {
+      if (disableInsideObserve) {
+        disableInsideObserve = false;
+        observed.disabledTargetIds = [project.id];
+      }
+      return threads.get(threadId);
+    });
+    await cli("sync-now");
+    assert.equal(observed.posts.length, basePosts);
+    // Re-enable target and abort mid-recovery AFTER check 1 is journaled/posted and BEFORE check 2 is read (F33)!
+    observed.disabledTargetIds = [];
+    const midCrash = await reload();
+    let crashedAfterCheck1 = false;
+    midCrash.sdk.stub("threads.events.list", async (input: Parameters<Sdk["threads"]["events"]["list"]>[0]) => {
+      if (!crashedAfterCheck1 && observed.posts.some(p => p.summary === "Offline check 1 of 2.")) {
+        crashedAfterCheck1 = true;
+        throw new Error("Simulated mid-recovery runner restart");
+      }
+      const matching = records.filter(record => record.threadId === input.threadId &&
+        (input.afterSeq === undefined || record.seq > Number(input.afterSeq)) &&
+        (input.beforeSeq === undefined || record.seq < Number(input.beforeSeq)) &&
+        (!input.types || input.types.includes(record.type)));
+      if (input.order === "desc") matching.reverse();
+      return matching.slice(0, Number(input.limit ?? 100));
+    });
+    const failedSync = await run("sync-now");
+    assert.notEqual(failedSync.exitCode, 0);
+    assert.equal(observed.posts.some(p => p.summary === "Offline check 1 of 2."), true);
+    assert.equal(observed.posts.some(p => p.summary === "Offline check 2 of 2."), false);
+    // Restart with unchanged thread.updatedAt -> check 2 MUST still be recovered!
+    await reload();
+    await cli("sync-now");
+    assert.equal(observed.posts.some(p => p.summary === "Offline check 2 of 2."), true);
+
+    // F36: Off-page (archived/hidden) done thread is still active on full recovery, then becomes idle on next periodic sync.
+    const r3 = requestTurn(thread.id, [{ type: "text", text: "off-page check", mentions: [] }], { initiator: "system" });
+    acceptTurn(thread.id, r3, "f36-1");
+    threads.set(thread.id, { ...threads.get(thread.id)!, archivedAt: 1796150000100, status: "active", updatedAt: threads.get(thread.id)!.updatedAt + 10 });
+    await reload();
+    await cli("sync-now");
+    finishTurn(thread.id, "f36-1", "Off-page continuation completed after periodic sync.");
+    threads.set(thread.id, { ...threads.get(thread.id)!, status: "idle" });
+    await cli("sync-now");
+    assert.equal(observed.posts.some(p => p.summary === "Off-page continuation completed after periodic sync."), true);
+
+    // F43, F44, F45, F46: Error state on a done continuation advances reconcileUpdatedAt and stops re-fetching;
+    // disabling target prunes pendingDoneThreads so re-enabling without newer updatedAt makes 0 threadIds fetches.
+    const latestHarness = await reload();
+    const listByIdCount = () => latestHarness.inspection.sdk.callsTo("threads.list")
+      .filter(([arg]) => Array.isArray((arg as { threadIds?: string[] } | undefined)?.threadIds) &&
+        (arg as { threadIds: string[] }).threadIds.includes(thread.id)).length;
+    threads.set(thread.id, { ...threads.get(thread.id)!, archivedAt: null, status: "error", updatedAt: threads.get(thread.id)!.updatedAt + 10 });
+    await cli("sync-now");
+    const errUpdatedAt = threads.get(thread.id)!.updatedAt;
+    const listCallsAfterError = listByIdCount();
+    await cli("sync-now");
+    assert.equal(listByIdCount(), listCallsAfterError);
+
+    // Active continuation adds thread.id to pendingDoneThreads; disabling target prunes it.
+    threads.set(thread.id, { ...threads.get(thread.id)!, status: "active", updatedAt: errUpdatedAt + 10 });
+    await cli("sync-now");
+    observed.disabledTargetIds = [project.id];
+    await cli("sync-now");
+    // Revert updatedAt back to errUpdatedAt (already reconciled) and re-enable target:
+    // if pendingDoneThreads still contained thread.id, reconcile would re-fetch threads.list({ threadIds: [thread.id] })!
+    threads.set(thread.id, { ...threads.get(thread.id)!, status: "idle", updatedAt: errUpdatedAt });
+    observed.disabledTargetIds = [];
+    const listCallsBeforeReenable = listByIdCount();
+    await cli("sync-now");
+    assert.equal(listByIdCount(), listCallsBeforeReenable);
+  }
 });
 
 test("uses only the public BB plugin SDK", () => {
