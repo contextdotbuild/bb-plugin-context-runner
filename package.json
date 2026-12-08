@@ -1,18 +1,7 @@
 {
   "name": "bb-plugin-context-runner",
-  "version": "1.2.0",
-  "description": "Run Context-approved coding tasks in BB and see thread progress and GitHub pull requests in Context.",
-  "license": "MIT",
-  "repository": "https://github.com/contextdotbuild/bb-plugin-context-runner",
-  "homepage": "https://github.com/contextdotbuild/bb-plugin-context-runner#readme",
-  "bugs": "https://github.com/contextdotbuild/bb-plugin-context-runner/issues",
-  "keywords": [
-    "bb-plugin",
-    "context",
-    "coding-agents",
-    "github",
-    "mcp"
-  ],
+  "version": "1.2.1",
+  "private": true,
   "type": "module",
   "engines": {
     "bb": ">=0.46",
@@ -20,19 +9,13 @@
   },
   "bb": {
     "name": "Context Runner",
-    "description": "Run Context-approved coding tasks in BB and see thread progress and GitHub pull requests in Context.",
+    "description": "Connects Context coding tasks to BB projects and reports thread progress.",
     "branding": {
-      "icon": "./icon.svg"
+      "icon": "Cable"
     },
     "server": "./server.ts",
     "app": "./app.tsx",
     "host": "./host.ts"
-  },
-  "bbMarketplace": {
-    "category": "tasks-and-workflows",
-    "secondaryCategories": [
-      "agents-and-providers"
-    ]
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
