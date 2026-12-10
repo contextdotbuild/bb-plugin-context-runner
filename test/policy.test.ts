@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { appendReplyGuidance, bounded, boundSummary, CLOSING_CHECK_GUIDANCE, CLOSING_CHECK_PROMPT, fingerprint, idleProgress, isAutomatedContinuationInitiator, isObservingTaskStatus, OPENING_REPLY_GUIDANCE, openStatus, parsePrReference, projectTargets, repoAllowlist, resolvePullRequestState, threadUrl } from "../src/policy.ts";
-import { SUMMARY_LIMIT } from "../src/protocol.ts";
+import { appendReplyGuidance, bounded, boundFullReport, boundSummary, CLOSING_CHECK_GUIDANCE, CLOSING_CHECK_PROMPT, fingerprint, idleProgress, isAutomatedContinuationInitiator, isObservingTaskStatus, OPENING_REPLY_GUIDANCE, openStatus, parsePrReference, projectTargets, repoAllowlist, resolvePullRequestState, threadUrl } from "../src/policy.ts";
+import { FULL_REPORT_LIMIT, SUMMARY_LIMIT } from "../src/protocol.ts";
 
 test("observes running or idle tasks, pending input and opened pull requests", () => {
   for (const status of ["running", "idle", "waiting_for_input", "pr_opened"] as const) assert.equal(isObservingTaskStatus(status), true);
@@ -39,6 +39,22 @@ test("bounds summaries without splitting a surrogate pair", () => {
   assert.ok(boundedLong.startsWith("HEAD_START_"));
   assert.ok(boundedLong.includes("[… earlier detail omitted …]"));
   assert.ok(boundedLong.endsWith("_STAGING_WALK_PASSED"));
+  assert.equal(boundFullReport("  hello  "), undefined);
+  assert.equal(boundFullReport(`  ${"s".repeat(SUMMARY_LIMIT)}  `), undefined);
+  assert.equal(boundFullReport("a".repeat(SUMMARY_LIMIT + 1)), "a".repeat(SUMMARY_LIMIT + 1));
+  assert.equal(boundFullReport(`  ${"a".repeat(SUMMARY_LIMIT + 1)}  `), "a".repeat(SUMMARY_LIMIT + 1));
+  const exactFull = "h".repeat(FULL_REPORT_LIMIT);
+  assert.equal(boundFullReport(exactFull), exactFull);
+  const overFull = `HEAD_${"m".repeat(FULL_REPORT_LIMIT)}_TAIL`;
+  const boundedFull = boundFullReport(overFull);
+  assert.ok(boundedFull);
+  assert.ok(boundedFull.length <= FULL_REPORT_LIMIT);
+  assert.ok(boundedFull.startsWith("HEAD_"));
+  assert.ok(boundedFull.endsWith("_TAIL"));
+  assert.ok(boundedFull.includes("[… earlier detail omitted …]"));
+  const custom = boundFullReport("c".repeat(8_000), 7_600);
+  assert.ok(custom && custom.length <= 7_600 && custom.includes("[… earlier detail omitted …]"));
+  assert.equal(boundFullReport("a".repeat(100), 50), undefined);
   assert.equal(boundSummary("  hello  ", 10), "hello");
   assert.equal(boundSummary("a".repeat(60), 34), "a".repeat(34));
   assert.ok(boundSummary("a".repeat(60), 35).includes("[… earlier detail omitted …]"));
