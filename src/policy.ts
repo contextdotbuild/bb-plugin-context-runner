@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { httpsUrl, SUMMARY_LIMIT, type OpenThread, type Report } from "./protocol.ts";
+import { FULL_REPORT_LIMIT, httpsUrl, SUMMARY_LIMIT, type OpenThread, type Report } from "./protocol.ts";
 
 const SUMMARY_TRUNCATION_MARKER = "\n\n[… earlier detail omitted …]\n\n";
 const PR_URL_RE = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*(?=$|[\s)\]>,.!?#`"'])/gu;
@@ -35,7 +35,7 @@ export function appendReplyGuidance(text: string): string {
 type Sdk = BbPluginApi["sdk"];
 type Project = Awaited<ReturnType<Sdk["projects"]["list"]>>[number];
 export type Thread = Awaited<ReturnType<Sdk["threads"]["get"]>>;
-export type Progress = Pick<Report, "status" | "summary" | "question" | "prUrl" | "prState">;
+export type Progress = Pick<Report, "status" | "summary" | "fullReport" | "question" | "prUrl" | "prState">;
 
 export function fingerprint(...parts: unknown[]): string {
   return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
@@ -65,6 +65,13 @@ export function boundSummary(text: string, limit = SUMMARY_LIMIT): string {
   const head = trimmed.slice(0, headLength).replace(/[\uD800-\uDBFF]$/u, "").trimEnd();
   const tail = trimmed.slice(trimmed.length - tailLength).replace(/^[\uDC00-\uDFFF]/u, "").trimStart();
   return `${head}${SUMMARY_TRUNCATION_MARKER}${tail}`;
+}
+
+/** Full redacted reply for the coding document. Omit it when the summary already carries the whole reply. */
+export function boundFullReport(text: string, limit = FULL_REPORT_LIMIT): string | undefined {
+  const trimmed = text.trim();
+  if (trimmed.length <= SUMMARY_LIMIT) return undefined;
+  return boundSummary(trimmed, limit);
 }
 
 export function isObservingTaskStatus(status: Report["status"]): boolean {

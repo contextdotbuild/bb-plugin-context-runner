@@ -14,7 +14,7 @@ import { register } from "../server.ts";
 import { Journal } from "../src/journal.ts";
 import { fingerprint } from "../src/policy.ts";
 import type { Fetch } from "../src/oauth.ts";
-import { reportInput } from "../src/protocol.ts";
+import { FULL_REPORT_LIMIT, reportInput, SUMMARY_LIMIT } from "../src/protocol.ts";
 import type { RunnerStatus } from "../src/rpc.ts";
 import { Secrets } from "../src/secrets.ts";
 
@@ -48,6 +48,8 @@ async function contextMock(t: TestContext) {
     disabledTargetIds: undefined as string[] | undefined,
     directoryRequest: undefined as object | undefined,
     reportHttpStatus: undefined as number | undefined,
+    rejectFullReport: undefined as "unrecognized" | "unrecognized-rpc" | 413 | undefined,
+    legacySummaryServer: false,
     strictLegacy: false,
     supportsRunOptions: false,
     forbidsRunOptions: false,
@@ -190,6 +192,26 @@ async function contextMock(t: TestContext) {
     } else if (rpc.method === "tools/call" && rpc.params.name === "coding_runner_report") {
       const input = rpc.params.arguments;
       observed.attempts.push(input);
+      if (input.fullReport && observed.rejectFullReport === 413) {
+        json({ error: "payload too large" }, 413);
+        return;
+      }
+      if (input.fullReport && observed.rejectFullReport === "unrecognized-rpc") {
+        json({ jsonrpc: "2.0", id: rpc.id, error: { code: -32602, message: "Unrecognized key: fullReport" } });
+        return;
+      }
+      if (input.fullReport && observed.rejectFullReport === "unrecognized") {
+        reply({
+          isError: true,
+          content: [{ type: "text", text: 'Unrecognized key: "fullReport"' }],
+          structuredContent: { code: "runner_input_invalid" },
+        });
+        return;
+      }
+      if (observed.legacySummaryServer && typeof input.summary === "string" && input.summary.length > 4000) {
+        reply(fixture.refusals.invalid);
+        return;
+      }
       if (observed.reportHttpStatus) {
         json({ arbitrary: "private HTTP details" }, observed.reportHttpStatus);
         observed.reportHttpStatus = undefined;
@@ -1687,6 +1709,31 @@ test("upgrades pending SQLite progress without changing acknowledgements or obse
   assert.ok(after.claim("scope", fixture.commands.commands[0], null).first);
 });
 
+test("keeps a pending fullReport when an older SQLite journal opens and restarts", async t => {
+  const { bb, harness } = createFakePluginHost();
+  t.after(() => harness.lifecycle.dispose());
+  const storage = bb.storage;
+  new Journal({
+    ...storage,
+    database: () => storage.database(),
+    migrate: (database, migrations) => storage.migrate(database, migrations.slice(0, 5)),
+  });
+  const fullReport = "n".repeat(9_000);
+  const legacy = { contractVersion: 1, taskId: "task-1", externalThreadId: "thr_new", status: "idle", summary: "short" };
+  const carried = {
+    contractVersion: 1, taskId: "task-1", reportId: "kept-report", externalThreadId: "thr_new",
+    status: "idle", summary: "clipped", fullReport,
+  };
+  const insert = storage.database().prepare("INSERT INTO reports (scope, key, payload) VALUES (?, ?, ?)");
+  insert.run("scope", "legacy-key", JSON.stringify(legacy));
+  insert.run("scope", "full-key", JSON.stringify(carried));
+  const opened = new Journal(storage);
+  const pending = opened.pending("scope", 0).map(item => item.report);
+  assert.deepEqual(pending, [{ ...legacy, reportId: "legacy-key" }, carried]);
+  assert.equal(pending[1].fullReport, fullReport);
+  assert.deepEqual(new Journal(storage).pending("scope", 0), opened.pending("scope", 0));
+});
+
 test("records a start title on an older claim without changing its identity", async t => {
   const { bb, harness } = createFakePluginHost();
   t.after(() => harness.lifecycle.dispose());
@@ -2949,6 +2996,130 @@ test("keeps task idle while background agents are active and retries legacy 4000
   assert.ok(retriedSummary.length > 0 && retriedSummary.length <= 4000);
   assert.ok(retriedSummary.startsWith("START_"));
   assert.ok(retriedSummary.endsWith("_VERIFIED_TAIL"));
+});
+
+async function emitIdleReply(t: TestContext, text: string, prepare?: (observed: Awaited<ReturnType<typeof contextMock>>["observed"]) => void) {
+  const { observed, fetcher } = await contextMock(t);
+  observed.disabledTargetIds = [];
+  const host = fake(t, fetcher);
+  await connect(host);
+  observed.commands = fixture.commands.commands;
+  await host.cli("sync-now");
+  prepare?.(observed);
+  const thread = host.threads.get("thr_new")!;
+  await host.harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: text });
+  return { observed, host, post: observed.posts.at(-1) };
+}
+
+test("omits fullReport when the redacted reply fits in the summary", async t => {
+  const { post } = await emitIdleReply(t, "Parser updated.");
+  assert.equal(post?.status, "idle");
+  assert.equal(post?.summary, "Parser updated.");
+  assert.equal(Object.hasOwn(post ?? {}, "fullReport"), false);
+});
+
+test("sends the clipped summary and the redacted full reply when it exceeds 7500 characters", async t => {
+  const reply = `Bearer ${refreshValue} OUTCOME ${"a".repeat(20_000)} ${firstAccess} ${"b".repeat(1_500)} checked on staging.`;
+  assert.ok(reply.length > SUMMARY_LIMIT && reply.length < FULL_REPORT_LIMIT);
+  const { post } = await emitIdleReply(t, reply);
+  const summary = String(post?.summary ?? "");
+  const fullReport = String(post?.fullReport ?? "");
+  assert.equal(post?.status, "idle");
+  assert.ok(summary.length > 0 && summary.length <= SUMMARY_LIMIT);
+  assert.ok(summary.includes("[… earlier detail omitted …]"));
+  assert.ok(summary.startsWith("Bearer [redacted]"));
+  assert.ok(summary.endsWith("checked on staging."));
+  assert.equal(fullReport.includes(firstAccess), false);
+  assert.equal(fullReport.includes(refreshValue), false);
+  assert.ok(fullReport.includes("[redacted]"));
+  assert.ok(fullReport.includes("OUTCOME"));
+  assert.ok(fullReport.endsWith("checked on staging."));
+  assert.ok(fullReport.length > SUMMARY_LIMIT && fullReport.length <= FULL_REPORT_LIMIT);
+});
+
+test("bounds fullReport when the redacted reply exceeds 200000 characters", async t => {
+  const reply = `BEGIN ${"q".repeat(FULL_REPORT_LIMIT)} END_MARK`;
+  const { post } = await emitIdleReply(t, reply);
+  const fullReport = String(post?.fullReport ?? "");
+  assert.ok(fullReport.length <= FULL_REPORT_LIMIT);
+  assert.ok(fullReport.startsWith("BEGIN "));
+  assert.ok(fullReport.endsWith("END_MARK"));
+  assert.ok(fullReport.includes("[… earlier detail omitted …]"));
+  assert.ok(String(post?.summary ?? "").length <= SUMMARY_LIMIT);
+});
+
+test("retries the same report without fullReport when an older server rejects the field", async t => {
+  const reply = `LEGACY ${"r".repeat(8_000)} DONE`;
+  for (const rejection of ["unrecognized", "unrecognized-rpc", 413] as const) {
+    const { observed, post } = await emitIdleReply(t, reply, current => { current.rejectFullReport = rejection; });
+    const attempts = observed.attempts.filter(attempt => attempt.summary === post?.summary || attempt.fullReport);
+    const rejected = attempts.find(attempt => attempt.fullReport);
+    assert.ok(rejected?.reportId);
+    assert.equal(post?.reportId, rejected.reportId);
+    assert.equal(Object.hasOwn(post ?? {}, "fullReport"), false);
+    assert.ok(String(post?.summary ?? "").length > 4000 && String(post?.summary ?? "").length <= SUMMARY_LIMIT);
+    assert.equal(attempts.filter(attempt => attempt.reportId === rejected.reportId).length, 2);
+  }
+});
+
+test("retries a rejected fullReport on a 4000-character server without looping", async t => {
+  const reply = `BOTH ${"r".repeat(8_000)} DONE`;
+  const { observed, post } = await emitIdleReply(t, reply, current => {
+    current.rejectFullReport = "unrecognized";
+    current.legacySummaryServer = true;
+  });
+  const attempts = observed.attempts.filter(attempt => String(attempt.summary ?? "").includes("BOTH") || attempt.fullReport);
+  const reportId = attempts[0]?.reportId;
+  assert.equal(attempts.length, 3);
+  assert.ok(attempts.every(attempt => attempt.reportId === reportId));
+  assert.equal(Object.hasOwn(attempts[0], "fullReport"), true);
+  assert.equal(Object.hasOwn(attempts[1], "fullReport"), false);
+  assert.ok(String(attempts[1].summary).length > 4000);
+  assert.equal(Object.hasOwn(post ?? {}, "fullReport"), false);
+  assert.ok(String(post?.summary ?? "").length <= 4000);
+  assert.ok(String(post?.summary ?? "").startsWith("BOTH"));
+  assert.ok(String(post?.summary ?? "").endsWith("DONE"));
+});
+
+test("replays a stored fullReport with the same report id after restart", async t => {
+  const reply = `PERSIST ${"p".repeat(8_000)} END`;
+  const { observed, host } = await emitIdleReply(t, reply, current => { current.reportHttpStatus = 503; });
+  const failed = observed.attempts.at(-1);
+  assert.equal(typeof failed?.fullReport, "string");
+  assert.equal(String(failed?.fullReport).includes("PERSIST"), true);
+  assert.match(JSON.parse(await host.cli("status")).lastError, /failed/i);
+  await host.reload();
+  await host.cli("sync-now");
+  assert.deepEqual(observed.attempts.at(-1), failed);
+  assert.equal(observed.attempts.at(-1)?.reportId, failed?.reportId);
+  assert.equal(JSON.parse(await host.cli("status")).lastError, null);
+});
+
+test("sends fullReport on a done-task addendum", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  const { harness, cli, finish, threads, records, requestTurn, acceptTurn, finishTurn } = fake(t, fetcher);
+  await connect({ cli, finish });
+  observed.commands = fixture.commands.commands;
+  await cli("sync-now");
+  const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+  threads.set(thread.id, thread);
+  const prUrl = "https://github.com/example/test/pull/7447";
+  finishTurn(thread.id, "start", `Merged ${prUrl}`);
+  await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: `Merged ${prUrl}` });
+  assert.equal(observed.posts.at(-1)?.status, "done");
+  assert.equal(Object.hasOwn(observed.posts.at(-1) ?? {}, "fullReport"), false);
+  const addendum = `ADDENDUM ${"m".repeat(8_000)} CHECKED`;
+  const requestId = requestTurn(thread.id, [{ type: "text", text: "verify the merge", mentions: [] }], { initiator: "system" });
+  acceptTurn(thread.id, requestId, "addendum-turn");
+  finishTurn(thread.id, "addendum-turn", addendum);
+  assert.ok(records.some(record => record.type === "turn/completed"));
+  await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: addendum });
+  const post = observed.posts.at(-1);
+  assert.equal(post?.status, "done");
+  assert.equal(post?.fullReport, addendum);
+  assert.ok(String(post?.summary ?? "").length <= SUMMARY_LIMIT);
+  assert.ok(String(post?.summary ?? "").startsWith("ADDENDUM"));
+  assert.ok(String(post?.summary ?? "").endsWith("CHECKED"));
 });
 
 test("F11 & F12: blocks thread-wide private text on empty system turn and blocks system retries of human turns", async t => {
