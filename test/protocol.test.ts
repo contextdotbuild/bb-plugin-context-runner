@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { CODING_AGENT_CONTRACT_VERSION, gitHubPullRequestUrl, parseClaimedSync, reportInput, syncInput, syncResult } from "../src/protocol.ts";
+import { CODING_AGENT_CONTRACT_VERSION, FULL_REPORT_LIMIT, gitHubPullRequestUrl, parseClaimedSync, reportInput, syncInput, syncResult } from "../src/protocol.ts";
 
 export const fixture = JSON.parse(readFileSync(new URL("./wire-v1.json", import.meta.url), "utf8"));
 
@@ -141,6 +141,11 @@ test("wire bounds include the exact maximums and enforce unique advertisements",
   assert.ok(!syncResult.safeParse({ ...fixture.commands, commands: Array(21).fill(commands) }).success);
   assert.ok(!syncResult.safeParse({ ...fixture.commands, commands: [{ ...commands, text: "x".repeat(8001) }] }).success);
   assert.ok(reportInput.safeParse({ ...fixture.report, summary: "s".repeat(7500), question: "q".repeat(2000) }).success);
+  assert.equal(reportInput.parse({ ...fixture.report, fullReport: `  ${"f".repeat(20)}  ` }).fullReport, "f".repeat(20));
+  assert.ok(reportInput.safeParse({ ...fixture.report, fullReport: "f".repeat(FULL_REPORT_LIMIT) }).success);
+  assert.ok(!reportInput.safeParse({ ...fixture.report, fullReport: "f".repeat(FULL_REPORT_LIMIT + 1) }).success);
+  assert.ok(!reportInput.safeParse({ ...fixture.report, fullReport: " " }).success);
+  assert.ok(!reportInput.safeParse({ ...fixture.report, fullReport: "" }).success);
   assert.ok(!reportInput.safeParse({ ...fixture.report, summary: "s".repeat(7501) }).success);
   assert.ok(!reportInput.safeParse({ ...fixture.report, question: "q".repeat(2001) }).success);
   assert.ok(!reportInput.safeParse({ ...fixture.report, summary: " " }).success);
@@ -174,9 +179,13 @@ test("only a failed claimed start can omit the thread ID", () => {
 });
 
 test("only accepts exact GitHub pull request URLs for host lookup", () => {
-  assert.equal(gitHubPullRequestUrl.parse("https://github.com/example/project/pull/42"), "https://github.com/example/project/pull/42");
+  for (const number of [7, 42, 123]) {
+    const url = `https://github.com/example/project/pull/${number}`;
+    assert.equal(gitHubPullRequestUrl.parse(url), url);
+  }
   for (const url of ["https://github.com.example.test/example/project/pull/42", "https://github.com/example/project/pull/42/files",
-    "http://github.com/example/project/pull/42", "https://github.com/example/project/pull/0"]) {
+    "http://github.com/example/project/pull/42", "https://github.com/example/project/pull/0",
+    "https://example.test/https://github.com/example/project/pull/42"]) {
     assert.ok(!gitHubPullRequestUrl.safeParse(url).success, url);
   }
 });
@@ -189,6 +198,7 @@ test("parseClaimedSync preserves valid commands and maps invalid start option fi
 
   assert.equal(parseClaimedSync({ not: "a sync response" }), undefined);
   assert.equal(parseClaimedSync({ ...fixture.commands, commands: ["bad"] }), undefined);
+  assert.equal(parseClaimedSync({ ...fixture.commands, commands: [null] }), undefined);
   assert.equal(parseClaimedSync({ ...fixture.commands, commands: [{ ...baseCommand, kind: "unknown", options: { model: " " } }] }), undefined);
   let reads = 0;
   const shifting = Object.defineProperty({ ...baseCommand, options: { model: " " } }, "taskId", {

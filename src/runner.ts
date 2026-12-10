@@ -8,7 +8,7 @@ import {
   beginAuthorization, exchange, isTimeout, loadBrowserAttempt, loadConnection, loopbackCallback, matchesBrowserState, revoke, runnerEndpoint,
   RunnerError, type Authorization, type Connection, type Fetch,
 } from "./oauth.ts";
-import { appendReplyGuidance, bounded, boundSummary, fingerprint, idleProgress, isAutomatedContinuationInitiator, isObservingTaskStatus, openStatus, parsePrReference, projectTargets, repoAllowlist, resolvePullRequestState, threadUrl, type Progress, type Thread } from "./policy.ts";
+import { appendReplyGuidance, bounded, boundFullReport, boundSummary, fingerprint, idleProgress, isAutomatedContinuationInitiator, isObservingTaskStatus, openStatus, parsePrReference, projectTargets, repoAllowlist, resolvePullRequestState, threadUrl, type Progress, type Thread } from "./policy.ts";
 import {
   CODING_AGENT_CONTRACT_VERSION as version, extendedThreadLimit, httpsUrl, LEGACY_SUMMARY_LIMIT, legacyThreadLimit,
   reasoningLevelOption, runOptionId, runOptionModelLimit, runOptionNameLimit, SUMMARY_LIMIT,
@@ -958,10 +958,35 @@ export class Runner {
     try {
       await active.client.report(report, signal);
     } catch (error) {
-      if (!(error instanceof RunnerError) || (error.code !== "runner_input_invalid" && error.code !== "-32602") ||
-          !report.summary || report.summary.length <= LEGACY_SUMMARY_LIMIT) throw error;
-      await active.client.report({ ...report, summary: boundSummary(report.summary, LEGACY_SUMMARY_LIMIT) }, signal);
+      // An older Context server rejects an unrecognized fullReport before it judges summary length.
+      // Remove fullReport and keep the same reportId. Shrink the summary only if that retry is also refused.
+      const withoutFullReport = this.rejectedFullReport(report, error);
+      if (withoutFullReport) {
+        try {
+          await active.client.report(withoutFullReport, signal);
+          return;
+        } catch (retryError) {
+          await this.deliverLegacySummary(active, withoutFullReport, retryError, signal);
+          return;
+        }
+      }
+      await this.deliverLegacySummary(active, report, error, signal);
     }
+  }
+
+  private rejectedFullReport(report: Report, error: unknown): Report | undefined {
+    if (!report.fullReport || !(error instanceof RunnerError)) return;
+    const unrecognized = error.code === "runner_input_invalid" || error.code === "-32602";
+    if (!unrecognized && !error.message.includes("HTTP 413")) return;
+    const { fullReport: _fullReport, ...withoutFullReport } = report;
+    return withoutFullReport;
+  }
+
+  private async deliverLegacySummary(active: ConnectionState, report: Report, error: unknown, signal: AbortSignal) {
+    if (!(error instanceof RunnerError) || (error.code !== "runner_input_invalid" && error.code !== "-32602") ||
+        !report.summary || report.summary.length <= LEGACY_SUMMARY_LIMIT) throw error;
+    const { fullReport: _fullReport, ...withoutFullReport } = report;
+    await active.client.report({ ...withoutFullReport, summary: boundSummary(report.summary, LEGACY_SUMMARY_LIMIT) }, signal);
   }
 
   private async sendReport(active: ConnectionState, report: Report, savedCommandId: string | null | undefined, legacyCommand: boolean, signal: AbortSignal) {
@@ -1963,9 +1988,10 @@ export class Runner {
     const changed = Boolean(prUrl && (tracked.prUrl !== prUrl || tracked.prState !== prState));
     const summary = progress.summary ?? (changed ? undefined : boundSummary(redacted, SUMMARY_LIMIT));
     if (!summary && !changed) return true;
+    const fullReport = summary ? boundFullReport(redacted) : undefined;
     const report: Progress = {
       status: "done",
-      ...(summary ? { summary } : {}),
+      ...(summary ? { summary, ...(fullReport ? { fullReport } : {}) } : {}),
       ...(changed && prUrl ? { prUrl, prState } : {}),
     };
     const revision = changed ? `pr:${tracked.prRevision + 1}` : undefined;
@@ -1996,6 +2022,8 @@ export class Runner {
     const knownPrUrls = [tracked.prUrl, candidate?.url];
     const parsedPr = redacted === null ? undefined : parsePrReference(trimmed, knownPrUrls);
     const summary = trimmed ? boundSummary(trimmed) : undefined;
+    const fullReport = summary ? boundFullReport(trimmed) : undefined;
+    const reply = summary ? { summary, ...(fullReport ? { fullReport } : {}) } : {};
     const knownPr = parsedPr?.prUrl ?? tracked.prUrl;
     const linked = tracked.followUpClaimId === null || candidate?.url === knownPr ? candidate : undefined;
     const stalePrTurn = Boolean(eventSeq !== undefined && tracked.prSeq > 0 && eventSeq < tracked.prSeq);
@@ -2023,7 +2051,7 @@ export class Runner {
       if (!seen || changed) {
         const report: Progress = {
           status: nextStatus,
-          prUrl: changed ? prUrl : undefined, prState, summary: seen ? undefined : summary,
+          prUrl: changed ? prUrl : undefined, prState, ...(seen ? {} : reply),
         };
         const revision = `pr:${tracked.prRevision + 1}`;
         if (seen) return this.observe(thread, report, revision, undefined, tracked.taskId, cursor);
@@ -2036,7 +2064,7 @@ export class Runner {
       }
       return true;
     }
-    const progress: Progress = { status: targetStatus, summary };
+    const progress: Progress = { status: targetStatus, ...reply };
     if (!seen) {
       const cursor = stillRunning
         ? { idleSeq: eventSeq, waitingBackground: true }
