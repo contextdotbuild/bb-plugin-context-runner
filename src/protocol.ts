@@ -43,10 +43,11 @@ const workspace = z.strictObject({ id, name, description: bounded(1000).optional
 const openThread = z.strictObject({
   externalThreadId: threadId,
   title: name,
+  archived: z.boolean().optional(),
   targetName: name.optional(),
   targetId: id.optional(),
   url: httpsUrl.optional(),
-  status: z.enum(["running", "idle", "waiting_for_input", "done", "failed"]),
+  status: z.enum(["queued", "running", "idle", "waiting_for_input", "pr_opened", "done", "failed", "cancelled"]),
   updatedAt: z.number().int().nonnegative(),
 });
 const directoryOffset = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
@@ -63,6 +64,8 @@ export const syncInput = z.strictObject({
   contractVersion: version,
   runnerName: name,
   runnerKind: z.literal("bb"),
+  runnerVersion: bounded(64).optional(),
+  abilities: z.array(z.enum(["live_read", "steer", "interactions"])).max(3).optional(),
   workspaces: z.array(workspace).max(100),
   openThreads: advertisedThreads(extendedThreadLimit).optional(),
   runOptions: runOptions.optional(),
@@ -76,30 +79,78 @@ const commandFields = {
   taskId: id,
   targetId: id,
   targetName: name,
+  readOnly: z.never().optional(),
   text: z.string().max(8000),
   workUrl: httpsUrl,
   authorName: name,
   idempotencyKey: id,
 };
+const pendingInteraction = z.strictObject({
+  interactionId: id, turnId: id.optional(),
+  kind: z.enum(["user_question", "plan_confirmation", "approval", "other"]),
+  answerableFromContext: z.boolean(), summary: bounded(1000).optional(),
+  questions: z.array(z.strictObject({
+    questionId: id, header: bounded(120).optional(), prompt: bounded(1000), multiSelect: z.boolean().optional(),
+    options: z.array(z.strictObject({ label: bounded(200), description: bounded(500).optional() })).max(12).optional(),
+  })).max(10).optional(),
+}).refine(p => p.answerableFromContext === (p.kind === "user_question" || p.kind === "plan_confirmation") &&
+  (!p.questions || p.kind === "user_question"));
+export type PendingInteraction = z.infer<typeof pendingInteraction>;
+
+const interactionResponse = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("user_question"), answers: z.array(z.strictObject({
+    questionId: id, selectedLabels: z.array(bounded(200)).max(12).optional(), text: bounded(2000).optional(),
+  }).refine(a => a.text || a.selectedLabels?.length)).min(1).max(10) }),
+  z.strictObject({ kind: z.literal("plan_confirmation"), decision: z.enum(["approve", "reject"]), note: bounded(2000).optional() }),
+]);
+const threadCommand = { ...commandFields, externalThreadId: threadId, expectedTurnId: id.optional(), options: z.never().optional() };
 const command = z.discriminatedUnion("kind", [
   z.object({ ...commandFields, kind: z.literal("start"), title: name.optional(), options: startOptions.optional() }),
-  z.object({ ...commandFields, kind: z.literal("message"), externalThreadId: threadId, options: z.never().optional() }),
-  z.object({ ...commandFields, kind: z.literal("cancel"), externalThreadId: threadId, options: z.never().optional() }),
+  z.object({ ...threadCommand, kind: z.literal("message"), delivery: z.enum(["auto", "steer", "queue"]).optional() }),
+  z.object({ ...threadCommand, kind: z.literal("cancel") }),
+  z.object({ ...threadCommand, kind: z.literal("answer_interaction"), interactionId: id, interactionResponse }),
 ]);
+const readRequest = z.object({
+  requestId: id, kind: z.enum(["search", "inspect"]),
+  query: z.string().trim().max(256).optional(), targetIds: z.array(id).max(100).optional(),
+  includeArchived: z.boolean().optional(), includeFailed: z.boolean().optional(),
+  limit: z.number().int().min(1).max(50).optional(), cursor: id.optional(),
+  externalThreadId: threadId.optional(), targetId: id.optional(),
+  sections: z.array(z.enum(["summary", "output", "outline", "timeline", "interactions", "queue",
+    "descendants", "status", "diff", "terminals", "context"])).max(11).optional(),
+  diffPath: bounded(1024).optional(), terminalId: id.optional(), timelineCursor: id.optional(),
+  maxBytes: z.number().int().min(1024).max(48000).optional(),
+}).refine(r => r.kind === "search" || !!r.externalThreadId);
+export type CodingRunnerReadRequest = z.infer<typeof readRequest>;
+export const readResultInput = z.strictObject({
+  contractVersion: version, requestId: id, ok: z.boolean(),
+  result: z.record(z.string(), z.unknown()).refine(value => Buffer.byteLength(JSON.stringify(value)) <= 48000).optional(),
+  errorCode: bounded(128).optional(), errorMessage: bounded(1000).optional(),
+}).refine(input => !input.ok || input.result !== undefined);
+
 const syncResponse = z.object({
   contractVersion: version,
   connectionId: id,
   runnerName: name,
   commands: z.array(z.unknown()).max(20),
+  readRequests: z.unknown().optional(),
   disabledTargetIds: z.array(id).optional(),
   threadDirectoryRequest: directoryRequest.optional(),
 });
-export const syncResult = syncResponse.extend({ commands: z.array(command).max(20) });
+export const syncResult = syncResponse.extend({
+  commands: z.array(command).max(20), readRequests: z.array(readRequest).max(5).optional(),
+});
+const identity = z.object({ outboxId: id, taskId: id, externalThreadId: threadId.optional().catch(undefined) });
+type InvalidCommand = z.infer<typeof identity> & { reason: string };
 
 export function parseClaimedSync(value: unknown) {
   const response = syncResponse.safeParse(value);
   if (!response.success) return;
   const commands: ClaimedCommand[] = [];
+  const invalidCommands: InvalidCommand[] = [];
+  const { readRequests: rawReads, ...envelope } = response.data;
+  const readRequests = Array.isArray(rawReads)
+    ? rawReads.flatMap(item => readRequest.safeParse(item).data ?? []).slice(0, 5) : undefined;
   for (const item of response.data.commands) {
     const parsed = command.safeParse(item);
     if (parsed.success) {
@@ -108,23 +159,27 @@ export function parseClaimedSync(value: unknown) {
     }
 
     // A malformed options field must not abandon other commands already leased in this reply.
-    if (!item || typeof item !== "object" || !("options" in item) ||
-        !parsed.error.issues.every(issue => issue.path[0] === "options")) return;
-    const { options: _options, ...fields } = item;
-    const identified = command.safeParse(fields);
-    if (!identified.success) return;
+    const identified = item && typeof item === "object" && "options" in item &&
+      parsed.error.issues.every(issue => issue.path[0] === "options")
+      ? command.safeParse({ ...item, options: undefined }).data : undefined;
+    if (!identified) {
+      const ids = identity.safeParse(item).data;
+      if (ids) invalidCommands.push({ ...ids, reason: "Context returned a malformed or unsupported coding command." });
+      continue;
+    }
+    delete identified.options;
     const issue = parsed.error.issues[0];
     const field = issue?.path[1];
-    const optionRefusal = identified.data.kind !== "start" ? "Run options apply only to coding starts." :
+    const optionRefusal = identified.kind !== "start" ? "Run options apply only to coding starts." :
       field === "baseBranch" ? "Context returned an invalid coding base branch." :
       field === "model" ? "Context returned an invalid coding model." :
       field === "providerId" ? "Context returned an invalid coding provider." :
       field === "reasoningLevel" ? "Context returned an unsupported coding reasoning level." :
       issue?.code === "unrecognized_keys" ? "Coding start options support only providerId, model, reasoningLevel and baseBranch." :
       "Coding start options must be an object.";
-    commands.push({ ...identified.data, optionRefusal });
+    commands.push({ ...identified, optionRefusal });
   }
-  return { ...response.data, commands };
+  return { ...envelope, commands, invalidCommands, readRequests };
 }
 
 export const reportInput = z.strictObject({
@@ -138,9 +193,12 @@ export const reportInput = z.strictObject({
   summary: bounded(SUMMARY_LIMIT).optional(),
   fullReport: z.string().max(FULL_REPORT_LIMIT).trim().min(1).optional(),
   question: bounded(2000).optional(),
+  turnId: id.optional(), pendingInteraction: pendingInteraction.optional(),
   prUrl: httpsUrl.optional(),
   prState: z.enum(["open", "draft", "merged", "closed"]).optional(),
-}).refine(input => Boolean(input.taskId || input.outboxId))
+}).refine(input => !input.pendingInteraction || (input.status === "waiting_for_input" &&
+  (!input.turnId || !input.pendingInteraction.turnId || input.turnId === input.pendingInteraction.turnId)))
+  .refine(input => Boolean(input.taskId || input.outboxId))
   .refine(input => Boolean(input.outboxId || input.reportId))
   .refine(input => input.externalThreadId !== undefined ||
     (input.status === "failed" && !!input.outboxId && !!input.summary &&

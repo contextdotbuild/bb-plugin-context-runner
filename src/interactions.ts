@@ -1,0 +1,110 @@
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { bounded, openStatus, type Progress, type Thread } from "./policy.ts";
+import type { Command, PendingInteraction } from "./protocol.ts";
+import { RunnerError } from "./oauth.ts";
+
+type Threads = BbPluginApi["sdk"]["threads"];
+type Interaction = Awaited<ReturnType<Threads["interactions"]["get"]>>;
+type Answer = Extract<Command, { kind: "answer_interaction" }>;
+type Resolution = Parameters<Threads["interactions"]["resolve"]>[0]["resolution"];
+type Redact = (text: string) => string;
+
+const direct = "This coding thread requires direct confirmation in BB.";
+const stale = "That question is no longer open in BB (it may have already been answered or superseded).";
+
+export async function currentTurn(threads: Threads, threadId: string, signal: AbortSignal) {
+  const [event] = await threads.events.list({
+    threadId, types: ["turn/started", "turn/input/accepted", "turn/completed"], order: "desc", limit: "1", signal,
+  });
+  return event?.type !== "turn/completed" && event?.scope?.kind === "turn" ? event.scope.turnId : undefined;
+}
+
+export function sanitizeInteraction(row: Interaction, redact: Redact, hidden = false): PendingInteraction {
+  const { payload } = row;
+  const ids = { interactionId: row.id, turnId: row.turnId || undefined };
+  const text = (value: string, max: number) => bounded(redact(value), max);
+  if (!hidden && payload.kind === "user_question") {
+    const questions = payload.questions.slice(0, 10).map(q => ({
+      questionId: q.id, header: q.shortLabel && text(q.shortLabel, 120) || undefined,
+      prompt: text(q.prompt, 1000) || "Open BB to see this question.", multiSelect: q.multiSelect,
+      options: q.options?.slice(0, 12).map(option => ({
+        label: text(option.label, 200) || "[redacted]",
+        description: option.description && text(option.description, 500) || undefined,
+      })),
+    }));
+    return { ...ids, kind: "user_question", answerableFromContext: true, questions };
+  }
+  if (!hidden && payload.kind === "approval" && payload.subject.kind === "plan") {
+    // A plan may itself contain shell scripts or diffs. Never forward the plan body.
+    return { ...ids, kind: "plan_confirmation", answerableFromContext: true, summary: "Approve the proposed plan in BB?" };
+  }
+  return { ...ids, kind: payload.kind === "approval" ? "approval" : "other", answerableFromContext: false, summary: direct };
+}
+
+export function waitingProgress(row: Interaction, redact: Redact, hidden = false): Progress {
+  const pendingInteraction = sanitizeInteraction(row, redact, hidden);
+  const question = pendingInteraction.questions?.map(q => q.prompt).join("\n") ||
+    (pendingInteraction.answerableFromContext ? pendingInteraction.summary : undefined);
+  return {
+    status: "waiting_for_input", turnId: pendingInteraction.turnId, pendingInteraction,
+    question: bounded(question || "The coding thread needs your input in BB.", 2000),
+  };
+}
+
+function resolutionFor(row: Interaction, response: Answer["interactionResponse"], redact: Redact): Resolution {
+  const { payload } = row;
+  const invalid = () => new RunnerError("The answer does not match the open BB question.", true);
+  if (payload.kind === "user_question") {
+    if (response.kind !== "user_question" || response.answers.length !== payload.questions.length ||
+        new Set(response.answers.map(a => a.questionId)).size !== response.answers.length) throw invalid();
+    const answers = Object.fromEntries(response.answers.map(answer => {
+      const question = payload.questions.find(q => q.id === answer.questionId);
+      const labels = answer.selectedLabels ?? [];
+      if (!question || (!labels.length && !answer.text) || (!question.multiSelect && labels.length > 1) ||
+          (answer.text && !question.allowFreeText) || new Set(labels).size !== labels.length) throw invalid();
+      const selected = labels.map(label => {
+        const matches = question.options?.filter(option => bounded(redact(option.label), 200) === label);
+        if (matches?.length !== 1) throw invalid();
+        return matches[0].value;
+      });
+      return [answer.questionId, { selected, ...(answer.text ? { freeText: answer.text } : {}) }];
+    }));
+    return { kind: "user_answer", answers };
+  }
+  if (payload.kind === "approval" && payload.subject.kind === "plan") {
+    if (response.kind !== "plan_confirmation") throw invalid();
+    const decision = response.decision === "approve" ? "allow_once" : "deny";
+    if (!payload.availableDecisions.includes(decision)) throw invalid();
+    return decision === "deny" ? { decision } : { decision, grantedPermissions: null };
+  }
+  throw new RunnerError("This BB confirmation must be answered directly in BB.", true);
+}
+
+export async function answerInteraction(
+  threads: Threads, thread: Thread, command: Answer, redact: Redact, signal: AbortSignal,
+): Promise<Progress> {
+  const threadId = thread.id;
+  const pending = async () => (await threads.interactions.list({ threadId, signal }))
+    .filter(row => row.threadId === threadId && row.status === "pending" && (row.expiresAt == null || row.expiresAt > Date.now()));
+  const rows = await pending();
+  const match = rows.find(row => row.id === command.interactionId);
+  const staleProgress = async (open: Interaction[]): Promise<Progress> => {
+    const live = await threads.get({ threadId, signal });
+    // Do not disclose a replacement question from a different turn in this command's acknowledgement.
+    if (open.length) return { ...waitingProgress(open[0], redact, true), summary: stale };
+    const status = openStatus({ status: live.status, hasPendingInteraction: false, activity: live });
+    return { status, summary: stale, turnId: status === "running" ? await currentTurn(threads, threadId, signal) : undefined };
+  };
+  if (!match || (command.expectedTurnId && command.expectedTurnId !== match.turnId)) return staleProgress(rows);
+  const resolution = resolutionFor(match, command.interactionResponse, redact);
+  signal.throwIfAborted();
+  try {
+    await threads.interactions.resolve({ threadId, interactionId: match.id, resolution });
+  } catch (error) {
+    // A local BB answer can win the race between list and resolve.
+    const remaining = await pending();
+    if (remaining.some(row => row.id === match.id)) throw error;
+    return staleProgress(remaining);
+  }
+  return { status: "running", turnId: match.turnId || undefined };
+}
