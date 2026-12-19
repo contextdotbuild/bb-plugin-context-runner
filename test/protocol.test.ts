@@ -234,8 +234,15 @@ test("Wave 1 remains v1 and validates structured reports, bounded reads and answ
   for (const ability of ["read_only", "sandbox"]) {
     assert.equal(syncInput.safeParse({ ...fixture.sync, abilities: [ability] }).success, false);
   }
-  const plan = { ...commands.commands[0], interactionResponse: { kind: "plan_confirmation", decision: "reject", note: "Revise" } };
+  const plan = { ...commands.commands[0], interactionResponse: { kind: "plan_confirmation", decision: "reject" } };
   assert.deepEqual(syncResult.parse({ ...commands, commands: [plan] }).commands, [plan]);
+  const withNote = { ...plan, interactionResponse: { ...plan.interactionResponse, note: "Revise" } };
+  assert.equal(syncResult.safeParse({ ...commands, commands: [withNote] }).success, false);
+  const [question] = report.pendingInteraction.questions;
+  for (const allowFreeText of [true, false, undefined, "yes"]) {
+    const pendingInteraction = { ...report.pendingInteraction, questions: [{ ...question, allowFreeText }] };
+    assert.equal(reportInput.safeParse({ ...report, pendingInteraction }).success, allowFreeText !== "yes");
+  }
   for (const maxBytes of [0, 1023, 48001]) {
     assert.equal(syncResult.safeParse({ ...commands, readRequests: [{ ...commands.readRequests[0], maxBytes }] }).success, false);
   }

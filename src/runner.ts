@@ -73,6 +73,7 @@ const pendingBrowserFile = "pendingBrowser";
 type Target = ReturnType<typeof projectTargets>[number];
 type Interaction = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["interactions"]["get"]>>;
 type Tracking = NonNullable<ReturnType<Journal["tracked"]>>;
+type ThreadEvents = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["events"]["list"]>>;
 type EventQuery = Parameters<BbPluginApi["sdk"]["threads"]["events"]["list"]>[0];
 type PullRequestLookup = z.infer<typeof hostContract.pullRequestState.output>;
 type TurnInput = Parameters<BbPluginApi["sdk"]["threads"]["send"]>[0]["input"];
@@ -118,6 +119,25 @@ function approvedFollowUpText(input: TurnInput, references: ReadonlyMap<string, 
   return input.length === 2 && message?.type === "text" && reference?.type === "text" &&
     message.mentions.length === 0 && reference.mentions.length === 0 &&
     references.get(reference.text) === fingerprint(message.text);
+}
+
+// Only acceptance of this request identifies the executing turn. The latest
+// turn/started event may still belong to the work ahead of it in BB's queue.
+function matchFollowUp(records: ThreadEvents, reference: string, followUpTextHash: string | null) {
+  const approvedInput = followUpTextHash === null ? undefined : new Map([[reference, followUpTextHash]]);
+  const request = records.find(record => record.type === "client/turn/requested" &&
+    (record.data.input.some(item => item.type === "text" && item.text === reference &&
+      (item.visibility === "agent-only" || followUpTextHash === null)) ||
+      (approvedInput && (record.data.inputGroups ?? [record.data.input]).some(group => {
+        const index = group.findIndex(item => item.type === "text" && item.text === reference);
+        return index > 0 && approvedFollowUpText(group.slice(index - 1, index + 1), approvedInput);
+      }))));
+  if (request?.type !== "client/turn/requested") return;
+  const { requestId } = request.data;
+  const acceptance = records.find(record => record.type === "turn/input/accepted" && record.seq > request.seq &&
+    record.data.clientRequestId === requestId);
+  const turnId = acceptance?.scope.kind === "turn" ? acceptance.scope.turnId : undefined;
+  return { approvedInput, request, acceptance, turnId };
 }
 
 export class Runner {
@@ -722,13 +742,19 @@ export class Runner {
 
   private async sendFollowUp(threadId: string, command: Extract<Command, { kind: "message" }>, claimId: number, first: boolean, baseline: number | null, signal: AbortSignal) {
     const reference = followUpReference(claimId, command.taskId);
-    if (!first && await this.followUpEvidence(threadId, reference, baseline, signal)) return;
-    signal.throwIfAborted();
-    await this.bb.sdk.threads.send({
-      threadId, mode: command.delivery === "steer" ? "steer-if-active" : command.delivery === "auto" ? "auto" : "queue-if-active",
-      input: [{ type: "text", text: command.text, mentions: [] },
-        { type: "text", text: reference, mentions: [], visibility: "agent-only" }],
-    });
+    if (first || !await this.followUpEvidence(threadId, reference, baseline, signal)) {
+      signal.throwIfAborted();
+      const result = await this.bb.sdk.threads.send({
+        threadId, mode: command.delivery === "steer" ? "steer-if-active" : command.delivery === "auto" ? "auto" : "queue-if-active",
+        input: [{ type: "text", text: command.text, mentions: [] },
+          { type: "text", text: reference, mentions: [], visibility: "agent-only" }],
+      });
+      if (result.delivery === "queued") return;
+    }
+    // A sent request may also be awaiting provider acceptance. Never delay
+    // journalling delivery if BB cannot supply the event yet.
+    const records = await this.followUpEvents(threadId, baseline, signal).catch(() => []);
+    return matchFollowUp(records, reference, fingerprint(command.text))?.turnId;
   }
 
   private async cancelThread(thread: Thread, sameTurn: boolean, signal: AbortSignal) {
@@ -747,17 +773,19 @@ export class Runner {
     if (!target) throw new RunnerError("Context requested a BB project that is outside the runner's current targets.");
     const known = this.journal.lookup(scope, command);
     let existing: Thread | undefined;
+    let nativeAnswer = false;
     if (command.kind !== "start" && !(known?.status && known.threadId)) {
       const tracked = this.journal.tracked(scope, command.externalThreadId);
       const sameTask = tracked?.taskId === command.taskId;
-      // Cross-conversation stops retain the tracked task ID. A directory hit alone never grants stop or answer authority.
+      // A first native answer must name the live question and its turn. Stops always require tracking.
+      nativeAnswer = !tracked && command.kind === "answer_interaction";
       const wasOffered = advertised.has(command.externalThreadId) ||
         this.journal.wasInDirectory(scope, command.externalThreadId, target.id);
       const stillNeedsThread = tracked && (tracked.status === "running" || tracked.status === "waiting_for_input");
       if (!sameTask && stillNeedsThread && active.extendedSync) {
         throw new RunnerError("A Context command from another conversation still needs this BB thread.");
       }
-      if (!sameTask && (command.kind !== "message" || !wasOffered || (tracked && !active.extendedSync))) {
+      if (!sameTask && ((command.kind !== "message" && !nativeAnswer) || !wasOffered || (tracked && !active.extendedSync))) {
         throw new RunnerError("Context requested a BB thread outside this task's scope.");
       }
       existing = await this.bb.sdk.threads.get({ threadId: command.externalThreadId, signal });
@@ -823,7 +851,8 @@ export class Runner {
     let externalThreadId = claim.threadId;
     let status = claim.status;
     const completed = Boolean(status && externalThreadId);
-    let progress: Progress | undefined;
+    let control: Awaited<ReturnType<typeof answerInteraction>> | undefined;
+    let acceptedTurnId: string | undefined;
     if (!completed) {
       try {
         if (command.kind === "start") {
@@ -851,21 +880,26 @@ export class Runner {
         } else if (existing) {
           externalThreadId = existing.id;
           if (command.kind === "answer_interaction") {
-            progress = await answerInteraction(this.bb.sdk.threads, existing, command, text => this.redact(text), signal);
-            status = progress.status;
+            if (nativeAnswer && !command.expectedTurnId) {
+              return reportCommandFailure("Read the current BB question and include its turn ID.");
+            }
+            control = await answerInteraction(this.bb.sdk.threads, existing, command, text => this.redact(text), signal);
+            status = control.progress.status;
           } else {
-            const bound = command.expectedTurnId && existing.status !== "idle" && existing.status !== "error";
+            const bound = command.expectedTurnId && (command.kind === "cancel" || (existing.status !== "idle" && existing.status !== "error"));
             const turnId = bound ? await currentTurn(this.bb.sdk.threads, existing.id, signal) : undefined;
             if (bound && command.expectedTurnId !== turnId) {
-              status = "running";
-              progress = { status, turnId, summary: command.kind === "cancel"
+              status = "failed";
+              const summary = command.kind === "cancel"
                 ? "Skipped stop because the coding thread had already moved on to a newer turn."
-                : "Skipped message because the coding thread had already moved on to a newer turn." };
+                : "Skipped message because the coding thread had already moved on to a newer turn.";
+              control = { applied: false, progress: { status, turnId, summary } };
             } else if (command.kind === "message") {
-              await this.sendFollowUp(existing.id, command, claim.id, first, claim.baseline, signal);
+              acceptedTurnId = await this.sendFollowUp(existing.id, command, claim.id, first, claim.baseline, signal);
               status = "running";
             } else {
               status = await this.cancelThread(existing, claim.baseline !== null && turn === claim.baseline, signal);
+              if (status === "failed") control = { applied: false, progress: { status } };
             }
           }
         }
@@ -889,14 +923,14 @@ export class Runner {
     if (!externalThreadId || !status) throw new RunnerError("BB could not confirm delivery of a Context command.");
     // Turn IDs live on BB events, not on the thread DTO. A delayed event must
     // never prevent journalling an already dispatched command.
-    const turnId = !completed && !progress && status === "running"
-      ? await currentTurn(this.bb.sdk.threads, externalThreadId, signal).catch(() => undefined) : undefined;
+    const turnId = !completed && command.kind === "start" && status === "running"
+      ? await currentTurn(this.bb.sdk.threads, externalThreadId, signal).catch(() => undefined) : acceptedTurnId;
     const report = {
-      contractVersion: version, outboxId: command.outboxId, taskId: command.taskId, status, turnId, ...progress,
+      contractVersion: version, outboxId: command.outboxId, taskId: command.taskId, status, turnId, ...control?.progress,
       externalThreadId, externalThreadUrl: threadUrl(base, externalThreadId),
     } as const;
     if (completed) this.journal.enqueue(scope, `ack:${command.outboxId}`, report, target.id);
-    else if (progress) this.journal.acknowledgeControl(claim, target.id, report);
+    else if (control && (!nativeAnswer || !control.applied)) this.journal.acknowledgeControl(claim, target.id, report, control.applied);
     else this.journal.complete(claim, target.id, report, command.kind === "message" ? fingerprint(command.text) : null, !active.extendedSync);
     await this.flush(active, scope, targets, signal);
     return externalThreadId;
@@ -1066,7 +1100,7 @@ export class Runner {
     const extraKey = extraObservation && fingerprint(thread.id, tracked.taskId, extraObservation);
     const base = settings.baseUrl || this.bb.server.experimental_appUrl;
     if (progress.status === "running" || progress.status === "waiting_for_input") this.activeBurstUntil = Date.now() + 60_000;
-    if (progress.status === "running" && !progress.turnId) {
+    if (progress.status === "running" && !progress.turnId && tracked.followUpClaimId === null) {
       progress.turnId = await currentTurn(this.bb.sdk.threads, thread.id, signal).catch(() => undefined);
     }
     const effectiveLegacyStatus = legacyStatus ?? (progress.status === "idle" && !active.extendedSync ? "running" : null);
@@ -1133,38 +1167,35 @@ export class Runner {
     }
   }
 
+  private async followUpEvents(threadId: string, baseline: number | null, signal: AbortSignal) {
+    const records: ThreadEvents = [];
+    for await (const page of this.eventPages({
+      threadId, afterSeq: baseline === null ? undefined : String(baseline), signal,
+      types: ["client/turn/requested", "client/turn/rejected", "turn/input/accepted", "turn/completed", "system/error", "provider/error"],
+    }, "asc")) records.push(...page);
+    return records;
+  }
+
   private async observeFollowUp(
-    thread: Thread, tracked: Tracking, event?: { requestId: string; category?: string } | { interaction: Interaction },
+    thread: Thread, tracked: Tracking, event?: { requestId: string; category?: string } | { interaction: Interaction } | { active: true },
   ): Promise<boolean> {
     const { followUpClaimId, followUpBaseline, followUpTextHash } = tracked;
     if (followUpClaimId === null || followUpBaseline === null) return false;
     const signal = AbortSignal.any([this.stop.signal, this.connectionStop.signal]);
-    const records: Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["events"]["list"]>> = [];
+    let records: ThreadEvents;
     try {
-      for await (const page of this.eventPages({
-        threadId: thread.id, afterSeq: String(followUpBaseline), signal,
-        types: ["client/turn/requested", "client/turn/rejected", "turn/input/accepted", "turn/completed", "system/error", "provider/error"],
-      }, "asc")) records.push(...page);
+      records = await this.followUpEvents(thread.id, followUpBaseline, signal);
     } catch (error) {
       if ((error as { code?: string })?.code !== "thread_not_found") throw error;
       await this.observe(thread, { status: "failed", summary: "The coding thread is no longer available in BB." }, "thread-removed");
       return false;
     }
     const reference = followUpReference(followUpClaimId, tracked.taskId);
-    const approvedInput = followUpTextHash === null ? undefined : new Map([[reference, followUpTextHash]]);
-    const request = records.find(record => record.type === "client/turn/requested" &&
-      (record.data.input.some(item => item.type === "text" && item.text === reference &&
-        (item.visibility === "agent-only" || followUpTextHash === null)) ||
-        (approvedInput && (record.data.inputGroups ?? [record.data.input]).some(group => {
-          const index = group.findIndex(item => item.type === "text" && item.text === reference);
-          return index > 0 && approvedFollowUpText(group.slice(index - 1, index + 1), approvedInput);
-        }))));
-    if (request?.type !== "client/turn/requested") return false;
+    const match = matchFollowUp(records, reference, followUpTextHash);
+    if (!match) return false;
+    const { approvedInput, request, acceptance, turnId } = match;
     const { requestId } = request.data;
     if (event && "requestId" in event && event.requestId !== requestId) return false;
-    const acceptance = records.find(record => record.type === "turn/input/accepted" && record.seq > request.seq &&
-      record.data.clientRequestId === requestId);
-    const turnId = acceptance?.scope.kind === "turn" ? acceptance.scope.turnId : undefined;
     const completion = acceptance && turnId !== undefined ? records.find(record => record.type === "turn/completed" &&
       record.scope.kind === "turn" && record.scope.turnId === turnId && record.seq > acceptance.seq) : undefined;
     const rejected = records.find(record => record.type === "client/turn/rejected" && record.seq > request.seq &&
@@ -1177,6 +1208,7 @@ export class Runner {
         (record.scope.kind === "turn" ? record.scope.turnId === turnId : soleFailureCandidate))
       : undefined;
     const observation = `follow-up:${followUpClaimId}:${requestId}`;
+    const reportedTurn = this.connection?.liveReads ? turnId : undefined;
     // BB can group queued messages or steer new input into a running turn.
     const { inputGroups, target } = request.data;
     const mixedInput = (inputGroups && inputGroups.length > 1
@@ -1205,7 +1237,7 @@ export class Runner {
         : exited?.type === "system/error" && exited.scope.kind === "turn" ? exited.data.message : undefined;
       const diagnostic = this.failureSummary(detail, summary);
       const described = knownReason && diagnostic !== summary ? `${summary} ${diagnostic}` : diagnostic;
-      await this.observe(thread, { status: "failed", summary: described }, observation);
+      await this.observe(thread, { status: "failed", summary: described, turnId: reportedTurn }, observation);
       return false;
     }
     if (!acceptance || !turnId) return thread.status !== "error";
@@ -1214,7 +1246,7 @@ export class Runner {
       if (mixedInput) {
         const scope = this.connection?.scope;
         if (tracked.status === "waiting_for_input") {
-          await this.observe(thread, { status: "running" }, `${observation}:running`, undefined, tracked.taskId, { idleSeq: completion.seq, waitingBackground: true });
+          await this.observe(thread, { status: "running", turnId: reportedTurn }, `${observation}:running`, undefined, tracked.taskId, { idleSeq: completion.seq, waitingBackground: true });
         } else if (scope) {
           this.journal.setWaitingBackground(scope, thread.id, tracked.taskId, true, completion.seq);
         }
@@ -1233,12 +1265,12 @@ export class Runner {
           break;
         }
       }
-      await this.reportIdle(thread, tracked, text, `${observation}:running`, false, completion.seq, true);
+      await this.reportIdle(thread, tracked, text, `${observation}:running`, false, completion.seq, true, reportedTurn);
       return false;
     }
     if (completion && mixedInput) {
       const status = thread.archivedAt !== null ? "done" : "idle";
-      await this.observe(thread, { status }, observation, undefined, tracked.taskId, { idleSeq: completion.seq, waitingBackground: false }, "done");
+      await this.observe(thread, { status, turnId: reportedTurn }, observation, undefined, tracked.taskId, { idleSeq: completion.seq, waitingBackground: false }, "done");
       return false;
     } else if (completion) {
       let text: string | null = null;
@@ -1254,8 +1286,10 @@ export class Runner {
           break;
         }
       }
-      await this.reportIdle(thread, tracked, text, observation, true, completion.seq);
+      await this.reportIdle(thread, tracked, text, observation, true, completion.seq, false, reportedTurn);
       return false;
+    } else if (event && "active" in event) {
+      await this.observe(thread, { status: "running", turnId }, `${observation}:active`);
     } else if (event && "interaction" in event && event.interaction.turnId === turnId) {
       await this.interaction(thread, event.interaction, mixedInput);
     }
@@ -2038,6 +2072,7 @@ export class Runner {
     completed: boolean,
     eventSeq?: number,
     stillRunning = false,
+    turnId?: string,
   ): Promise<boolean> {
     const scope = this.connection?.scope;
     if (!scope) return false;
@@ -2081,7 +2116,7 @@ export class Runner {
       };
       if (!seen || changed) {
         const report: Progress = {
-          status: nextStatus,
+          status: nextStatus, turnId,
           prUrl: changed ? prUrl : undefined, prState, ...(seen ? {} : reply),
         };
         const revision = `pr:${tracked.prRevision + 1}`;
@@ -2091,11 +2126,11 @@ export class Runner {
       if (stillRunning) {
         this.journal.setWaitingBackground(scope, thread.id, tracked.taskId, true, eventSeq ?? 0);
       } else if (tracked.status === "running" || tracked.waitingBackground) {
-        return this.observe(thread, { status: nextStatus, prState }, `${observation}:settled:${tracked.turn}`, undefined, tracked.taskId, cursor);
+        return this.observe(thread, { status: nextStatus, prState, turnId }, `${observation}:settled:${tracked.turn}`, undefined, tracked.taskId, cursor);
       }
       return true;
     }
-    const progress: Progress = { status: targetStatus, ...reply };
+    const progress: Progress = { status: targetStatus, turnId, ...reply };
     if (!seen) {
       const cursor = stillRunning
         ? { idleSeq: eventSeq, waitingBackground: true }
@@ -2109,7 +2144,7 @@ export class Runner {
       this.journal.setWaitingBackground(scope, thread.id, tracked.taskId, true, eventSeq ?? 0);
     } else if (tracked.status === "running" || tracked.waitingBackground) {
       const legacyStatus: Report["status"] | undefined = progress.status === "idle" && completed ? "done" : undefined;
-      return this.observe(thread, { status: progress.status }, `${observation}:settled:${tracked.turn}`, undefined, tracked.taskId, { ...(completed ? { idleSeq: eventSeq } : {}), waitingBackground: false }, legacyStatus);
+      return this.observe(thread, { status: progress.status, turnId }, `${observation}:settled:${tracked.turn}`, undefined, tracked.taskId, { ...(completed ? { idleSeq: eventSeq } : {}), waitingBackground: false }, legacyStatus);
     }
     return true;
   }
@@ -2277,6 +2312,10 @@ export class Runner {
       // Spawn can return before BB creates the turn. Send the ID as soon as it exists.
       if (tracked.status !== "running" || tracked.idleSeq || !this.connection?.liveReads || thread.visibility !== "visible") return;
       const signal = AbortSignal.any([this.stop.signal, this.connectionStop.signal]);
+      if (tracked.followUpClaimId !== null) {
+        await this.observeFollowUp(thread, tracked, { active: true });
+        return;
+      }
       const turnId = await currentTurn(this.bb.sdk.threads, thread.id, signal);
       if (turnId) await this.observe(thread, { status: "running", turnId }, `active:${turnId}`);
     }));
@@ -2956,6 +2995,7 @@ export class Runner {
     this.activeBurstUntil = Date.now() + 60_000;
     // Bound the whole group of up to five independent SDK reads. Send receipts
     // serially so simultaneous requests never race an OAuth refresh.
+    const scope = active.scope;
     const replies = requests.map(async request => {
       const signal = AbortSignal.any([connectionSignal, AbortSignal.timeout(8_000)]);
       const input = { contractVersion: version, requestId: request.requestId } as const;
@@ -2972,6 +3012,9 @@ export class Runner {
       connectionSignal.throwIfAborted();
       try {
         await active.client.sendReadResult(input, AbortSignal.any([connectionSignal, AbortSignal.timeout(8_000)]));
+        if (scope && "result" in input && input.result.kind === "search") {
+          this.journal.rememberDirectoryPage(scope, input.result.threads.filter(thread => targets.has(thread.targetId)));
+        }
       } catch (error) {
         this.lastError = this.errorMessage(error, "BB could not return a coding read.");
       }

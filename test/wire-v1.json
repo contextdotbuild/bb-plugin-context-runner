@@ -74,7 +74,7 @@
   },
   "v14": {
     "sync": {
-      "runnerVersion": "1.4.0",
+      "runnerVersion": "1.4.1",
       "abilities": [
         "live_read",
         "steer",
@@ -151,6 +151,7 @@
             "header": "Branch",
             "prompt": "Which branch?",
             "multiSelect": false,
+            "allowFreeText": true,
             "options": [
               {
                 "label": "Main",
