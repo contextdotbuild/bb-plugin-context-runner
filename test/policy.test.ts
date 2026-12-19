@@ -4,8 +4,8 @@ import { appendReplyGuidance, bounded, boundFullReport, boundSummary, CLOSING_CH
 import { FULL_REPORT_LIMIT, SUMMARY_LIMIT } from "../src/protocol.ts";
 
 test("observes running or idle tasks, pending input and opened pull requests", () => {
-  for (const status of ["running", "idle", "waiting_for_input", "pr_opened"] as const) assert.equal(isObservingTaskStatus(status), true);
-  for (const status of ["queued", "done", "failed", "cancelled"] as const) {
+  for (const status of ["queued", "running", "idle", "waiting_for_input", "pr_opened"] as const) assert.equal(isObservingTaskStatus(status), true);
+  for (const status of ["done", "failed", "cancelled"] as const) {
     assert.equal(isObservingTaskStatus(status), false);
   }
 });
