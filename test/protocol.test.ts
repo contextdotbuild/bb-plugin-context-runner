@@ -197,15 +197,15 @@ test("parseClaimedSync preserves valid commands and maps invalid start option fi
   assert.equal(valid.commands.length, 1);
 
   assert.equal(parseClaimedSync({ not: "a sync response" }), undefined);
-  assert.equal(parseClaimedSync({ ...fixture.commands, commands: ["bad"] }), undefined);
-  assert.equal(parseClaimedSync({ ...fixture.commands, commands: [null] }), undefined);
-  assert.equal(parseClaimedSync({ ...fixture.commands, commands: [{ ...baseCommand, kind: "unknown", options: { model: " " } }] }), undefined);
+  for (const bad of ["bad", null, { kind: "unknown" }]) {
+    assert.deepEqual(parseClaimedSync({ ...fixture.commands, commands: [bad, baseCommand] })?.commands, [baseCommand]);
+  }
   let reads = 0;
   const shifting = Object.defineProperty({ ...baseCommand, options: { model: " " } }, "taskId", {
     enumerable: true,
     get() { return ++reads === 1 ? baseCommand.taskId : ""; },
   });
-  assert.equal(parseClaimedSync({ ...fixture.commands, commands: [shifting] }), undefined);
+  assert.equal(parseClaimedSync({ ...fixture.commands, commands: [shifting] })?.commands.length, 0);
 
   const { title: _title, ...followUpBase } = baseCommand;
   const cases: Array<[Record<string, unknown>, string]> = [
@@ -222,4 +222,37 @@ test("parseClaimedSync preserves valid commands and maps invalid start option fi
     assert.ok(parsed);
     assert.equal(parsed.commands[0]?.optionRefusal, expected);
   }
+});
+
+test("Wave 1 remains v1 and validates structured reports, bounded reads and answers", () => {
+  const { sync, commands, report } = fixture.v14;
+  assert.deepEqual(syncInput.parse({ ...fixture.sync, ...sync }), { ...fixture.sync, ...sync });
+  assert.deepEqual(syncResult.parse(commands), commands);
+  assert.deepEqual(reportInput.parse(report), report);
+  assert.equal(reportInput.safeParse({ ...report, status: "idle" }).success, false);
+  assert.equal(reportInput.safeParse({ ...report, pendingInteraction: { ...report.pendingInteraction, kind: "approval" } }).success, false);
+  for (const ability of ["read_only", "sandbox"]) {
+    assert.equal(syncInput.safeParse({ ...fixture.sync, abilities: [ability] }).success, false);
+  }
+  const plan = { ...commands.commands[0], interactionResponse: { kind: "plan_confirmation", decision: "reject", note: "Revise" } };
+  assert.deepEqual(syncResult.parse({ ...commands, commands: [plan] }).commands, [plan]);
+  for (const maxBytes of [0, 1023, 48001]) {
+    assert.equal(syncResult.safeParse({ ...commands, readRequests: [{ ...commands.readRequests[0], maxBytes }] }).success, false);
+  }
+});
+
+test("malformed reads, options and future command kinds never drop leased siblings", () => {
+  const { commands: [answer], readRequests: [search, inspect] } = fixture.v14.commands;
+  const [start] = fixture.commands.commands;
+  const decoded = parseClaimedSync({ ...fixture.commands, commands: [
+    start, { ...answer, kind: "future", outboxId: "unknown" }, null, answer,
+    { ...answer, outboxId: "invalid", interactionResponse: {} }, { ...start, options: { model: " " } },
+  ], readRequests: [null, search, { ...inspect, sections: ["future"] }, inspect] })!;
+  assert.deepEqual(decoded.readRequests, [search, inspect]);
+  assert.deepEqual(decoded.commands.slice(0, 2), [start, answer]);
+  assert.match(decoded.commands[2].optionRefusal!, /invalid coding model/);
+  assert.deepEqual(decoded.invalidCommands.map(c => [c.outboxId, c.taskId, c.externalThreadId]), [
+    ["unknown", answer.taskId, answer.externalThreadId], ["invalid", answer.taskId, answer.externalThreadId],
+  ]);
+  assert.deepEqual(parseClaimedSync({ ...fixture.commands, readRequests: "bad" })?.commands, [start]);
 });

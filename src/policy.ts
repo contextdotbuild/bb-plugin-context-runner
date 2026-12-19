@@ -35,7 +35,7 @@ export function appendReplyGuidance(text: string): string {
 type Sdk = BbPluginApi["sdk"];
 type Project = Awaited<ReturnType<Sdk["projects"]["list"]>>[number];
 export type Thread = Awaited<ReturnType<Sdk["threads"]["get"]>>;
-export type Progress = Pick<Report, "status" | "summary" | "fullReport" | "question" | "prUrl" | "prState">;
+export type Progress = Pick<Report, "status" | "summary" | "fullReport" | "question" | "turnId" | "pendingInteraction" | "prUrl" | "prState">;
 
 export function fingerprint(...parts: unknown[]): string {
   return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
@@ -307,4 +307,16 @@ export function projectTargets(projects: Project[], allow: readonly string[], ve
     return !allow.length || allow.includes(project.id) ||
       Boolean(project.gitRemoteUrl && allow.includes(project.gitRemoteUrl) && verifiedRemoteProjects.has(project.id));
   }).slice(0, 100);
+}
+
+export function redactSecrets(text: string): string {
+  return text
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi, "[redacted]")
+    .replace(/\bBearer[ \t]+[a-z0-9._~+/-]+=*/gi, "Bearer [redacted]")
+    .replace(/\b(?:gh[pousr]_|github_pat_|sk-(?:proj-)?|xox[baprs]-|AKIA)[a-z0-9_-]{12,}/gi, "[redacted]")
+    .replace(/(\b(?:[\w-]{0,80}[_-])?(?:token|password|passwd|secret|api[_-]?key|access[_-]?key|authorization|cookie)["']?\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;]+)/gi, "$1[redacted]");
+}
+
+export function pollInterval(activeBurstUntil: number, active: boolean, now = Date.now()) {
+  return now < activeBurstUntil ? 2_000 : active ? 5_000 : 15_000;
 }

@@ -154,8 +154,12 @@ export class Journal {
   private identity(command: ClaimedCommand) {
     const keys = [`outbox:${command.outboxId}`, `operation:${command.idempotencyKey}`];
     const options = command.kind === "start" ? command.options : undefined;
+    const control = command.kind === "answer_interaction"
+      ? [command.interactionId, command.expectedTurnId, command.interactionResponse]
+      : command.kind !== "start" && (command.expectedTurnId || (command.kind === "message" && command.delivery))
+        ? [command.expectedTurnId, command.kind === "message" ? command.delivery : undefined] : [];
     const signature = fingerprint(command.kind, command.taskId, command.targetId, command.text,
-      command.workUrl, command.authorName, "externalThreadId" in command ? command.externalThreadId : null);
+      command.workUrl, command.authorName, "externalThreadId" in command ? command.externalThreadId : null, ...control);
     const optionsSignature = fingerprint(options?.providerId, options?.model, options?.reasoningLevel,
       options?.baseBranch, command.optionRefusal);
     return { keys, signature, optionsSignature };
@@ -234,6 +238,20 @@ export class Journal {
           legacyCommand = excluded.legacyCommand, reconcileSeq = 0, reconcileUpdatedAt = 0, idleSeq = 0, prSeq = 0, waitingBackground = 0, legacyDoneSent = 0
       `).run(claim.scope, threadId, taskId, projectId, status, followUpTextHash === null ? null : claim.id, outboxId, claim.scope, threadId, Number(legacyCommand));
       this.enqueue(claim.scope, `ack:${outboxId}`, report, projectId);
+    })();
+  }
+
+  // Resolving or skipping a control does not start a new turn. Preserve the
+  // follow-up and idle cursors that fence output from unrelated BB turns.
+  acknowledgeControl(claim: Claim, projectId: string, report: ThreadReport & { taskId: string; outboxId: string }) {
+    this.db.transaction(() => {
+      this.db.prepare("UPDATE claims SET threadId = ?, status = ? WHERE id = ?")
+        .run(report.externalThreadId, report.status, claim.id);
+      this.db.prepare(`
+        UPDATE tracking SET status = ?, commandId = ?
+        WHERE scope = ? AND threadId = ? AND taskId = ?
+      `).run(report.status, report.outboxId, claim.scope, report.externalThreadId, report.taskId);
+      this.enqueue(claim.scope, `ack:${report.outboxId}`, report, projectId);
     })();
   }
 
@@ -382,7 +400,7 @@ export class Journal {
 
   hasRunning(scope: string): boolean {
     return Boolean(this.db.prepare(`
-      SELECT 1 FROM tracking WHERE scope = ? AND status = 'running'
+      SELECT 1 FROM tracking WHERE scope = ? AND status IN ('running', 'waiting_for_input')
         AND turn = (SELECT max(latest.turn) FROM tracking AS latest WHERE latest.scope = tracking.scope AND latest.threadId = tracking.threadId)
       LIMIT 1
     `).get(scope));

@@ -5,7 +5,9 @@ description: Connect BB to Context and check the status of coding task sync.
 
 # Context Runner
 
-Context sends approved coding tasks and follow-ups to BB. BB reports thread progress back to the originating Context work.
+Context can start a task, queue a follow-up, steer an active turn or stop a tracked task. BB reports progress to the original Context conversation.
+
+On a compatible Context server, you can search visible threads in enabled projects, including failed and archived threads. Inspection can return excerpts from messages, workspace changes and terminals attached to that thread. You can answer questions and confirm plans in Context. Confirm commands, file changes, permissions and credential forms directly in BB.
 
 ## Connect
 

@@ -2,17 +2,19 @@ import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
+import { answerInteraction, currentTurn, waitingProgress } from "./interactions.ts";
+import { liveRead } from "./reads.ts";
 import { Journal } from "./journal.ts";
 import { McpClient } from "./mcp.ts";
 import {
   beginAuthorization, exchange, isTimeout, loadBrowserAttempt, loadConnection, loopbackCallback, matchesBrowserState, revoke, runnerEndpoint,
   RunnerError, type Authorization, type Connection, type Fetch,
 } from "./oauth.ts";
-import { appendReplyGuidance, bounded, boundFullReport, boundSummary, fingerprint, idleProgress, isAutomatedContinuationInitiator, isObservingTaskStatus, openStatus, parsePrReference, projectTargets, repoAllowlist, resolvePullRequestState, threadUrl, type Progress, type Thread } from "./policy.ts";
+import { appendReplyGuidance, bounded, boundFullReport, boundSummary, fingerprint, idleProgress, isAutomatedContinuationInitiator, isObservingTaskStatus, openStatus, pollInterval, redactSecrets, parsePrReference, projectTargets, repoAllowlist, resolvePullRequestState, threadUrl, type Progress, type Thread } from "./policy.ts";
 import {
   CODING_AGENT_CONTRACT_VERSION as version, extendedThreadLimit, httpsUrl, LEGACY_SUMMARY_LIMIT, legacyThreadLimit,
   reasoningLevelOption, runOptionId, runOptionModelLimit, runOptionNameLimit, SUMMARY_LIMIT,
-  type ClaimedCommand, type Command, type DirectoryRequest, type OpenThread, type Report, type RunOptions, type Workspace,
+  type ClaimedCommand, type CodingRunnerReadRequest, type Command, type DirectoryRequest, type OpenThread, type Report, type RunOptions, type Workspace,
 } from "./protocol.ts";
 import { hostContract, type RunnerStatus, type StartConnect } from "./rpc.ts";
 import { Secrets } from "./secrets.ts";
@@ -76,6 +78,8 @@ type PullRequestLookup = z.infer<typeof hostContract.pullRequestState.output>;
 type TurnInput = Parameters<BbPluginApi["sdk"]["threads"]["send"]>[0]["input"];
 type ConnectionState = {
   acceptsRunOptions?: boolean;
+  liveReads?: boolean;
+  inventory?: { key: string; sentAt: number; threads: OpenThread[]; activeBackgroundIds: Set<string>; runOptions?: RunOptions };
   credentials: Connection; client: McpClient; scope?: string; reportedName?: string; workspaces?: Workspace[];
   disabledTargetIds?: string[];
   extendedSync?: boolean;
@@ -139,6 +143,7 @@ export class Runner {
   private offPageIdleCursor = "";
   private lastOffPageArchiveSweepAt = 0;
   private targetCount = 0;
+  private activeBurstUntil = 0;
   private wake = new AbortController();
 
   constructor(private readonly bb: BbPluginApi, private readonly fetcher: Fetch) {
@@ -233,6 +238,7 @@ export class Runner {
   }
 
   private async attach(credentials: Connection) {
+    this.activeBurstUntil = 0;
     this.lastSync = this.lastError = this.reconciledInventory = this.reportError = this.reportRefusal = undefined;
     this.pendingDoneThreads.clear();
     this.lastOpenThreadIds = undefined;
@@ -524,7 +530,7 @@ export class Runner {
     for (const value of [tokens?.access_token, tokens?.refresh_token]) {
       if (value) text = text.replaceAll(value, "[redacted]");
     }
-    return text.replace(/\bBearer[ \t]+[a-z0-9._~+/-]+=*/gi, "Bearer [redacted]");
+    return redactSecrets(text);
   }
 
   private errorMessage(error: unknown, fallback: string): string {
@@ -584,7 +590,7 @@ export class Runner {
       const page = await this.bb.sdk.threads.list({ archived: false, limit: 100, offset, signal });
       for (const [index, thread] of page.entries()) {
         const project = targets.get(thread.projectId);
-        if (!project || thread.visibility !== "visible" || !/^thr_[\w-]+$/.test(thread.id)) continue;
+        if (!project || thread.deletedAt !== null || thread.visibility !== "visible" || !/^thr_[\w-]+$/.test(thread.id)) continue;
         if (thread.originPluginId === this.bb.pluginId && thread.status === "pending" &&
             !(this.connection?.scope && this.journal.tracked(this.connection.scope, thread.id))) continue;
         const title = bounded(this.redact(thread.title ?? thread.titleFallback ?? ""), 256) || "Untitled thread";
@@ -714,11 +720,12 @@ export class Runner {
     return event?.seq ?? 0;
   }
 
-  private async sendFollowUp(threadId: string, command: Command, claimId: number, first: boolean, baseline: number | null, signal: AbortSignal) {
+  private async sendFollowUp(threadId: string, command: Extract<Command, { kind: "message" }>, claimId: number, first: boolean, baseline: number | null, signal: AbortSignal) {
     const reference = followUpReference(claimId, command.taskId);
     if (!first && await this.followUpEvidence(threadId, reference, baseline, signal)) return;
+    signal.throwIfAborted();
     await this.bb.sdk.threads.send({
-      threadId, mode: "queue-if-active",
+      threadId, mode: command.delivery === "steer" ? "steer-if-active" : command.delivery === "auto" ? "auto" : "queue-if-active",
       input: [{ type: "text", text: command.text, mentions: [] },
         { type: "text", text: reference, mentions: [], visibility: "agent-only" }],
     });
@@ -743,17 +750,18 @@ export class Runner {
     if (command.kind !== "start" && !(known?.status && known.threadId)) {
       const tracked = this.journal.tracked(scope, command.externalThreadId);
       const sameTask = tracked?.taskId === command.taskId;
+      // Cross-conversation stops retain the tracked task ID. A directory hit alone never grants stop or answer authority.
       const wasOffered = advertised.has(command.externalThreadId) ||
         this.journal.wasInDirectory(scope, command.externalThreadId, target.id);
       const stillNeedsThread = tracked && (tracked.status === "running" || tracked.status === "waiting_for_input");
       if (!sameTask && stillNeedsThread && active.extendedSync) {
         throw new RunnerError("A Context command from another conversation still needs this BB thread.");
       }
-      if (!sameTask && (command.kind === "cancel" || !wasOffered || (tracked && !active.extendedSync))) {
+      if (!sameTask && (command.kind !== "message" || !wasOffered || (tracked && !active.extendedSync))) {
         throw new RunnerError("Context requested a BB thread outside this task's scope.");
       }
       existing = await this.bb.sdk.threads.get({ threadId: command.externalThreadId, signal });
-      if (existing.projectId !== target.id || existing.archivedAt !== null || existing.deletedAt !== null || existing.visibility !== "visible") {
+      if (!existing || existing.id !== command.externalThreadId || existing.projectId !== target.id || existing.archivedAt !== null || existing.deletedAt !== null || existing.visibility !== "visible") {
         throw new RunnerError("Context requested a BB thread outside the advertised project.");
       }
       if (!sameTask && tracked && active.extendedSync && tracked.status === "idle" && tracked.idleSeq === 0 &&
@@ -815,6 +823,7 @@ export class Runner {
     let externalThreadId = claim.threadId;
     let status = claim.status;
     const completed = Boolean(status && externalThreadId);
+    let progress: Progress | undefined;
     if (!completed) {
       try {
         if (command.kind === "start") {
@@ -841,16 +850,29 @@ export class Runner {
           }
         } else if (existing) {
           externalThreadId = existing.id;
-          if (command.kind === "message") {
-            await this.sendFollowUp(existing.id, command, claim.id, first, claim.baseline, signal);
-            status = "running";
+          if (command.kind === "answer_interaction") {
+            progress = await answerInteraction(this.bb.sdk.threads, existing, command, text => this.redact(text), signal);
+            status = progress.status;
           } else {
-            status = await this.cancelThread(existing, claim.baseline !== null && turn === claim.baseline, signal);
+            const bound = command.expectedTurnId && existing.status !== "idle" && existing.status !== "error";
+            const turnId = bound ? await currentTurn(this.bb.sdk.threads, existing.id, signal) : undefined;
+            if (bound && command.expectedTurnId !== turnId) {
+              status = "running";
+              progress = { status, turnId, summary: command.kind === "cancel"
+                ? "Skipped stop because the coding thread had already moved on to a newer turn."
+                : "Skipped message because the coding thread had already moved on to a newer turn." };
+            } else if (command.kind === "message") {
+              await this.sendFollowUp(existing.id, command, claim.id, first, claim.baseline, signal);
+              status = "running";
+            } else {
+              status = await this.cancelThread(existing, claim.baseline !== null && turn === claim.baseline, signal);
+            }
           }
         }
       } catch (error) {
         const refusal = error instanceof RunnerError ? error : bbError(error);
         if (!refusal?.definitive) throw error;
+        if (command.kind === "answer_interaction") return reportCommandFailure(refusal.message);
         if (command.kind === "start" && !externalThreadId && (active.extendedSync || active.acceptsRunOptions)) {
           const rejectedAfterAdmission = refusal.code === "dispatch_rejected" || refusal.code === "dispatch_hook_failed";
           await reportCommandFailure(refusal.message, rejectedAfterAdmission);
@@ -865,11 +887,16 @@ export class Runner {
       if (!first) this.reconciledInventory = undefined;
     }
     if (!externalThreadId || !status) throw new RunnerError("BB could not confirm delivery of a Context command.");
+    // Turn IDs live on BB events, not on the thread DTO. A delayed event must
+    // never prevent journalling an already dispatched command.
+    const turnId = !completed && !progress && status === "running"
+      ? await currentTurn(this.bb.sdk.threads, externalThreadId, signal).catch(() => undefined) : undefined;
     const report = {
-      contractVersion: version, outboxId: command.outboxId, taskId: command.taskId, status,
+      contractVersion: version, outboxId: command.outboxId, taskId: command.taskId, status, turnId, ...progress,
       externalThreadId, externalThreadUrl: threadUrl(base, externalThreadId),
     } as const;
     if (completed) this.journal.enqueue(scope, `ack:${command.outboxId}`, report, target.id);
+    else if (progress) this.journal.acknowledgeControl(claim, target.id, report);
     else this.journal.complete(claim, target.id, report, command.kind === "message" ? fingerprint(command.text) : null, !active.extendedSync);
     await this.flush(active, scope, targets, signal);
     return externalThreadId;
@@ -1038,6 +1065,10 @@ export class Runner {
     const key = fingerprint(thread.id, tracked.taskId, observation);
     const extraKey = extraObservation && fingerprint(thread.id, tracked.taskId, extraObservation);
     const base = settings.baseUrl || this.bb.server.experimental_appUrl;
+    if (progress.status === "running" || progress.status === "waiting_for_input") this.activeBurstUntil = Date.now() + 60_000;
+    if (progress.status === "running" && !progress.turnId) {
+      progress.turnId = await currentTurn(this.bb.sdk.threads, thread.id, signal).catch(() => undefined);
+    }
     const effectiveLegacyStatus = legacyStatus ?? (progress.status === "idle" && !active.extendedSync ? "running" : null);
     this.journal.observe(active.scope, key, {
       contractVersion: version,
@@ -2208,13 +2239,7 @@ export class Runner {
   }
 
   private interaction(thread: Thread, interaction: Interaction, hidePrompt = false) {
-    // Plugin forms and provider approvals can contain private input fields or raw commands.
-    const question = !hidePrompt && interaction.payload.kind === "user_question"
-      ? interaction.payload.questions.map(item => item.prompt).join("\n")
-      : "The coding thread needs your input in BB.";
-    return this.observe(thread, {
-      status: "waiting_for_input", question: bounded(this.redact(question), 2000) || "The coding thread needs your input in BB.",
-    },
+    return this.observe(thread, waitingProgress(interaction, text => this.redact(text), hidePrompt),
       `interaction:${interaction.id}`);
   }
 
@@ -2248,6 +2273,13 @@ export class Runner {
         }
       });
     };
+    this.bb.events.on("thread.active", ({ thread }) => run(thread.id, async tracked => {
+      // Spawn can return before BB creates the turn. Send the ID as soon as it exists.
+      if (tracked.status !== "running" || tracked.idleSeq || !this.connection?.liveReads || thread.visibility !== "visible") return;
+      const signal = AbortSignal.any([this.stop.signal, this.connectionStop.signal]);
+      const turnId = await currentTurn(this.bb.sdk.threads, thread.id, signal);
+      if (turnId) await this.observe(thread, { status: "running", turnId }, `active:${turnId}`);
+    }));
     this.bb.events.on("thread.idle", ({ thread, lastAssistantText }) => run(thread.id, tracked => this.idle(thread, tracked, lastAssistantText), true));
     this.bb.events.on("thread.archived", ({ thread }) => {
       const scope = this.connection?.scope;
@@ -2876,10 +2908,11 @@ export class Runner {
   }
 
   private async readSharingPolicy(
-    active: ConnectionState, workspaces: Workspace[], config: Pick<typeof configDefaults, "provider" | "model" | "reasoningLevel">,
+    active: ConnectionState, workspaces: Workspace[], config: typeof configDefaults,
     signal: AbortSignal,
   ) {
     const capabilities = await active.client.syncCapabilities(signal);
+    active.liveReads = capabilities.liveReads;
     const availableOptions = capabilities.runOptions;
     const runOptions = availableOptions.size ? {
       models: availableOptions.has("models") ? await this.advertisedModels(config, signal) : undefined,
@@ -2907,7 +2940,42 @@ export class Runner {
     active.directoryRequest = policy.threadDirectoryRequest;
     active.extendedSync = policy.disabledTargetIds !== undefined;
     active.acceptsRunOptions = policy.acceptedRunOptions;
+    active.liveReads &&= policy.acceptedAbilities;
+    if (policy.readRequests?.length) {
+      // A policy-only sync can still lease reads. Apply its fresh disabled list before any SDK access.
+      const targets = new Map(workspaces.filter(w => !active.disabledTargetIds?.includes(w.id)).map(w => [w.id, w]));
+      await this.readBatch(active, policy.readRequests, targets, config.baseUrl || this.bb.server.experimental_appUrl, signal);
+    }
     return policy.acceptedRunOptions ? runOptions : undefined;
+  }
+
+  private async readBatch(
+    active: ConnectionState, requests: CodingRunnerReadRequest[], targets: ReadonlyMap<string, Workspace>,
+    base: string | null, connectionSignal: AbortSignal,
+  ) {
+    this.activeBurstUntil = Date.now() + 60_000;
+    // Bound the whole group of up to five independent SDK reads. Send receipts
+    // serially so simultaneous requests never race an OAuth refresh.
+    const replies = requests.map(async request => {
+      const signal = AbortSignal.any([connectionSignal, AbortSignal.timeout(8_000)]);
+      const input = { contractVersion: version, requestId: request.requestId } as const;
+      try {
+        const result = await liveRead(request, { sdk: this.bb.sdk, targets, base, redact: text => this.redact(text), signal });
+        return { ...input, ok: true, result };
+      } catch {
+        return { ...input, ok: false, errorCode: signal.aborted ? "read_timeout" : "read_unavailable",
+          errorMessage: signal.aborted ? "The BB read timed out." : "This BB read is unavailable." };
+      }
+    });
+    for (const reply of replies) {
+      const input = await reply;
+      connectionSignal.throwIfAborted();
+      try {
+        await active.client.sendReadResult(input, AbortSignal.any([connectionSignal, AbortSignal.timeout(8_000)]));
+      } catch (error) {
+        this.lastError = this.errorMessage(error, "BB could not return a coding read.");
+      }
+    }
   }
 
   private async syncOnce(callerSignal?: AbortSignal, { claimLimit = 10 }: { claimLimit?: number } = {}) {
@@ -2921,7 +2989,10 @@ export class Runner {
       const base = baseUrl || this.bb.server.experimental_appUrl;
       const projects = await this.targets(allowedRepos, signal);
       const workspaces = this.workspaces(projects);
-      const runOptions = await this.readSharingPolicy(active, workspaces, config, signal);
+      const inventoryKeyFor = () => fingerprint(active.scope, workspaces, config, base, active.disabledTargetIds);
+      const cached = active.liveReads && active.inventory && active.inventory.key === inventoryKeyFor() &&
+        !active.directoryRequest && Date.now() - active.inventory.sentAt < 60_000 ? active.inventory : undefined;
+      const runOptions = cached ? cached.runOptions : await this.readSharingPolicy(active, workspaces, config, signal);
       const input = {
         contractVersion: version, runnerName: active.credentials.name, runnerKind: "bb", workspaces, claimLimit, runOptions,
       } as const;
@@ -2930,7 +3001,8 @@ export class Runner {
       // Context's MCP route accepts 256 KiB including the request envelope.
       const threadBytes = 250 * 1024 - Buffer.byteLength(JSON.stringify(input));
       const directoryBytes = request ? Math.floor(threadBytes / 4) : 0;
-      const { threads: openThreads, activeBackgroundIds } = await this.threadPage(
+      const uploadKey = inventoryKeyFor();
+      const { threads: openThreads, activeBackgroundIds } = cached ?? await this.threadPage(
         uploadTargets, base, signal, active.extendedSync ? extendedThreadLimit : legacyThreadLimit, threadBytes - directoryBytes,
       );
       const threadDirectoryPage = request
@@ -2950,13 +3022,18 @@ export class Runner {
         }).catch(() => []);
         return { ...thread, status: record?.type === "turn/completed" && record.data.status === "completed" ? "done" as const : "running" as const };
       }));
-      const snapshot = active.extendedSync ? openThreads : await legacySnapshot();
+      const snapshot = active.extendedSync || cached ? openThreads : await legacySnapshot();
       let sentDirectoryPage = threadDirectoryPage;
       let sentLegacy = !active.extendedSync;
       const result = await active.client.sync({
-        ...input, openThreads: snapshot, threadDirectoryPage,
+        ...input, openThreads: cached ? undefined : snapshot, threadDirectoryPage,
       }, signal).catch(async error => {
         if ((!active.extendedSync && !sentDirectoryPage) || !(error instanceof RunnerError) || error.code !== "runner_input_invalid") throw error;
+        if (cached) {
+          active.inventory = undefined;
+          active.liveReads = false;
+          return active.client.sync({ ...input, openThreads: snapshot }, signal);
+        }
         sentDirectoryPage = undefined;
         sentLegacy = true;
         return active.client.sync({ ...input, openThreads: await legacySnapshot() }, signal);
@@ -2973,7 +3050,12 @@ export class Runner {
       active.scope = scope;
       active.workspaces = workspaces;
       const targets = this.enabledTargets(projects, active.disabledTargetIds);
-      if (!sentLegacy || sentDirectoryPage) {
+      active.liveReads &&= result.acceptedAbilities;
+      if (!cached) {
+        active.inventory = active.liveReads && uploadKey === inventoryKeyFor()
+          ? { key: uploadKey, sentAt: Date.now(), threads: openThreads, activeBackgroundIds, runOptions } : undefined;
+      }
+      if (!cached && (!sentLegacy || sentDirectoryPage)) {
         const offered = [...(sentLegacy ? [] : openThreads), ...sentDirectoryPage?.threads ?? []];
         this.journal.rememberDirectoryPage(scope, offered.filter(thread => thread.targetId && targets.has(thread.targetId)));
       }
@@ -2984,28 +3066,52 @@ export class Runner {
         disabledTargetIds: active.disabledTargetIds, extendedSync: active.extendedSync, directoryRequest: active.directoryRequest,
       } satisfies SyncStatus);
       this.lastError = this.reportError = this.reportRefusal = undefined;
-      if (claimLimit === 0) return "idle";
+      const hasWork = Boolean(result.commands.length || result.invalidCommands.length || result.readRequests?.length);
+      if (hasWork) this.activeBurstUntil = Date.now() + 60_000;
+      if (claimLimit === 0 && !hasWork) return "idle";
+      if (result.readRequests?.length) await this.readBatch(active, result.readRequests, targets, base, connectionSignal);
       const refused = this.refuseLegacyReplays(scope, result.commands, targets);
       // Context has already leased these commands. A caller timing out during
       // the initial flush must not abandon them.
       try {
         await this.flush(active, scope, targets, signal);
       } catch (error) {
-        if (!result.commands.length || !callerSignal?.aborted || connectionSignal.aborted || error !== signal.reason) throw error;
+        if (!hasWork || !callerSignal?.aborted || connectionSignal.aborted || error !== signal.reason) throw error;
       }
       const advertised = new Set((sentLegacy ? snapshot.slice(0, legacyThreadLimit) : snapshot).map(thread => thread.externalThreadId));
       const dispatchedThreadIds: string[] = [];
+      for (const { reason, ...ids } of result.invalidCommands) {
+        connectionSignal.throwIfAborted();
+        try {
+          await active.client.report({ contractVersion: version, ...ids, status: "failed", summary: reason }, connectionSignal);
+        } catch (error) {
+          this.lastError = this.errorMessage(error, "BB could not report an invalid coding command.");
+        }
+      }
+      let dispatched = Boolean(result.readRequests?.length || result.invalidCommands.length);
       for (const command of result.commands) {
         if (refused.has(command)) continue;
         connectionSignal.throwIfAborted();
         const dispatchSignal = AbortSignal.any([connectionSignal, AbortSignal.timeout(dispatchCommandTimeout)]);
         try {
-          const dispatchedThreadId = await this.dispatch(command, { ...active, scope }, targets, advertised, base, dispatchSignal);
+          // The claiming response contains the current policy. Refresh it after
+          // any preceding command, which may have spent time executing in BB.
+          const currentProjects = await this.targets((await this.readConfig("require")).allowedRepos, dispatchSignal);
+          if (dispatched && active.extendedSync) {
+            await this.readSharingPolicy(active, this.workspaces(currentProjects), config, dispatchSignal);
+          }
+          connectionSignal.throwIfAborted();
+          if (active.scope !== scope) throw new RunnerError("The Context connection changed during dispatch.");
+          const enabled = this.enabledTargets(currentProjects.filter(p => targets.has(p.id)), active.disabledTargetIds);
+          dispatched = true;
+          const dispatchedThreadId = await this.dispatch(command, { ...active, scope }, enabled, advertised, base, dispatchSignal);
           if (dispatchedThreadId) dispatchedThreadIds.push(dispatchedThreadId);
         } catch (error) {
           this.lastError = this.errorMessage(error, "BB could not confirm delivery of a Context command. Check the thread in BB.");
         }
       }
+      if (active.scope !== scope) throw new RunnerError("The Context connection changed during dispatch.");
+      for (const id of active.disabledTargetIds ?? []) targets.delete(id);
       const inventoryKey = fingerprint(scope, [...targets.keys()].sort());
       if (!signal.aborted) {
         const onlyPullRequests = this.reconciledInventory === inventoryKey;
@@ -3023,7 +3129,9 @@ export class Runner {
       }
       const syncError = this.lastError ?? this.reportError;
       if (syncError) throw new RunnerError(syncError);
-      return result.commands.length || this.journal.hasRunning(scope) || this.pendingDoneThreads.size > 0 ? "active" : "idle";
+      const running = this.journal.hasRunning(scope);
+      if (running) this.activeBurstUntil = Date.now() + 60_000;
+      return hasWork || running || this.pendingDoneThreads.size > 0 ? "active" : "idle";
     } catch (error) {
       this.lastError = isTimeout(signal.reason) || isTimeout(error) ? "Sync timed out. Try syncing again."
         : this.errorMessage(error, "Context sync failed. Check that BB can reach Context.");
@@ -3039,7 +3147,7 @@ export class Runner {
       let interval: number;
       try {
         const state = await this.sync(lifetime);
-        interval = state === "active" ? 5_000 : 15_000;
+        interval = pollInterval(this.activeBurstUntil, state === "active");
         backoff = 5_000;
       } catch {
         interval = backoff = Math.min(backoff * 2, 120_000);

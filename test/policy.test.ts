@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { appendReplyGuidance, bounded, boundFullReport, boundSummary, CLOSING_CHECK_GUIDANCE, CLOSING_CHECK_PROMPT, fingerprint, idleProgress, isAutomatedContinuationInitiator, isObservingTaskStatus, OPENING_REPLY_GUIDANCE, openStatus, parsePrReference, projectTargets, repoAllowlist, resolvePullRequestState, threadUrl } from "../src/policy.ts";
+import { appendReplyGuidance, bounded, boundFullReport, boundSummary, CLOSING_CHECK_GUIDANCE, CLOSING_CHECK_PROMPT, fingerprint, idleProgress, isAutomatedContinuationInitiator, isObservingTaskStatus, OPENING_REPLY_GUIDANCE, pollInterval, redactSecrets, openStatus, parsePrReference, projectTargets, repoAllowlist, resolvePullRequestState, threadUrl } from "../src/policy.ts";
 import { FULL_REPORT_LIMIT, SUMMARY_LIMIT } from "../src/protocol.ts";
 
 test("observes running or idle tasks, pending input and opened pull requests", () => {
@@ -551,4 +551,21 @@ test("targets real BB projects, applies the repo allowlist and caps advertisemen
   const nested = { ...git, sources: [{ ...source, path: "/mnt/home/example/projects" }] };
   assert.deepEqual(projectTargets([nested], [], verified), [nested]);
   assert.equal(projectTargets(Array.from({ length: 101 }, (_, id) => ({ ...git, id: String(id) })), [], verified).length, 100);
+});
+
+test("active burst expires at 60 seconds and returns to the active or idle interval", () => {
+  const until = 60_000;
+  assert.equal(pollInterval(until, false, 0), 2_000);
+  assert.equal(pollInterval(until, true, 59_999), 2_000);
+  assert.equal(pollInterval(until, true, 60_000), 5_000);
+  assert.equal(pollInterval(until, false, 60_000), 15_000);
+});
+
+test("redacts credentials and multiline or unfinished PEM blocks before clipping", () => {
+  const text = 'ok\nBearer PRIVATE1\nAPI_KEY="PRIVATE2"\n{"password":"PRIVATE3"}\n' +
+    '-----BEGIN RSA PRIVATE KEY-----\nPRIVATE4\n-----END RSA PRIVATE KEY-----\n' +
+    'ghp_PRIVATE555555555\n-----BEGIN PRIVATE KEY-----\nPRIVATE6';
+  const safe = redactSecrets(text);
+  assert.match(safe, /^ok\nBearer \[redacted\]/);
+  assert.doesNotMatch(safe, /PRIVATE/);
 });

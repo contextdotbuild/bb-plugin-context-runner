@@ -30,6 +30,12 @@ const code = "mock-authorization-code";
 async function contextMock(t: TestContext) {
   const observed = {
     commands: [] as object[],
+    readRequests: [] as object[],
+    policyReads: [] as object[],
+    reads: [] as Array<{ requestId: string; ok: boolean; result?: Record<string, unknown>; errorCode?: string }>,
+    wave1: false,
+    rejectWave1: false,
+    clientVersion: "",
     registrations: [] as Record<string, unknown>[],
     grants: [] as URLSearchParams[],
     revoked: [] as URLSearchParams[],
@@ -130,6 +136,7 @@ async function contextMock(t: TestContext) {
       } else json(payload);
     };
     if (rpc.method === "initialize") {
+      observed.clientVersion = rpc.params.clientInfo.version;
       reply({ protocolVersion: "2025-11-25" });
     } else if (rpc.method === "notifications/initialized") {
       res.writeHead(202).end();
@@ -153,11 +160,16 @@ async function contextMock(t: TestContext) {
           $defs: { options: properties.runOptions },
         } }] });
       } else {
-        reply({ tools: [{ name: "coding_runner_sync", inputSchema: { properties } }] });
+        reply({ tools: [{ name: "coding_runner_sync", inputSchema: { properties } },
+          ...(observed.wave1 ? [{ name: "coding_runner_read_result" }] : [])] });
       }
     } else if (rpc.method === "tools/call" && rpc.params.name === "coding_runner_sync") {
-      const policyOnly = rpc.params.arguments.openThreads === undefined;
+      const policyOnly = rpc.params.arguments.openThreads === undefined && rpc.params.arguments.claimLimit === 0;
       (policyOnly ? observed.policyChecks : observed.syncs).push(rpc.params.arguments);
+      if (observed.rejectWave1 && (rpc.params.arguments.runnerVersion || rpc.params.arguments.abilities)) {
+        reply(fixture.refusals.invalid);
+        return;
+      }
       if (observed.toolError) {
         reply(observed.toolError);
         return;
@@ -186,12 +198,19 @@ async function contextMock(t: TestContext) {
         observed.stalled.resolve();
         return;
       }
-      const payload = { ...fixture.commands, commands: observed.commands.slice(0, claimLimit),
+      const payload = { ...fixture.commands, commands: observed.commands.slice(0, claimLimit), readRequests: claimLimit ? observed.readRequests : observed.policyReads.splice(0),
         disabledTargetIds: observed.disabledTargetIds, threadDirectoryRequest: observed.directoryRequest };
       reply(observed.fallback ? { content: [{ type: "text", text: JSON.stringify(payload) }] } : { structuredContent: payload });
+    } else if (rpc.method === "tools/call" && rpc.params.name === "coding_runner_read_result") {
+      observed.reads.push(rpc.params.arguments);
+      reply({ structuredContent: { contractVersion: 1, requestId: rpc.params.arguments.requestId } });
     } else if (rpc.method === "tools/call" && rpc.params.name === "coding_runner_report") {
       const input = rpc.params.arguments;
       observed.attempts.push(input);
+      if (observed.rejectWave1 && (input.turnId || input.pendingInteraction)) {
+        reply(fixture.refusals.invalid);
+        return;
+      }
       if (input.fullReport && observed.rejectFullReport === 413) {
         json({ error: "payload too large" }, 413);
         return;
@@ -219,7 +238,11 @@ async function contextMock(t: TestContext) {
       }
       if (observed.reportRefusal) {
         reply(observed.reportRefusal);
-        observed.reportRefusal = null;
+        // Validation of a required field also fails after optional report fields are stripped.
+        if (!input.pendingInteraction || !("structuredContent" in observed.reportRefusal) ||
+            (observed.reportRefusal.structuredContent as { code: string }).code !== "runner_input_invalid") {
+          observed.reportRefusal = null;
+        }
         return;
       }
       if (!reportInput.safeParse(input).success) {
@@ -451,7 +474,8 @@ test("headless dynamically registers a public client, binds PKCE to the runner, 
   assert.equal(grant.get("code"), code);
   assert.equal(grant.get("resource"), runnerUrl);
   await cli("sync-now");
-  assert.deepEqual(observed.syncs[0], fixture.sync);
+  assert.deepEqual(observed.syncs[0], { ...fixture.sync, ...fixture.v14.sync });
+  assert.equal(observed.clientVersion, "1.4.0");
   observed.acceptedAccess = refreshedAccess;
   observed.rotatedRefresh = rotatedRefresh;
   await cli("sync-now");
@@ -6665,4 +6689,349 @@ test("uses only the public BB plugin SDK", () => {
   const result = experimental_scanPublicSdkOnly(packageRoot, { allow: [/^react$/u] });
   assert.deepEqual(result.violations, []);
   assert.deepEqual(result.privateDependencies, []);
+});
+
+function question(threadId = "thr_new") {
+  return {
+    id: "iq", threadId, turnId: "turn-1", createdAt: 0, resolvedAt: null, statusReason: null,
+    resolution: null, status: "pending" as const, providerId: "provider", providerRequestId: "req", providerThreadId: "provider-thread",
+    payload: { kind: "user_question" as const, questions: [{
+      id: "branch", shortLabel: "Branch", prompt: "Which branch?", multiSelect: false, allowFreeText: true,
+      options: [{ label: "Main", description: "Default branch", value: "main-internal" }],
+    }] },
+  };
+}
+
+async function waveHost(t: TestContext) {
+  const { observed, fetcher } = await contextMock(t);
+  observed.wave1 = true;
+  observed.disabledTargetIds = [];
+  const host = fake(t, fetcher);
+  await connect(host);
+  return { ...host, observed };
+}
+
+test("Wave 1 negotiates a lightweight sync, refreshes inventory on changes and after one minute", async t => {
+  const { harness, cli, observed } = await waveHost(t);
+  const now = Date.now();
+  const clock = t.mock.method(Date, "now", () => now);
+  await cli("sync-now");
+  const first = observed.syncs.at(-1)!;
+  assert.deepEqual(first.abilities, ["live_read", "steer", "interactions"]);
+  assert.equal(first.runnerVersion, "1.4.0");
+  assert.ok(first.openThreads);
+  const lists = harness.inspection.sdk.callsTo("threads.list").length;
+  clock.mock.mockImplementation(() => now + 59_999);
+  await cli("sync-now");
+  assert.equal(observed.syncs.at(-1)?.openThreads, undefined);
+  assert.equal(harness.inspection.sdk.callsTo("threads.list").length, lists);
+  clock.mock.mockImplementation(() => now + 60_000);
+  await cli("sync-now");
+  assert.ok(observed.syncs.at(-1)?.openThreads);
+  await cli("config", "--allowed-repos", "proj_other");
+  await cli("sync-now");
+  assert.deepEqual(observed.syncs.at(-1)?.openThreads, []);
+});
+
+test("legacy servers receive full inventory and plain question fallback after input rejection", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  observed.disabledTargetIds = [];
+  observed.rejectWave1 = true;
+  const host = fake(t, fetcher);
+  await connect(host);
+  observed.commands = fixture.commands.commands;
+  await host.cli("sync-now");
+  assert.equal(observed.syncs.at(-1)?.runnerVersion, undefined);
+  assert.equal(observed.syncs.at(-1)?.abilities, undefined);
+  assert.ok(observed.syncs.at(-1)?.openThreads);
+  await host.harness.behavior.emitThreadEvent("interaction.pending", { thread: host.threads.get("thr_new")!, interaction: question() });
+  assert.deepEqual(observed.attempts.at(-2)?.pendingInteraction, fixture.v14.report.pendingInteraction);
+  assert.equal(observed.reports.at(-1)?.question, "Which branch?");
+  assert.equal(observed.reports.at(-1)?.pendingInteraction, undefined);
+  assert.equal(observed.reports.at(-1)?.turnId, undefined);
+});
+
+test("answers resolve live labels to BB values exactly once across replay and reload", async t => {
+  const { harness, cli, observed, threads, reload } = await waveHost(t);
+  const [answer] = fixture.v14.commands.commands;
+  observed.commands = [{ ...answer, outboxId: "future", kind: "unknown" }, ...fixture.commands.commands];
+  await cli("sync-now");
+  assert.equal(observed.reports.find(r => r.outboxId === "future")?.status, "failed");
+  const interaction = question();
+  await harness.behavior.emitThreadEvent("interaction.pending", { thread: threads.get("thr_new")!, interaction });
+  assert.deepEqual(observed.reports.at(-1)?.pendingInteraction, fixture.v14.report.pendingInteraction);
+  assert.equal(observed.reports.at(-1)?.turnId, "turn-1");
+  harness.sdk.stub("threads.interactions.list", async () => [interaction]);
+  harness.sdk.stub("threads.interactions.resolve", async () => ({ ...interaction, status: "resolved" }));
+  observed.commands = [answer, answer];
+  await cli("sync-now");
+  assert.deepEqual(harness.inspection.sdk.callsTo("threads.interactions.resolve"), [[{
+    threadId: "thr_new", interactionId: "iq", resolution: { kind: "user_answer", answers: { branch: { selected: ["main-internal"] } } },
+  }]]);
+  assert.equal(observed.reports.at(-1)?.status, "running");
+  assert.equal(observed.reports.at(-1)?.turnId, "turn-1");
+  const next = await reload();
+  await cli("sync-now");
+  assert.equal(next.inspection.sdk.callsTo("threads.interactions.resolve").length, 0);
+  assert.equal(next.inspection.sdk.callsTo("threads.send").length, 0);
+});
+
+test("stale answers preserve the live status, and only plan subjects allow approval decisions", async t => {
+  const { harness, cli, observed, threads } = await waveHost(t);
+  observed.commands = fixture.commands.commands;
+  await cli("sync-now");
+  const [answer] = fixture.v14.commands.commands;
+  let rows: object[] = [];
+  harness.sdk.stub("threads.interactions.list", async () => rows);
+  harness.sdk.stub("threads.interactions.resolve", async () => ({ status: "resolved" }));
+  const send = async (id: string, response = answer.interactionResponse) => {
+    observed.commands = [{ ...answer, outboxId: id, idempotencyKey: id, interactionResponse: response }];
+    await cli("sync-now");
+    return observed.reports.find(r => r.outboxId === id)!;
+  };
+  assert.equal((await send("missing")).status, "running");
+  rows = [{ ...question(), status: "resolved" }];
+  threads.set("thr_new", { ...threads.get("thr_new")!, status: "idle" });
+  assert.equal((await send("resolved")).status, "idle");
+  rows = [{ ...question(), turnId: "new" }];
+  const stale = await send("moved");
+  assert.equal(stale.status, "waiting_for_input");
+  assert.equal(stale.summary, "That question is no longer open in BB (it may have already been answered or superseded).");
+  for (const kind of ["command", "file_change", "permission_grant", "tool_use", "plugin"]) {
+    const payload = kind === "plugin" ? { kind, data: "private" } :
+      { kind: "approval", subject: { kind, command: "private" }, availableDecisions: ["allow_once", "deny"] };
+    rows = [{ ...question(), payload }];
+    const report = await send(kind, { kind: "plan_confirmation", decision: "approve" });
+    assert.equal(report.status, "failed");
+    assert.equal(report.summary, "This BB confirmation must be answered directly in BB.");
+  }
+  assert.equal(harness.inspection.sdk.callsTo("threads.interactions.resolve").length, 0);
+  rows = [{ ...question(), payload: { kind: "approval", subject: { kind: "plan", plan: "private" }, availableDecisions: ["allow_once", "deny"] } }];
+  await send("plan", { kind: "plan_confirmation", decision: "approve" });
+  assert.deepEqual(harness.inspection.sdk.callsTo("threads.interactions.resolve")[0][0], {
+    threadId: "thr_new", interactionId: "iq", resolution: { decision: "allow_once", grantedPermissions: null },
+  });
+  assert.doesNotMatch(JSON.stringify(observed.reports), /private/);
+});
+
+test("steer, auto and queue dispatch modes and turn-bound message and stop guards", async t => {
+  const { harness, cli, observed, acceptTurn } = await waveHost(t);
+  const [start] = fixture.commands.commands;
+  observed.commands = [start];
+  await cli("sync-now");
+  const command = (id: string, kind: string, delivery?: string, expectedTurnId?: string) => ({
+    ...start, kind, outboxId: id, idempotencyKey: id, externalThreadId: "thr_new", delivery, expectedTurnId,
+  });
+  observed.commands = ["steer", "auto", "queue"].map(mode => command(mode, "message", mode));
+  await cli("sync-now");
+  assert.deepEqual(harness.inspection.sdk.callsTo("threads.send").map(([input]) => (input as { mode: string }).mode),
+    ["steer-if-active", "auto", "queue-if-active"]);
+  acceptTurn("thr_new", "manual", "new-turn");
+  observed.commands = [command("late", "message", "steer", "earlier"), command("stop", "cancel", undefined, "earlier")];
+  await cli("sync-now");
+  assert.equal(harness.inspection.sdk.callsTo("threads.send").length, 3);
+  assert.equal(harness.inspection.sdk.callsTo("threads.stop").length, 0);
+  assert.equal(observed.reports.at(-1)?.turnId, "new-turn");
+  assert.equal(observed.reports.at(-1)?.status, "running");
+  assert.equal(observed.reports.at(-1)?.summary, "Skipped stop because the coding thread had already moved on to a newer turn.");
+  observed.commands = [command("current", "cancel", undefined, "new-turn")];
+  await cli("sync-now");
+  assert.equal(harness.inspection.sdk.callsTo("threads.stop").length, 1);
+});
+
+test("live search filters project, visibility, deleted and archived results and includes failures in inventory", async t => {
+  const { observed, harness, threads, cli } = await waveHost(t);
+  const source = threads.get("thr_existing")!;
+  const failed = { ...source, id: "thr_failed", title: "Failure " + firstAccess, status: "error" as const };
+  const archived = { ...source, id: "thr_archive", archivedAt: 1 };
+  const hidden = { ...source, id: "thr_hidden", visibility: "hidden" as const };
+  const disabled = { ...source, id: "thr_disabled", projectId: "proj_disabled" };
+  const deleted = { ...source, id: "thr_deleted", deletedAt: 1 };
+  for (const thread of [failed, archived, hidden, disabled, deleted]) threads.set(thread.id, thread);
+  const group = (...rows: typeof source[]) => ({ total: rows.length, results: rows.map(thread => ({
+    thread: { ...thread, hasPendingInteraction: false }, matches: [{ text: "Bearer SECRET " + "x".repeat(500) }],
+  })) });
+  harness.sdk.stub("threads.search", async () => ({ active: group(failed, hidden, disabled, deleted), archived: group(archived) }));
+  const [search] = fixture.v14.commands.readRequests;
+  observed.readRequests = [search, { ...search, requestId: "filtered", includeArchived: false, includeFailed: false },
+    { ...search, requestId: "empty", targetIds: [] }, { ...search, requestId: "list", query: "", limit: 1 }];
+  await cli("sync-now");
+  assert.equal(harness.inspection.sdk.callsTo("threads.search").length, 2);
+  const [hits, filtered, empty, list] = observed.reads.map(r => r.result!);
+  assert.deepEqual((hits.threads as Array<{ externalThreadId: string; status: string; archived: boolean }>)
+    .map(row => [row.externalThreadId, row.status, row.archived]), [["thr_failed", "failed", false], ["thr_archive", "running", true]]);
+  assert.doesNotMatch(JSON.stringify(observed.reads), /SECRET|mock-access|thr_hidden|thr_disabled|thr_deleted/);
+  assert.equal((hits.threads as { snippet: string }[])[0].snippet.length, 400);
+  assert.deepEqual(filtered.threads, []);
+  assert.deepEqual(empty.threads, []);
+  assert.equal(list.nextCursor, "1");
+  assert.ok((observed.syncs[0].openThreads as {status: string}[]).some(row => row.status === "failed"));
+});
+
+test("inspect maps every section, excludes raw approval payloads and confines terminals and diffs to the thread", async t => {
+  const { observed, harness, threads, texts, cli, acceptTurn } = await waveHost(t);
+  const threadId = "thr_existing";
+  const thread = { ...threads.get(threadId)!, environmentId: "env_only" };
+  threads.set(threadId, thread);
+  acceptTurn(threadId, "start", "turn-1");
+  const stub = harness.sdk.stub;
+  const source = question(threadId);
+  const approvals = ["command", "file_change", "tool_use", "permission_grant", "plan"].map(kind => ({
+    ...source, id: kind, payload: { kind: "approval", subject: { kind, command: "PRIVATE", plan: "PRIVATE" } },
+  }));
+  stub("threads.interactions.list", async () => [source, ...approvals, { ...source, id: "form", payload: { kind: "plugin", data: "PRIVATE" } }]);
+  stub("threads.conversationOutline", async () => ({ items: [{ role: "assistant", preview: "Bearer PRIVATE" }] }));
+  stub("threads.timeline", async () => ({
+    rows: [{ threadId, kind: "conversation", text: "Bearer PRIVATE", role: "user", sourceSeqStart: 2 },
+      { threadId, kind: "work", workKind: "approval", command: "PRIVATE" }],
+    timelinePage: { olderCursor: { anchorId: "older", anchorSeq: 2 } },
+  }));
+  stub("threads.queuedMessages.list", async () => [{ threadId, id: "q", createdAt: 2, waitingOn: { kind: "interaction" },
+    content: [{ type: "text", text: "next" }, { type: "text", visibility: "agent-only", text: "PRIVATE" }] }]);
+  threads.set("thr_child", { ...thread, id: "thr_child" });
+  threads.set("thr_hidden", { ...thread, id: "thr_hidden", visibility: "hidden" });
+  threads.set("thr_disabled", { ...thread, id: "thr_disabled", projectId: "disabled" });
+  stub("threads.experimental_listDescendants", async () => ({ threads: [{ threadId, descendantIds: ["thr_child", "thr_hidden", "thr_disabled"] }] }));
+  stub("environments.status", async () => ({ outcome: "available", workspace: { branch: { currentBranch: "topic" },
+    workingTree: { hasUncommittedChanges: true, state: "dirty_uncommitted", files: [{ status: "??" }] } } }));
+  stub("environments.diffFiles", async () => ({ outcome: "available", files: [{ path: "app.ts", changeKind: "modified", additions: 1, deletions: 1 }],
+    initialPatches: [{ path: "app.ts", patch: "+password=PRIVATE", truncated: false }] }));
+  stub("environments.diffFile", async () => ({ path: "app.ts", content: "PRIVATE", contentEncoding: "utf8" }));
+  stub("terminals.list", async () => ({ sessions: [{ id: "mine", title: "Build", threadId, status: "running" },
+    { id: "foreign", title: "PRIVATE", threadId: "thr_other" }] }));
+  stub("terminals.output", async () => ({ chunks: [{ dataBase64: Buffer.from("Build OK\nBearer PRIVATE").toString("base64") }], truncated: false }));
+  stub("threads.context", async () => ({ usage: { estimated: true, usedTokens: 42, modelContextWindow: 1024, snapshot: { providerSessionId: "PRIVATE" } } }));
+  texts.set(threadId, "output " + firstAccess);
+  const read = { requestId: "all", kind: "inspect", externalThreadId: threadId, targetId: project.id, terminalId: "mine", diffPath: "app.ts",
+    timelineCursor: "7:previous", sections: ["summary", "output", "outline", "timeline", "interactions", "queue", "descendants", "status", "diff", "terminals", "context"] };
+  observed.readRequests = [read, { ...read, requestId: "foreign", terminalId: "foreign", sections: ["terminals"] }];
+  await cli("sync-now");
+  const data = observed.reads[0].result!;
+  assert.ok(data);
+  assert.doesNotMatch(JSON.stringify(observed.reads), /PRIVATE|mock-access|thr_hidden|thr_disabled|main-internal/);
+  assert.deepEqual(data.output, { text: "output [redacted]", truncated: false });
+  assert.deepEqual(data.outline, [{ role: "assistant", summary: "Bearer [redacted]" }]);
+  assert.deepEqual(data.queue, [{ id: "q", text: "next", createdAt: 2, waitingOn: "interaction" }]);
+  assert.deepEqual(data.context, { usage: { estimated: true, usedTokens: 42, modelContextWindow: 1024 } });
+  assert.deepEqual(data.environmentStatus, { branch: "topic", dirty: true, untrackedCount: 1, summary: "dirty_uncommitted" });
+  assert.match(JSON.stringify(data.descendants), /thr_child/);
+  assert.match(JSON.stringify(data.diff), /password=\[redacted\]/);
+  assert.match(JSON.stringify(data.terminals), /Build OK/);
+  assert.match(JSON.stringify(data.timeline), /2:older/);
+  assert.deepEqual((data.interactions as object[])[0], fixture.v14.report.pendingInteraction);
+  for (const row of (data.interactions as typeof fixture.v14.report.pendingInteraction[]).slice(1)) {
+    assert.equal(row.answerableFromContext, row.interactionId === "plan");
+    if (!row.answerableFromContext) assert.equal(row.summary, "This coding thread requires direct confirmation in BB.");
+    else assert.equal(row.kind, "plan_confirmation");
+  }
+  const calls = harness.inspection.sdk.callsTo;
+  assert.equal(calls("terminals.output").length, 1);
+  for (const [arg] of calls("terminals.list")) assert.deepEqual((arg as { scope: unknown }).scope, { kind: "thread", threadId });
+  for (const method of ["environments.status", "environments.diffFiles", "environments.diffFile"] as const) {
+    assert.equal((calls(method)[0][0] as { environmentId: string }).environmentId, "env_only");
+  }
+  assert.equal((calls("threads.timeline")[0][0] as { beforeAnchorId: string }).beforeAnchorId, "previous");
+  texts.set(threadId, '𝄞"\n'.repeat(50000));
+  observed.readRequests = [{ ...read, requestId: "budget", maxBytes: 1024, sections: ["output"] }];
+  await cli("sync-now");
+  const small = observed.reads.at(-1)!.result!;
+  assert.ok(Buffer.byteLength(JSON.stringify(small)) <= 1024);
+  assert.equal(small.truncated, true);
+  assert.equal((small.output as { truncated: boolean }).truncated, true);
+});
+
+test("inspect denies non-visible, deleted, mismatched and unavailable targets without reading output", async t => {
+  const { observed, threads, cli, harness } = await waveHost(t);
+  const thread = threads.get("thr_existing")!;
+  threads.set("thr_hidden", { ...thread, id: "thr_hidden", visibility: "hidden" });
+  threads.set("thr_deleted", { ...thread, id: "thr_deleted", deletedAt: 123 });
+  threads.set("thr_other", { ...thread, id: "thr_other", projectId: "disabled" });
+  observed.readRequests = ["thr_hidden", "thr_deleted", "thr_other", "thr_missing", "thr_existing"].map(externalThreadId => ({
+    requestId: externalThreadId, kind: "inspect", externalThreadId, targetId: externalThreadId === "thr_existing" ? "wrong" : undefined,
+  }));
+  await cli("sync-now");
+  assert.deepEqual(observed.reads.map(r => r.ok), [false, false, false, false, false]);
+  assert.equal(harness.inspection.sdk.callsTo("threads.output").length, 0);
+});
+
+test("policy-only reads respect current disabled projects, and revoked commands never run mid-batch", async t => {
+  const { observed, harness, run } = await waveHost(t);
+  observed.policyReads = [{ requestId: "policy", kind: "search", query: "", targetIds: [project.id] }];
+  const [start] = fixture.commands.commands;
+  observed.commands = ["first", "second"].map(id => ({
+    ...start, kind: "message", externalThreadId: "thr_existing", outboxId: id, idempotencyKey: id,
+  }));
+  harness.sdk.stub("threads.send", async () => {
+    observed.disabledTargetIds = [project.id];
+    observed.policyReads = [{ requestId: "blocked", kind: "inspect", externalThreadId: "thr_existing" }];
+    return { ok: true, delivery: "sent" };
+  });
+  const result = await run("sync-now");
+  assert.match(result.stderr!, /outside the runner's current targets/);
+  assert.deepEqual(observed.reads.map(r => [r.requestId, r.ok]), [["policy", true], ["blocked", false]]);
+  assert.equal(harness.inspection.sdk.callsTo("threads.send").length, 1);
+  assert.equal(harness.inspection.sdk.callsTo("threads.output").length, 0);
+});
+
+test("reads use the default sections and never pass arbitrary host paths to diffFile", async t => {
+  const { harness, observed, threads, cli } = await waveHost(t);
+  const threadId = "thr_existing";
+  threads.set(threadId, { ...threads.get(threadId)!, environmentId: "env_thread" });
+  harness.sdk.stub("threads.interactions.list", async () => []);
+  harness.sdk.stub("environments.status", async () => ({ outcome: "not_applicable" }));
+  const paths = ["/outside", "../outside", "C:\\outside", "unchanged.ts"];
+  harness.sdk.stub("environments.diffFiles", async () => ({ outcome: "available", files: paths.slice(0, 3).map(path => ({ path })) }));
+  const base = { kind: "inspect", externalThreadId: threadId };
+  observed.readRequests = [{ ...base, requestId: "default" }, ...paths.map((diffPath, i) => ({
+    ...base, requestId: String(i), sections: ["diff"], diffPath,
+  }))];
+  await cli("sync-now");
+  assert.deepEqual(Object.keys(observed.reads[0].result!).sort(), ["environmentStatus", "interactions", "kind", "output", "queue", "thread"]);
+  assert.deepEqual(observed.reads.slice(1).map(r => r.ok), [false, false, false, false]);
+  assert.equal(harness.inspection.sdk.callsTo("environments.diffFile").length, 0);
+});
+
+test("BB turn becoming active after the spawn receipt reports its ID", async t => {
+  const { observed, harness, threads, cli, acceptTurn } = await waveHost(t);
+  observed.commands = fixture.commands.commands;
+  await cli("sync-now");
+  acceptTurn("thr_new", "start", "late-turn");
+  await harness.behavior.emitThreadEvent("thread.active", { thread: threads.get("thr_new")! });
+  assert.equal(observed.reports.at(-1)?.turnId, "late-turn");
+  assert.equal(observed.reports.at(-1)?.status, "running");
+});
+
+test("a stalled SDK read times out without dropping its sibling or leaking provider diagnostics", { timeout: 3000 }, async t => {
+  const { harness, observed, cli } = await waveHost(t);
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, "timeout", (ms: number) => timeout(ms === 8000 ? 100 : ms));
+  harness.sdk.stub("threads.output", () => new Promise(() => undefined));
+  const inspect = { kind: "inspect", externalThreadId: "thr_existing" };
+  observed.readRequests = [
+    { ...inspect, requestId: "stalled", sections: ["output"] },
+    { ...inspect, requestId: "sibling", sections: ["summary"] },
+  ];
+  await cli("sync-now");
+  assert.equal(observed.reads[0].errorCode, "read_timeout");
+  assert.equal(observed.reads[1].ok, true);
+});
+
+test("a competing BB resolution is stale and tampered answer labels are refused", async t => {
+  const { harness, observed, cli } = await waveHost(t);
+  observed.commands = fixture.commands.commands;
+  await cli("sync-now");
+  const [answer] = fixture.v14.commands.commands;
+  let pending = true;
+  harness.sdk.stub("threads.interactions.list", async () => pending ? [question()] : []);
+  harness.sdk.stub("threads.interactions.resolve", async () => {
+    pending = false;
+    throw new Error("private resolution details");
+  });
+  observed.commands = [{ ...answer, outboxId: "wrong", idempotencyKey: "wrong",
+    interactionResponse: { kind: "user_question", answers: [{ questionId: "branch", selectedLabels: ["missing"] }] } }, answer];
+  await cli("sync-now");
+  assert.equal(harness.inspection.sdk.callsTo("threads.interactions.resolve").length, 1);
+  assert.equal(observed.reports.find(r => r.outboxId === "wrong")?.status, "failed");
+  assert.match(String(observed.reports.at(-1)?.summary), /no longer open in BB/);
+  assert.doesNotMatch(JSON.stringify(observed.reports), /private resolution details/);
 });
