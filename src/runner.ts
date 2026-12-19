@@ -12,7 +12,7 @@ import {
   beginAuthorization, exchange, isTimeout, loadBrowserAttempt, loadConnection, loopbackCallback, matchesBrowserState, revoke, runnerEndpoint,
   RunnerError, type Authorization, type Connection, type Fetch,
 } from "./oauth.ts";
-import { appendReplyGuidance, bounded, boundFullReport, boundSummary, fingerprint, idleProgress, isAutomatedContinuationInitiator, isObservingTaskStatus, openStatus, pollInterval, redactSecrets, parsePrReference, projectTargets, repoAllowlist, resolvePullRequestState, threadUrl, type Progress, type Thread } from "./policy.ts";
+import { appendReplyGuidance, bounded, boundFullReport, boundSummary, fingerprint, idleProgress, isAutomatedContinuationInitiator, isObservingTaskStatus, openStatus, pollInterval, redactSecrets, parsePrReference, projectTargets, repoAllowlist, resolvePullRequestState, threadLinkBase, threadUrl, type Progress, type Thread } from "./policy.ts";
 import {
   CODING_AGENT_CONTRACT_VERSION as version, extendedThreadLimit, httpsUrl, LEGACY_SUMMARY_LIMIT, legacyThreadLimit,
   settings, type Settings, SUMMARY_LIMIT,
@@ -489,7 +489,7 @@ export class Runner {
 
   private async saveConfig(values: Config) {
     if (values.baseUrl && !httpsUrl.safeParse(values.baseUrl).success) {
-      throw new RunnerError("The public BB base URL must use HTTPS.");
+      throw new RunnerError("Use an HTTPS BB URL without a username or password.");
     }
     const stored = await this.bb.storage.kv.get<typeof configDefaults>("config");
     const previous = { ...configDefaults, ...stored };
@@ -538,6 +538,8 @@ export class Runner {
       const active = this.connection;
       const config = await this.readConfig();
       const { baseUrl, priorityChain } = config;
+      const linkBase = baseUrl || this.bb.server.experimental_appUrl;
+      const threadLinkBaseUrl = active && httpsUrl.safeParse(threadLinkBase(linkBase)?.href).data;
       const signal = this.stop.signal;
       const advertisedTargets = active?.workspaces ?? [];
       const trackedThreads: RunnerStatus["trackedThreads"] = [];
@@ -552,7 +554,7 @@ export class Runner {
           for (const row of tracked) {
             const thread = byId.get(row.threadId);
             if (!thread || thread.visibility !== "visible") continue;
-            const url = threadUrl(baseUrl || this.bb.server.experimental_appUrl, thread.id);
+            const url = threadUrl(linkBase, thread.id);
             trackedThreads.push({
               taskId: row.taskId, externalThreadId: thread.id, status: row.status,
               title: bounded(this.redact(thread.title ?? thread.titleFallback ?? ""), 256) || "Untitled thread",
@@ -565,6 +567,7 @@ export class Runner {
       }
       return {
         connected: Boolean(active), priorityChain,
+        ...(threadLinkBaseUrl && { threadLinkBaseUrl }),
         resolvedDefault: active ? (await this.getCatalog(config, signal)).resolvedDefault : {},
         runnerUrl: active?.credentials.runnerUrl ?? null,
         runnerName: active ? this.redact(active.reportedName ?? active.credentials.name) : null,

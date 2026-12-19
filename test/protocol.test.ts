@@ -30,6 +30,20 @@ test("wire v1 validates and round-trips Context sync and reports", () => {
   }
 });
 
+test("thread links in v1 sync and reports accept only credential-free HTTPS on a tailnet", () => {
+  for (const [base, accepted] of [
+    ["https://bb.team.ts.net", true],
+    ["http://bb.team.ts.net", false],
+    ["https://name@bb.team.ts.net", false],
+    ["https://name:pass@bb.team.ts.net", false],
+  ] as const) {
+    const url = base + "/?thread=thr_existing";
+    const openThreads = [{ ...fixture.sync.openThreads[0], url }];
+    assert.equal(syncInput.safeParse({ ...fixture.sync, openThreads }).success, accepted);
+    assert.equal(reportInput.safeParse({ ...fixture.report, externalThreadUrl: url }).success, accepted);
+  }
+});
+
 test("run options with base branches round-trip only on start commands and are bounded on sync", () => {
   const options = { providerId: "custom-provider", model: "vendor/model@v1", reasoningLevel: "xhigh", baseBranch: "release/v1.2" };
   const start = fixture.commands.commands[0];
