@@ -3,6 +3,7 @@ import { z } from "zod";
 import { cliCommand, defineCli, experimental_PluginRpcRefusal, PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { RunnerError, type Fetch } from "./src/oauth.ts";
 import { Runner } from "./src/runner.ts";
+import { priorityChain } from "./src/protocol.ts";
 import { rpcContract } from "./src/rpc.ts";
 
 export { rpcContract } from "./src/rpc.ts";
@@ -31,6 +32,11 @@ export function register(bb: BbPluginApi, fetcher: Fetch) {
         }
         throw error;
       }
+    },
+    async updateConfig(input) {
+      await runner.updateConfig(input);
+      bb.rpc.experimental_invalidateAll();
+      return runner.uiStatus();
     },
     async syncNow() {
       await runner.syncNow();
@@ -158,11 +164,20 @@ export function register(bb: BbPluginApi, fetcher: Fetch) {
           provider: stringOption("Default BB provider ID."),
           model: stringOption("Default model ID."),
           "reasoning-level": stringOption("Default reasoning level."),
+          "priority-chain": stringOption("Ordered model rules as a JSON array, or clear."),
+          "service-tier": stringOption("Default service tier."),
           "base-url": stringOption("Public HTTPS base URL for BB thread links."),
           "allowed-repos": stringOption("Comma-separated BB project IDs or exact Git remotes. Empty allows all eligible BB projects."),
         },
         run: ({ options }) => cli(async () => {
+          const chain = options["priority-chain"];
+          let rules;
+          if (chain !== undefined) {
+            try { rules = priorityChain.parse(chain === "clear" ? [] : JSON.parse(chain)); }
+            catch { throw new RunnerError("Use a JSON array of up to 16 provider and model family rules, or clear."); }
+          }
           const candidates = {
+            priorityChain: rules, serviceTier: options["service-tier"],
             provider: options.provider,
             model: options.model,
             reasoningLevel: options["reasoning-level"],

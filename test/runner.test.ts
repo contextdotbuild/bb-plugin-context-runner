@@ -27,6 +27,12 @@ const refreshValue = "mock-refresh-credential";
 const rotatedRefresh = "mock-rotated-refresh-credential";
 const code = "mock-authorization-code";
 
+function assertStart(report: Record<string, unknown>) {
+  const { turnStartedAt, ...fields } = report;
+  if (turnStartedAt !== undefined) assert.ok(Number.isSafeInteger(turnStartedAt));
+  assert.deepEqual(fields, fixture.report);
+}
+
 async function contextMock(t: TestContext) {
   const observed = {
     commands: [] as object[],
@@ -474,8 +480,8 @@ test("headless dynamically registers a public client, binds PKCE to the runner, 
   assert.equal(grant.get("code"), code);
   assert.equal(grant.get("resource"), runnerUrl);
   await cli("sync-now");
-  assert.deepEqual(observed.syncs[0], { ...fixture.sync, ...fixture.v14.sync });
-  assert.equal(observed.clientVersion, "1.4.2");
+  assert.deepEqual(observed.syncs[0], { ...fixture.sync, runnerVersion: "1.5.0", abilities: ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"] });
+  assert.equal(observed.clientVersion, "1.5.0");
   observed.acceptedAccess = refreshedAccess;
   observed.rotatedRefresh = rotatedRefresh;
   await cli("sync-now");
@@ -596,7 +602,7 @@ test("browser callback binds its code to state and PKCE and syncs All without cl
   assert.deepEqual(await rpc("status", {}), {
     connected: false, runnerUrl: null, runnerName: null, authorizationPending: true,
     lastSync: null, lastError: null, defaultOrigin: "https://example.getbb.app",
-    advertisedTargets: [], trackedThreads: [],
+    advertisedTargets: [], trackedThreads: [], priorityChain: [], resolvedDefault: {},
   });
   assert.equal((await finish(code)).status, 400); // The CLI paste endpoint cannot consume a browser attempt.
   const input = browserCallback({ code, state: callbackState(auth) });
@@ -649,7 +655,7 @@ test("browser callback binds its code to state and PKCE and syncs All without cl
   assert.deepEqual(await rpc("disconnect", {}), {
     connected: false, runnerUrl: null, runnerName: null, authorizationPending: false,
     lastSync: null, lastError: null, defaultOrigin: "https://example.getbb.app",
-    advertisedTargets: [], trackedThreads: [],
+    advertisedTargets: [], trackedThreads: [], priorityChain: [], resolvedDefault: {},
   });
   assert.equal(observed.revoked[0].get("token"), refreshValue);
   assert.deepEqual(harness.inspection.experimental_rpcInvalidations, [null, null, null, null, null, null]);
@@ -694,7 +700,8 @@ test("a caller timing out during the checkout check does not abandon a leased st
   const result = await host.harness.behavior.runCli(["sync-now"], { signal: caller.signal });
   assert.equal(result.exitCode, 0, result.stderr);
   assert.equal(host.fixtureState.spawnCount, 1);
-  assert.deepEqual(observed.reports, [fixture.report]);
+  assert.equal(observed.reports.length, 1);
+  assertStart(observed.reports[0]);
 });
 
 test("browser authorization survives a plugin reload and can only finish once", async t => {
@@ -863,14 +870,14 @@ test("CLI config keeps its JSON shape, persists overrides across reload, and rej
   const { fetcher } = await contextMock(t);
   const host = fake(t, fetcher);
   assert.deepEqual(JSON.parse(await host.cli("config")), {
-    provider: "", model: "", reasoningLevel: "", baseUrl: "", allowedRepos: "",
+    provider: "", model: "", reasoningLevel: "", serviceTier: "", priorityChain: [], baseUrl: "", allowedRepos: "",
   });
   await host.cli("config", "--base-url", "https://runner.getbb.app", "--allowed-repos", project.id);
   await host.cli("config", "--provider", "codex", "--model", "test-model", "--reasoning-level", "high");
   assert.notEqual((await host.run("config", "--base-url", "http://runner.getbb.app")).exitCode, 0);
   await host.reload();
   assert.deepEqual(JSON.parse(await host.cli("config")), {
-    provider: "codex", model: "test-model", reasoningLevel: "high",
+    provider: "codex", model: "test-model", reasoningLevel: "high", serviceTier: "", priorityChain: [],
     baseUrl: "https://runner.getbb.app", allowedRepos: project.id,
   });
 });
@@ -915,7 +922,7 @@ test("browser callback handles missing, wrong and cancelled attempts without ref
   assert.deepEqual(await rpc("status", {}), {
     connected: false, runnerUrl: null, runnerName: null, authorizationPending: false,
     lastSync: null, lastError: "Connection cancelled in Context.", defaultOrigin: "https://example.getbb.app",
-    advertisedTargets: [], trackedThreads: [],
+    advertisedTargets: [], trackedThreads: [], priorityChain: [], resolvedDefault: {},
   });
   assert.match((await get({ code, state }))!, /Start a Context connection/);
   assert.equal(observed.grants.length, 0);
@@ -1070,15 +1077,17 @@ test("advertises bounded reasoning and models from the public SDK and applies ev
   const { runOptions } = observed.syncs.at(-1)!;
   assert.deepEqual(runOptions, {
     supportsModel: true, supportsProviderId: true, supportsReasoningLevel: true, supportsBaseBranch: true,
+    supportsPlan: true, supportsFork: true, supportsWorkspaceMode: true, supportsServiceTier: true,
+    hosts: [], priorityChain: [], resolvedDefault: { providerId: "default-provider", model: "default-model", reasoningLevel: "low" },
     models: [
       { id: "default-model", providerId: "default-provider", defaultReasoningLevel: "low", reasoningLevels: ["low"] },
-      { id: "acme/model-v1", providerId: "acp-custom", name: "Acme model", reasoningLevels: ["high", "xhigh"], defaultReasoningLevel: "high" },
+      { id: "acme/model-v1", providerId: "acp-custom", name: "Acme model", reasoningLevels: ["high", "xhigh", "max"], defaultReasoningLevel: "high" },
     ],
   });
   assert.deepEqual(observed.policyChecks.at(-1)?.runOptions, runOptions);
   const queriedProviders = harness.inspection.sdk.callsTo("providers.models").map(([query]) =>
     (query as { providerId: string }).providerId);
-  assert.deepEqual(queriedProviders, ["default-provider", "acp-custom"]);
+  assert.deepEqual([...new Set(queriedProviders)], ["default-provider", "acp-custom"]);
   const [[spawn]] = harness.inspection.sdk.callsTo("threads.spawn") as [Parameters<Sdk["threads"]["spawn"]>];
   assert.equal(spawn.providerId, options.providerId);
   assert.equal(spawn.model, options.model);
@@ -1131,7 +1140,9 @@ test("advertises capability flags when the public catalog is unavailable, and om
   observed.supportsRunOptions = true;
   host.harness.sdk.stub("providers.list", async () => { throw new Error("synthetic catalog failure"); });
   await host.cli("sync-now");
-  assert.deepEqual(observed.syncs.at(-1)?.runOptions, { supportsModel: true, supportsProviderId: true, supportsReasoningLevel: true, supportsBaseBranch: true });
+  assert.deepEqual(observed.syncs.at(-1)?.runOptions, { supportsModel: true, supportsProviderId: true, supportsReasoningLevel: true, supportsBaseBranch: true,
+    supportsFork: true, supportsPlan: true, supportsServiceTier: true, supportsWorkspaceMode: true, priorityChain: [], hosts: [],
+    resolvedDefault: {} });
   assert.equal(host.harness.inspection.sdk.callsTo("providers.list").length, 1);
 });
 
@@ -1145,7 +1156,7 @@ test("a malformed option is refused without abandoning other leased commands", a
   observed.commands = [
     { ...start, options: { baseBranch: "-main" } },
     { ...start, kind: "message", externalThreadId: "thr_existing", outboxId: "bad-message",
-      idempotencyKey: "bad-message", options: { model: "model" } },
+      idempotencyKey: "bad-message", options: { model: "bad model" } },
     { ...start, outboxId: "valid-start", idempotencyKey: "valid-start" },
   ];
   await host.cli("sync-now");
@@ -1155,11 +1166,11 @@ test("a malformed option is refused without abandoning other leased commands", a
   const followUpRefusal = observed.reports.find(report => report.outboxId === "bad-message");
   assert.equal(followUpRefusal?.externalThreadId, "thr_existing");
   assert.equal(followUpRefusal?.status, "failed");
-  assert.match(String(followUpRefusal?.summary), /Run options apply only to coding starts/);
+  assert.match(String(followUpRefusal?.summary), /invalid options for this thread command/);
   const existingThread = host.threads.get("thr_existing")!;
   host.threads.set(existingThread.id, { ...existingThread, archivedAt: Date.now() });
   observed.commands = [{ ...start, kind: "message", externalThreadId: "thr_existing",
-    outboxId: "bad-message-replay", idempotencyKey: "bad-message", options: { model: "model" } }];
+    outboxId: "bad-message-replay", idempotencyKey: "bad-message", options: { model: "bad model" } }];
   await host.cli("sync-now");
   assert.equal(observed.reports.find(report => report.outboxId === "bad-message-replay")?.status, "failed");
   const refused = observed.reports.find(report => report.outboxId === start.outboxId);
@@ -1175,7 +1186,9 @@ test("a known unavailable configured provider is excluded from advertised models
   observed.supportsRunOptions = true;
   await connect(host);
   await host.cli("sync-now");
-  assert.deepEqual(observed.syncs.at(-1)?.runOptions, { supportsModel: true, supportsProviderId: true, supportsReasoningLevel: true, supportsBaseBranch: true });
+  assert.deepEqual(observed.syncs.at(-1)?.runOptions, { supportsModel: true, supportsProviderId: true, supportsReasoningLevel: true, supportsBaseBranch: true,
+    supportsFork: true, supportsPlan: true, supportsServiceTier: true, supportsWorkspaceMode: true, priorityChain: [], hosts: [],
+    resolvedDefault: { providerId: "offline", model: "offline-model" } });
   assert.equal(host.harness.inspection.sdk.callsTo("providers.models").length, 0);
 });
 
@@ -1257,7 +1270,7 @@ test("claims start, deduplicates both IDs, delivers follow-up, and reports threa
   observed.sse = true;
   observed.fallback = true;
   await cli("sync-now");
-  assert.deepEqual(observed.reports[0], fixture.report);
+  assertStart(observed.reports[0]);
   const spawn = harness.inspection.sdk.callsTo("threads.spawn")[0][0] as Parameters<Sdk["threads"]["spawn"]>[0];
   assert.deepEqual(spawn.environment, { type: "host", hostId: "host_test", workspace: { type: "managed-worktree", baseBranch: { kind: "default" } } });
   assert.equal("permissionMode" in spawn, false);
@@ -1665,7 +1678,7 @@ test("recovers a committed thread after SDK response loss, and retries identical
   assert.ok(JSON.parse(await cli("status")).lastSync);
   await cli("sync-now");
   assert.equal(fixtureState.spawnCount, 1);
-  assert.deepEqual(observed.reports[0], fixture.report);
+  assertStart(observed.reports[0]);
   const thread = { ...threads.get("thr_new")!, status: "idle" as const, archivedAt: 1796150000001 };
   threads.set(thread.id, thread);
   texts.set(thread.id, "Updated the parser.");
@@ -2051,7 +2064,7 @@ test("restores an outstanding start acknowledgement after project sharing resume
   await cli("config", "--allowed-repos", "proj_test");
   observed.commands = fixture.commands.commands;
   await cli("sync-now");
-  assert.deepEqual(observed.reports[0], fixture.report);
+  assertStart(observed.reports[0]);
   assert.equal(fixtureState.spawnCount, 1);
 });
 
@@ -2101,7 +2114,7 @@ test("retries a start whose preflight failed before submitting a spawn to BB", a
   ready = true;
   await cli("sync-now");
   assert.equal(fixtureState.spawnCount, 1);
-  assert.deepEqual(observed.reports[0], fixture.report);
+  assertStart(observed.reports[0]);
 });
 
 test("uses the admitted thread ID if a lost spawn reply is followed by deletion", async t => {
@@ -2182,7 +2195,7 @@ test("admission rejects a delayed first spawn once a retry claims the command", 
   assert.equal((await run("sync-now")).exitCode, 1);
   await cli("sync-now");
   assert.equal(attempts, 2);
-  assert.deepEqual(observed.reports[0], fixture.report);
+  assertStart(observed.reports[0]);
 });
 
 test("keeps an actionable permanent report refusal through later successful reports in the same sync", async t => {
@@ -2286,7 +2299,7 @@ test("runs the Context brief after reloading with only an unadmitted BB row", as
   ]);
   assert.ok(threads.get(pending.id)?.archivedAt);
   assert.equal(restarted.inspection.sdk.callsTo("threads.spawn").length, 1);
-  assert.deepEqual(observed.reports[0], fixture.report);
+  assertStart(observed.reports[0]);
 });
 
 test("acknowledges a replay of a delivered follow-up without reading BB's event history", async t => {
@@ -2582,7 +2595,7 @@ test("allows strict v1 to retry a refused start and retains the original grant",
   assert.equal(observed.reports.length, 0);
   fixtureState.providerUnavailable = false;
   await cli("sync-now");
-  assert.deepEqual(observed.reports[0], fixture.report);
+  assertStart(observed.reports[0]);
   assert.equal(observed.grants.length, 1);
 });
 
@@ -6719,8 +6732,8 @@ test("Wave 1 negotiates a lightweight sync, refreshes inventory on changes and a
   const clock = t.mock.method(Date, "now", () => now);
   await cli("sync-now");
   const first = observed.syncs.at(-1)!;
-  assert.deepEqual(first.abilities, ["live_read", "steer", "interactions"]);
-  assert.equal(first.runnerVersion, "1.4.2");
+  assert.deepEqual(first.abilities, ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"]);
+  assert.equal(first.runnerVersion, "1.5.0");
   assert.ok(first.openThreads);
   const lists = harness.inspection.sdk.callsTo("threads.list").length;
   clock.mock.mockImplementation(() => now + 59_999);
@@ -7351,4 +7364,388 @@ test("live search beyond the 200-thread inventory admits only returned threads f
   observed.commands = [{ ...answer, externalThreadId: ids[3] }];
   assert.match((await run("sync-now")).stderr!, /outside this task's scope/);
   assert.equal(next.inspection.sdk.callsTo("threads.interactions.resolve").length, 1);
+});
+
+const waveStart = fixture.commands.commands[0];
+const operation = (kind: string, key: string, params: object = {}) => ({
+  ...waveStart, kind, outboxId: key, idempotencyKey: key, ...params,
+});
+
+test("Wave 2 catalogs 100 models, session controls and enrolled hosts and resolves fresh defaults on each poll", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  observed.wave1 = observed.supportsRunOptions = true;
+  observed.disabledTargetIds = [];
+  const host = fake(t, fetcher);
+  let available = true;
+  const { sdk, inspection } = host.harness;
+  sdk.stub("providers.list", () => [
+    { id: "disabled", available: true, enabled: false }, { id: "codex", available, family: "openai" },
+    { id: "agent", available: true, family: "anthropic" },
+  ]);
+  sdk.stub("hosts.list", () => Array.from({ length: 35 }, (_, i) => ({
+    id: "host_" + i, name: "Host " + i, status: i ? "disconnected" : "connected",
+  })));
+  sdk.stub("providers.models", ({ providerId }: { providerId: string }) => ({
+    models: Array.from({ length: providerId === "agent" ? 1 : 104 }, (_, i) => ({
+      model: providerId === "agent" ? "opus-1" : "astra-" + i, displayName: "Model " + i,
+      supportedReasoningEfforts: ["max", "custom:1", "bad level", "max"].map(reasoningEffort => ({ reasoningEffort })),
+      defaultReasoningEffort: "custom:1", supportedServiceTiers: [{ id: "default" }, { id: "fast" }],
+      defaultServiceTier: "default", sessionOptions: [
+        { id: "thinking", type: "boolean", label: "Think" },
+        { id: "scope", type: "select", label: "Scope", values: [{ id: "short" }, { id: "full" }] },
+      ],
+    })),
+  }));
+  const chain = [{ providerFamily: "OpenAI", modelFamily: "ASTRA", reasoningLevel: "max", serviceTier: "fast" },
+    { providerFamily: "Claude", modelFamily: "opus", reasoningLevel: "extra", serviceTier: "invalid" }];
+  await host.cli("config", "--priority-chain", JSON.stringify(chain), "--service-tier", "fast");
+  await connect(host);
+  observed.commands = [waveStart];
+  await host.cli("sync-now");
+  const options = observed.syncs.at(-1)!.runOptions as import("../src/protocol.ts").RunOptions;
+  assert.equal(options.models?.length, 100);
+  assert.equal(options.hosts?.length, 32);
+  assert.deepEqual(options.hosts?.[0], { id: "host_0", name: "Host 0", online: true });
+  assert.equal(options.hosts?.[1].online, false);
+  assert.deepEqual(options.models?.[9].reasoningLevels, ["max", "custom:1"]);
+  assert.deepEqual(options.models?.[9].serviceTiers, ["default", "fast"]);
+  assert.deepEqual(options.models?.[9].sessionOptions, [
+    { id: "thinking", label: "Think", kind: "boolean" }, { id: "scope", label: "Scope", kind: "select", values: ["short", "full"] },
+  ]);
+  assert.deepEqual(options.priorityChain, chain);
+  const resolved = { providerId: "codex", model: "astra-103", reasoningLevel: "max", serviceTier: "fast" };
+  assert.deepEqual(options.resolvedDefault, resolved);
+  const spawn = inspection.sdk.callsTo("threads.spawn")[0][0] as Record<string, unknown>;
+  for (const [key, value] of Object.entries(resolved)) assert.equal(spawn[key], value);
+  assert.ok(Number.isSafeInteger(observed.reports[0].turnStartedAt));
+  available = false;
+  observed.commands = [];
+  await host.cli("sync-now");
+  assert.deepEqual((observed.syncs.at(-1)!.runOptions as typeof options).resolvedDefault,
+    { providerId: "agent", model: "opus-1", reasoningLevel: "custom:1", serviceTier: "default" });
+  assert.ok(!inspection.sdk.callsTo("providers.models").some(([arg]) => (arg as { providerId: string }).providerId === "disabled"));
+});
+
+test("Wave 2 owner config and connection-level settings persist, acknowledge, refresh and deduplicate", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  observed.wave1 = observed.supportsRunOptions = true;
+  observed.disabledTargetIds = [];
+  const host = fake(t, fetcher);
+  await connect(host);
+  const chain = [{ providerFamily: "gemini", modelFamily: "neon" }];
+  const rpc = host.harness.behavior.callRpc;
+  const status = await rpc("updateConfig", { priorityChain: chain, provider: "static", model: "base", serviceTier: "fast" }) as RunnerStatus;
+  assert.deepEqual(status.priorityChain, chain);
+  assert.deepEqual(status.resolvedDefault, { providerId: "static", model: "base", serviceTier: "fast" });
+  await assert.rejects(rpc("updateConfig", { allowedRepos: "" }));
+  assert.notEqual((await host.run("config", "--priority-chain", "invalid")).exitCode, 0);
+  assert.notEqual((await host.run("config", "--priority-chain", JSON.stringify(Array(17).fill(chain[0])))).exitCode, 0);
+  assert.deepEqual(JSON.parse(await host.cli("config", "--priority-chain", "clear")).priorityChain, []);
+  const settings = { priorityChain: chain, model: "next", reasoningLevel: "max", serviceTier: null };
+  observed.commands = [operation("update_settings", "settings", { taskId: undefined, targetName: undefined, targetId: undefined, settings })];
+  await host.cli("sync-now");
+  assert.equal(observed.reports[0]?.outboxId, "settings");
+  assert.equal(observed.reports[0]?.status, "done");
+  assert.equal(observed.reports[0]?.externalThreadId, undefined);
+  const refresh = observed.syncs.at(-1)!;
+  assert.equal(refresh.claimLimit, 0);
+  assert.equal(refresh.waitMs, undefined);
+  assert.deepEqual((refresh.runOptions as RunnerStatus).resolvedDefault, { providerId: "static", model: "next", reasoningLevel: "max" });
+  await host.reload();
+  assert.deepEqual(JSON.parse(await host.cli("config")).priorityChain, chain);
+  await host.cli("config", "--model", "newer");
+  await host.cli("sync-now");
+  assert.equal(JSON.parse(await host.cli("config")).model, "newer");
+  assert.equal(observed.reports.length, 1);
+});
+
+test("Wave 2 controls guard archive, preserve command identity and apply all lifecycle and queue actions", async t => {
+  const { harness, observed, threads, cli, acceptTurn } = await waveHost(t);
+  const { sdk, inspection } = harness;
+  const threadId = "thr_existing";
+  const thread = { ...threads.get(threadId)!, status: "idle" as const };
+  threads.set(threadId, thread);
+  const run = async (action: string, controlParams?: object, key = action) => {
+    observed.commands = [operation("control", key, { externalThreadId: threadId, action, controlParams })];
+    await cli("sync-now");
+    const report = observed.reports.find(r => r.outboxId === key)!;
+    assert.ok(report, key);
+    return report;
+  };
+  let count = 2;
+  sdk.stub("threads.childSummary", () => ({ nonDeletedChildCount: count, unarchivedDescendantCount: count }));
+  sdk.stub("threads.archive", () => { threads.set(threadId, { ...thread, archivedAt: 1 }); return { ok: true }; });
+  sdk.stub("threads.unarchive", () => { threads.set(threadId, thread); return { ok: true }; });
+  assert.match(String((await run("archive", {}, "guard")).summary), /2 active child/);
+  assert.equal(inspection.sdk.callsTo("threads.archive").length, 0);
+  const archived = await run("archive", { cascadeChildren: true });
+  assert.equal(archived.status, "idle");
+  assert.equal(archived.archived, true);
+  assert.equal((await run("unarchive")).archived, false);
+  count = 0;
+  assert.equal((await run("archive", {}, "clean")).archived, true);
+  await run("unarchive", {}, "again");
+  assert.ok(!observed.reports.some(r => r.status === "done"));
+  for (const [action, method] of [["compact", "compact"], ["clear_context", "clearContext"],
+    ["cancel_plan", "cancelPlan"], ["restore_environment", "restoreEnvironment"]] as const) {
+    sdk.stub(`threads.${method}`, () => ({ ok: true }));
+    assert.equal((await run(action)).status, "idle");
+    await run(action);
+    assert.equal(inspection.sdk.callsTo(`threads.${method}`).length, 1);
+  }
+  for (const method of ["update", "pin", "unpin"] as const) sdk.stub(`threads.${method}`, () => ({ ok: true }));
+  const update = { title: "New name", model: "new", reasoningLevel: "max", serviceTier: "fast" };
+  await run("update", { ...update, pinned: true });
+  await run("update", { pinned: false }, "unpin");
+  assert.deepEqual(JSON.parse(JSON.stringify(inspection.sdk.callsTo("threads.update")[0][0])), { threadId, ...update });
+  assert.equal(inspection.sdk.callsTo("threads.pin").length, 1);
+  assert.equal(inspection.sdk.callsTo("threads.unpin").length, 1);
+  const queuedMessageId = "queued";
+  const queued = makeQueueEntry({ id: queuedMessageId, threadId, editable: true, updatedAt: 123 });
+  sdk.stub("threads.queuedMessages.list", () => [queued]);
+  sdk.stub("threads.queuedMessages.update", () => ({ ...queued, sendAt: null }));
+  sdk.stub("threads.queuedMessages.delete", () => ({ ok: true }));
+  sdk.stub("threads.queuedMessages.send", () => ({ ok: true }));
+  await run("queue_edit", { queuedMessageId, newText: "Changed", sendAt: null });
+  assert.deepEqual(inspection.sdk.callsTo("threads.queuedMessages.update")[0][0], {
+    threadId, queuedMessageId, input: [{ type: "text", text: "Changed", mentions: [] }], expectedUpdatedAt: 123, sendAt: null,
+  });
+  await run("queue_delete", { queuedMessageId });
+  await run("queue_send_now", { queuedMessageId });
+  assert.deepEqual(inspection.sdk.callsTo("threads.queuedMessages.delete")[0][0], { threadId, queuedMessageId });
+  assert.deepEqual(inspection.sdk.callsTo("threads.queuedMessages.send")[0][0], { threadId, queuedMessageId, mode: "auto" });
+  sdk.stub("threads.retry", () => { acceptTurn(threadId, "req", "retry-turn"); return { delivery: "sent", turnRequestId: "req" }; });
+  const retry = await run("retry");
+  assert.equal(retry.status, "running");
+  assert.equal(retry.turnId, "retry-turn");
+  assert.ok(Number.isSafeInteger(retry.turnStartedAt));
+  sdk.stub("threads.retry", () => ({ delivery: "queued", turnRequestId: "next" }));
+  assert.equal((await run("retry", { sendAt: Date.now() + 60_000 }, "later")).status, "queued");
+});
+
+test("Wave 2 start selects an exact host, checkout, plan command, session options and execution tuple", async t => {
+  const { observed, harness, cli, threads } = await waveHost(t);
+  const { sdk, inspection } = harness;
+  const execution = { providerId: "codex", model: "astra", reasoningLevel: "max", serviceTier: "fast" };
+  const sessionOptions = { style: "short", thinking: true };
+  const options = { ...execution, plan: true, sessionOptions, hostId: "host_test", workspaceMode: "checkout" };
+  observed.commands = [{ ...waveStart, options }];
+  await cli("sync-now");
+  const spawn = inspection.sdk.callsTo("threads.spawn")[0][0] as Parameters<Sdk["threads"]["spawn"]>[0];
+  assert.deepEqual(spawn.environment, { type: "host", hostId: "host_test", workspace: { type: "unmanaged", path: "/code/repo" } });
+  assert.deepEqual(spawn.sessionOptions, sessionOptions);
+  for (const [key, value] of Object.entries(execution)) assert.equal(spawn[key as keyof typeof execution], value);
+  const first = spawn.input?.[0];
+  assert.ok(first?.type === "text" && first.text.startsWith("/plan "));
+  assert.equal(first.mentions[0].resource.kind, "command");
+  sdk.stub("threads.update", () => ({ ok: true }));
+  const thread = { ...threads.get("thr_new")!, status: "idle" as const, providerId: "codex" };
+  threads.set(thread.id, thread);
+  for (const params of [{ compactFirst: true }, { sendAt: Date.now() + 60_000 }]) {
+    observed.commands = [operation("message", Object.keys(params)[0], { externalThreadId: thread.id, options: execution, ...params })];
+    await cli("sync-now");
+    assert.deepEqual(inspection.sdk.callsTo("threads.update").at(-1)?.[0], { threadId: thread.id, ...execution });
+    const sent = inspection.sdk.callsTo("threads.send").at(-1)?.[0] as Record<string, unknown>;
+    for (const [key, value] of Object.entries({ ...params, model: "astra", reasoningLevel: "max", serviceTier: "fast" })) {
+      assert.equal(sent[key], value);
+    }
+  }
+  observed.commands = [operation("start", "wrong-host", { options: { hostId: "missing" } })];
+  await cli("sync-now");
+  assert.equal(observed.reports.find(r => r.outboxId === "wrong-host")?.status, "failed");
+  assert.equal(inspection.sdk.callsTo("threads.spawn").length, 1);
+});
+
+test("Wave 2 personal workspace requires its own enabled target and never borrows a repository grant", async t => {
+  const { observed, harness, cli } = await waveHost(t);
+  const personal = { ...project, id: "personal", kind: "personal", sources: [] };
+  harness.sdk.stub("projects.list", ({ includePersonal }: { includePersonal?: boolean }) => includePersonal ? [project, personal] : [project]);
+  observed.commands = [operation("start", "wrong-project", { options: { workspaceMode: "personal" } }),
+    operation("start", "personal", { targetId: personal.id, options: { workspaceMode: "personal" } })];
+  await cli("sync-now");
+  assert.equal(observed.reports.find(r => r.outboxId === "wrong-project")?.status, "failed");
+  const calls = harness.inspection.sdk.callsTo("threads.spawn");
+  assert.equal(calls.length, 1);
+  const spawn = calls[0][0] as Parameters<Sdk["threads"]["spawn"]>[0];
+  assert.equal(spawn.projectId, personal.id);
+  assert.deepEqual(spawn.environment, { type: "host", workspace: { type: "personal" }, hostId: undefined });
+});
+
+test("Wave 2 fork checks source visibility and project, sends once and tracks the new thread", async t => {
+  const { observed, threads, harness, cli } = await waveHost(t);
+  const source = threads.get("thr_existing")!;
+  const forkFrom = { externalThreadId: source.id, upToSeq: 23 };
+  harness.sdk.stub("threads.fork", () => {
+    const fork = { ...source, id: "thr_fork" };
+    threads.set(fork.id, fork);
+    return fork;
+  });
+  for (const [key, patch] of [["hidden", { visibility: "hidden" }], ["other", { projectId: "other" }]] as const) {
+    threads.set(source.id, { ...source, ...patch });
+    observed.commands = [operation("start", key, { options: { forkFrom } })];
+    await cli("sync-now");
+    assert.equal(observed.reports.find(r => r.outboxId === key)?.status, "failed");
+  }
+  threads.set(source.id, source);
+  observed.commands = [operation("start", "fork", { options: { forkFrom } })];
+  await cli("sync-now");
+  await cli("sync-now");
+  const calls = harness.inspection.sdk.callsTo("threads.fork");
+  assert.equal(calls.length, 1);
+  const fork = calls[0][0] as Parameters<Sdk["threads"]["fork"]>[0];
+  assert.equal(fork.sourceSeqEnd, 23);
+  assert.equal(fork.sourceThreadId, source.id);
+  const sends = harness.inspection.sdk.callsTo("threads.send");
+  assert.equal(sends.length, 1);
+  assert.equal((sends[0][0] as { threadId: string }).threadId, "thr_fork");
+  assert.equal(observed.reports.find(r => r.outboxId === "fork")?.externalThreadId, "thr_fork");
+  assert.equal((await harness.behavior.callRpc("status", {}) as RunnerStatus).trackedThreads[0].externalThreadId, "thr_fork");
+});
+
+test("Wave 2 sync-now interrupts a held watch and omits waitMs, then watch resumes", { timeout: 3500 }, async t => {
+  const { observed, fetcher } = await contextMock(t);
+  const host = fake(t, fetcher);
+  await connect(host);
+  observed.stall = true;
+  const service = host.harness.behavior.runService("sync");
+  try {
+    await observed.stalled.promise;
+    assert.equal(observed.syncs[0].waitMs, 15_000);
+    observed.stall = false;
+    await host.cli("sync-now");
+    await observed.aborted.promise;
+    assert.equal(observed.syncs[1].waitMs, undefined);
+    assert.equal(JSON.parse(await host.cli("status")).lastError, null);
+  } finally {
+    service.controller.abort();
+    await service.done;
+  }
+});
+
+test("Wave 2 watch drains work immediately and backs off when a legacy server ignores waitMs", { timeout: 4500 }, async t => {
+  const { observed, fetcher } = await contextMock(t);
+  const second = Promise.withResolvers<void>();
+  let calls = 0;
+  const host = fake(t, async (url, init) => {
+    const rpc = String(url) === runnerUrl ? JSON.parse(String(init?.body ?? "{}")) : {};
+    if (rpc.params?.name === "coding_runner_sync") {
+      calls++;
+      if (calls === 2) { observed.commands = []; second.resolve(); }
+    }
+    return fetcher(url, init);
+  });
+  await connect(host);
+  observed.commands = [waveStart];
+  const service = host.harness.behavior.runService("sync");
+  try {
+    await observed.reported.promise;
+    const start = Date.now();
+    await second.promise;
+    assert.ok(Date.now() - start < 1000);
+    await new Promise(resolve => setTimeout(resolve, 250));
+    assert.equal(calls, 2);
+    assert.deepEqual(observed.syncs.map(s => s.waitMs), [15_000, 15_000]);
+  } finally {
+    service.controller.abort();
+    await service.done;
+  }
+});
+
+test("Wave 2 strict Wave 1 fallback keeps steering, inventory and existing turn IDs", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  observed.wave1 = observed.supportsRunOptions = true;
+  observed.disabledTargetIds = [];
+  const host = fake(t, async (url, init) => {
+    const rpc = String(url) === runnerUrl ? JSON.parse(String(init?.body ?? "{}")) : {};
+    const args = rpc.params?.arguments;
+    if (args?.abilities?.includes("lifecycle") || args?.runOptions?.hosts || args?.waitMs || args?.turnStartedAt) {
+      return Response.json({ jsonrpc: "2.0", id: rpc.id, result: fixture.refusals.invalid });
+    }
+    return fetcher(url, init);
+  });
+  await connect(host);
+  host.acceptTurn("thr_existing", "prior", "turn");
+  observed.commands = [operation("message", "steer", { delivery: "steer", externalThreadId: "thr_existing" })];
+  await host.cli("sync-now");
+  assert.deepEqual(observed.syncs.at(-1)?.abilities, ["live_read", "steer", "interactions"]);
+  assert.ok(observed.syncs.at(-1)?.openThreads);
+  assert.equal(observed.reports[0].turnStartedAt, undefined);
+  assert.ok(observed.reports[0].turnId);
+});
+
+test("Wave 2 a tracked archive stays idle across BB events, lost acknowledgement and reload", async t => {
+  const { observed, harness, cli, threads, reload, run } = await waveHost(t);
+  observed.commands = [waveStart];
+  await cli("sync-now");
+  const thread = { ...threads.get("thr_new")!, status: "idle" as const, archivedAt: 456 };
+  harness.sdk.stub("threads.childSummary", () => ({ unarchivedDescendantCount: 0 }));
+  harness.sdk.stub("threads.archive", () => { threads.set(thread.id, thread); return { ok: true }; });
+  observed.commands = [operation("control", "archive", { action: "archive", externalThreadId: thread.id })];
+  observed.loseReply = true;
+  await run("sync-now");
+  await harness.behavior.emitThreadEvent("thread.archived", { thread });
+  await reload();
+  await cli("sync-now");
+  assert.equal(observed.reports.find(r => r.outboxId === "archive")?.archived, true);
+  assert.ok(!observed.reports.some(r => r.status === "done"));
+  assert.equal(harness.inspection.sdk.callsTo("threads.archive").length, 1);
+});
+
+test("Wave 2 refuses stale lifecycle controls and does not claim unsupported host changes", async t => {
+  const { observed, threads, harness, cli, acceptTurn } = await waveHost(t);
+  const externalThreadId = "thr_existing";
+  threads.set(externalThreadId, { ...threads.get(externalThreadId)!, providerId: "codex" });
+  acceptTurn(externalThreadId, "live", "new-turn");
+  const queued = makeQueueEntry({ threadId: externalThreadId, id: "q", editable: true, sendAt: 42 });
+  harness.sdk.stub("threads.queuedMessages.list", () => [queued]);
+  harness.sdk.stub("threads.queuedMessages.update", () => queued);
+  observed.commands = [
+    operation("control", "stale", { externalThreadId, action: "clear_context", expectedTurnId: "older-turn" }),
+    operation("control", "provider", { externalThreadId, action: "update", controlParams: { providerId: "different" } }),
+    operation("control", "schedule", { externalThreadId, action: "queue_edit", controlParams: { queuedMessageId: "q", sendAt: null } }),
+  ];
+  await cli("sync-now");
+  assert.equal(harness.inspection.sdk.callsTo("threads.clearContext").length, 0);
+  assert.equal(harness.inspection.sdk.callsTo("threads.update").length, 0);
+  assert.match(String(observed.reports[0].summary), /turn changed/);
+  assert.deepEqual(observed.reports.slice(1).map(r => r.status), ["failed", "failed"]);
+});
+
+test("Wave 2 held empty poll reopens after one second, local event interrupts the next wait", { timeout: 6000 }, async t => {
+  const { observed, fetcher } = await contextMock(t);
+  observed.wave1 = true;
+  observed.disabledTargetIds = [];
+  const held = Promise.withResolvers<void>();
+  let ended = 0;
+  let elapsed = 0;
+  const host = fake(t, async (url, init) => {
+    const rpc = String(url) === runnerUrl ? JSON.parse(String(init?.body ?? "{}")) : {};
+    init?.signal?.throwIfAborted();
+    if (rpc.params?.arguments?.waitMs) {
+      if (!ended) {
+        await new Promise(resolve => setTimeout(resolve, 1050));
+        ended = Date.now();
+      } else {
+        elapsed = Date.now() - ended;
+        held.resolve();
+        return new Promise<Response>((_, reject) => init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason), { once: true }));
+      }
+    }
+    return fetcher(url, init);
+  });
+  await connect(host);
+  observed.commands = [waveStart];
+  await host.cli("sync-now");
+  observed.commands = [];
+  const service = host.harness.behavior.runService("sync");
+  try {
+    await held.promise;
+    assert.ok(elapsed >= 950 && elapsed < 1900, String(elapsed));
+    await host.harness.behavior.emitThreadEvent("interaction.pending", { thread: host.threads.get("thr_new")!, interaction: question() });
+    assert.equal(observed.reports.at(-1)?.status, "waiting_for_input");
+    assert.ok(observed.policyChecks.every(call => !call.waitMs));
+  } finally {
+    service.controller.abort();
+    await service.done;
+  }
 });

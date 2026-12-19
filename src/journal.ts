@@ -146,6 +146,12 @@ export class Journal {
       }
       this.db.prepare("CREATE INDEX IF NOT EXISTS tracking_scope_status_thread ON tracking (scope, status, threadId)").run();
     }
+    this.db.prepare(`CREATE TABLE IF NOT EXISTS runner_controls (
+      scope TEXT NOT NULL, threadId TEXT NOT NULL, archived INTEGER, serviceTier TEXT, PRIMARY KEY(scope, threadId)
+    )`).run();
+    this.db.prepare(`CREATE TABLE IF NOT EXISTS runner_receipts (
+      claimId INTEGER PRIMARY KEY REFERENCES claims(id), forkId TEXT, details TEXT
+    )`).run();
     const reportColumns = new Set((this.db.prepare("PRAGMA table_info(reports)").all() as { name: string }[]).map(col => col.name));
     if (reportColumns.has("legacyCommand")) {
       if (!reportColumns.has("legacyStatus")) this.db.prepare("ALTER TABLE reports ADD COLUMN legacyStatus TEXT").run();
@@ -154,17 +160,63 @@ export class Journal {
     }
   }
 
+  forkThread(claimId: number) {
+    return this.db.prepare("SELECT forkId FROM runner_receipts WHERE claimId = ?").pluck().get(claimId) as string | undefined;
+  }
+
+  saveFork(claimId: number, forkId: string) {
+    this.db.prepare("INSERT OR IGNORE INTO runner_receipts (claimId, forkId) VALUES (?, ?)").run(claimId, forkId);
+  }
+
+  private saveReceipt(claimId: number, { archived, turnId, turnStartedAt, summary }: Report) {
+    const details = JSON.stringify({ archived, turnId, turnStartedAt, summary });
+    if (details === "{}") return;
+    this.db.prepare(`INSERT INTO runner_receipts (claimId, details) VALUES (?, ?)
+      ON CONFLICT(claimId) DO UPDATE SET details = excluded.details`).run(claimId, details);
+  }
+
+  receiptDetails(claimId: number): Pick<Report, "archived" | "turnId" | "turnStartedAt" | "summary"> {
+    const json = this.db.prepare("SELECT details FROM runner_receipts WHERE claimId = ?").pluck().get(claimId) as string | null;
+    return json ? JSON.parse(json) : {};
+  }
+
+  threadSettings(scope: string, threadId: string) {
+    return this.db.prepare("SELECT archived, serviceTier FROM runner_controls WHERE scope = ? AND threadId = ?")
+      .get(scope, threadId) as { archived: number | null; serviceTier: string | null } | undefined;
+  }
+
+  saveThreadSettings(scope: string, threadId: string, archived?: boolean, serviceTier?: string) {
+    if (archived === undefined && !serviceTier) return;
+    this.db.prepare(`INSERT INTO runner_controls VALUES (?, ?, ?, ?)
+      ON CONFLICT(scope, threadId) DO UPDATE SET archived = coalesce(excluded.archived, archived),
+      serviceTier = coalesce(excluded.serviceTier, serviceTier)`).run(scope, threadId, archived === undefined ? null : Number(archived), serviceTier ?? null);
+  }
+
+  acknowledgeSettings(claim: Claim, report: Report) {
+    this.db.transaction(() => {
+      this.db.prepare("UPDATE claims SET status = ? WHERE id = ?").run(report.status, claim.id);
+      this.enqueue(claim.scope, `ack:${report.outboxId}`, report);
+    })();
+  }
+
   private identity(command: ClaimedCommand) {
     const keys = [`outbox:${command.outboxId}`, `operation:${command.idempotencyKey}`];
     const options = command.kind === "start" ? command.options : undefined;
-    const control = command.kind === "answer_interaction"
+    const control: unknown[] = command.kind === "update_settings" ? [command.settings]
+      : command.kind === "control" ? [command.action, command.expectedTurnId, command.controlParams]
+      : command.kind === "answer_interaction"
       ? [command.interactionId, command.expectedTurnId, command.interactionResponse]
       : command.kind !== "start" && (command.expectedTurnId || (command.kind === "message" && command.delivery))
         ? [command.expectedTurnId, command.kind === "message" ? command.delivery : undefined] : [];
+    if (command.kind === "message" && (command.options || command.sendAt !== undefined || command.compactFirst !== undefined)) {
+      control.push({ options: command.options, sendAt: command.sendAt, compactFirst: command.compactFirst });
+    }
     const signature = fingerprint(command.kind, command.taskId, command.targetId, command.text,
       command.workUrl, command.authorName, "externalThreadId" in command ? command.externalThreadId : null, ...control);
+    const extra = options && (options.serviceTier || options.sessionOptions || options.workspaceMode || options.hostId ||
+      options.plan !== undefined || options.forkFrom) ? [options] : [];
     const optionsSignature = fingerprint(options?.providerId, options?.model, options?.reasoningLevel,
-      options?.baseBranch, command.optionRefusal);
+      options?.baseBranch, command.optionRefusal, ...extra);
     return { keys, signature, optionsSignature };
   }
 
@@ -243,6 +295,7 @@ export class Journal {
           legacyCommand = excluded.legacyCommand, reconcileSeq = 0, reconcileUpdatedAt = 0, idleSeq = 0, prSeq = 0, waitingBackground = 0, legacyDoneSent = 0
       `).run(claim.scope, threadId, taskId, projectId, status, followUpTextHash === null ? null : claim.id, outboxId,
         claim.scope, threadId, Number(legacyCommand), report.turnId ?? turn.precedingId ?? null, turn.startedAt ?? null, Number(!!turn.awaitingStart));
+      this.saveReceipt(claim.id, report);
       this.enqueue(claim.scope, `ack:${outboxId}`, report, projectId);
     })();
   }
@@ -264,6 +317,7 @@ export class Journal {
         UPDATE tracking SET status = ?, commandId = CASE WHEN awaitingTurnStart THEN commandId ELSE ? END
         WHERE scope = ? AND threadId = ? AND taskId = ?
       `).run(report.status, report.outboxId, claim.scope, report.externalThreadId, report.taskId);
+      this.saveReceipt(claim.id, report);
       this.enqueue(claim.scope, `ack:${report.outboxId}`, report, projectId);
     })();
   }
@@ -307,7 +361,7 @@ export class Journal {
   recentThreads(scope: string, offset: number) {
     return this.db.prepare(`
       SELECT taskId, threadId, status FROM tracking WHERE scope = ?
-      ORDER BY status IN ('running', 'waiting_for_input') DESC, followUpClaimId DESC, rowid DESC
+      ORDER BY status IN ('queued', 'running', 'waiting_for_input') DESC, followUpClaimId DESC, rowid DESC
       LIMIT 100 OFFSET ?
     `).all(scope, offset) as Pick<Tracking, "taskId" | "threadId" | "status">[];
   }
@@ -319,12 +373,12 @@ export class Journal {
       WHERE tracking.scope = ? AND (
         tracking.status = 'pr_opened'
         OR (tracking.status = 'done' AND tracking.prUrl IS NOT NULL AND tracking.prState IS NOT NULL AND tracking.prState NOT IN ('merged', 'closed'))
-        OR (tracking.status IN ('running', 'waiting_for_input') AND (tracking.waitingBackground = 1 OR tracking.idleSeq > 0 OR tracking.awaitingTurnStart = 1)
+        OR (tracking.status IN ('queued', 'running', 'waiting_for_input') AND (tracking.waitingBackground = 1 OR tracking.idleSeq > 0 OR tracking.awaitingTurnStart = 1)
           AND tracking.turn = (SELECT max(latest.turn) FROM tracking AS latest WHERE latest.scope = tracking.scope AND latest.threadId = tracking.threadId))
         OR (tracking.status = 'idle' AND tracking.idleSeq = 0 AND tracking.followUpClaimId IS NULL
           AND tracking.turn = (SELECT max(latest.turn) FROM tracking AS latest WHERE latest.scope = tracking.scope AND latest.threadId = tracking.threadId))
         OR (? = 0 AND (
-          tracking.status IN ('running', 'waiting_for_input')
+          tracking.status IN ('queued', 'running', 'waiting_for_input')
           OR (tracking.status = 'idle' AND tracking.idleSeq = 0)
         ) AND tracking.turn = (SELECT max(latest.turn) FROM tracking AS latest WHERE latest.scope = tracking.scope AND latest.threadId = tracking.threadId))
       )
@@ -413,7 +467,7 @@ export class Journal {
 
   hasRunning(scope: string): boolean {
     return Boolean(this.db.prepare(`
-      SELECT 1 FROM tracking WHERE scope = ? AND status IN ('running', 'waiting_for_input')
+      SELECT 1 FROM tracking WHERE scope = ? AND status IN ('queued', 'running', 'waiting_for_input')
         AND turn = (SELECT max(latest.turn) FROM tracking AS latest WHERE latest.scope = tracking.scope AND latest.threadId = tracking.threadId)
       LIMIT 1
     `).get(scope));
@@ -496,13 +550,16 @@ export class Journal {
       )) return;
       if (extraKey) this.db.prepare("INSERT OR IGNORE INTO reports (scope, key) VALUES (?, ?)").run(scope, extraKey);
       this.db.prepare(`
-        UPDATE tracking SET status = ?, turnId = coalesce(turnId, ?), idleSeq = max(idleSeq, ?), prSeq = max(prSeq, ?),
-          waitingBackground = coalesce(?, CASE WHEN ? IN ('running', 'waiting_for_input') THEN waitingBackground ELSE 0 END),
+        UPDATE tracking SET status = ?, turnId = coalesce(turnId, ?), turnStartedAt = coalesce(?, turnStartedAt),
+          awaitingTurnStart = CASE WHEN status = 'queued' AND ? = 'running' THEN 0 ELSE awaitingTurnStart END, idleSeq = max(idleSeq, ?), prSeq = max(prSeq, ?),
+          waitingBackground = coalesce(?, CASE WHEN ? IN ('queued', 'running', 'waiting_for_input') THEN waitingBackground ELSE 0 END),
           legacyDoneSent = CASE WHEN ? = 'running' OR (? = 'idle' AND ? > idleSeq) THEN 0 ELSE legacyDoneSent END
         WHERE scope = ? AND threadId = ? AND taskId = ?
       `).run(
         report.status,
         report.turnId ?? null,
+        report.turnStartedAt ?? null,
+        report.status,
         cursor?.idleSeq ?? 0,
         cursor?.prSeq ?? 0,
         cursor?.waitingBackground === undefined ? null : Number(cursor.waitingBackground),

@@ -113,7 +113,63 @@ function ConnectForm({ status, busy, onConnect }: { status: RunnerStatus; busy: 
   );
 }
 
-function Connected({ status, now, busy, onSync, onDisconnect }: { status: RunnerStatus; now: number; busy: "sync" | "disconnect" | null; onSync: () => void; onDisconnect: () => void }) {
+type Rules = RunnerStatus["priorityChain"];
+
+function ModelPriority({ status, busy, save }: { status: RunnerStatus; busy: boolean; save: (rules: Rules) => void }) {
+  const [draft, setDraft] = useState<Rules[number]>({ providerFamily: "", modelFamily: "" });
+  const rules = status.priorityChain;
+  const selected = status.resolvedDefault;
+  const move = (index: number, offset: number) => {
+    const next = [...rules];
+    next.splice(index + offset, 0, ...next.splice(index, 1));
+    save(next);
+  };
+  const fields = [
+    ["providerFamily", "Provider family", 64], ["modelFamily", "Model family", 64],
+    ["reasoningLevel", "Reasoning (optional)", 40], ["serviceTier", "Service tier (optional)", 120],
+  ] as const;
+  return (
+    <section className="flex flex-col gap-2 text-sm">
+      <h3 className="font-medium text-foreground">Default model priority</h3>
+      <Row label="Current default">
+        {[selected.providerId, selected.model, selected.reasoningLevel, selected.serviceTier].filter(Boolean).join(" · ") || "BB default"}
+      </Row>
+      {rules.length > 0 && <ol className="divide-y divide-border">
+        {rules.map((rule, index) => (
+          <li key={index} className="flex flex-wrap items-center justify-between gap-2 py-1.5">
+            <span className="min-w-0 break-words">{index + 1}. {[rule.providerFamily, rule.modelFamily, rule.reasoningLevel, rule.serviceTier].filter(Boolean).join(" · ")}</span>
+            <div className="flex gap-1">
+              <Button disabled={busy || !index} onClick={() => move(index, -1)}>Up</Button>
+              <Button disabled={busy || index === rules.length - 1} onClick={() => move(index, 1)}>Down</Button>
+              <Button disabled={busy} onClick={() => save(rules.filter((_, i) => i !== index))}>Remove</Button>
+            </div>
+          </li>
+        ))}
+      </ol>}
+      {rules.length < 16 && <form className="flex flex-col gap-2" onSubmit={event => {
+        event.preventDefault();
+        save([...rules, { providerFamily: draft.providerFamily.trim(), modelFamily: draft.modelFamily.trim(),
+          ...(draft.reasoningLevel ? { reasoningLevel: draft.reasoningLevel } : {}),
+          ...(draft.serviceTier ? { serviceTier: draft.serviceTier } : {}) }]);
+      }}>
+        <div className="grid grid-cols-2 gap-2">
+          {fields.map(([field, label, max]) => (
+            <label key={field} className="flex min-w-0 flex-col gap-1 text-muted-foreground">{label}
+              <input className="h-8 w-full rounded-md border border-border bg-transparent px-2.5 text-sm text-foreground"
+                disabled={busy} maxLength={max} value={draft[field] ?? ""} required={max === 64}
+                pattern={max === 64 ? undefined : "[A-Za-z0-9._:/@\\-]+"}
+                onChange={event => setDraft({ ...draft, [field]: event.target.value })} />
+            </label>
+          ))}
+        </div>
+        <button type="submit" className="h-8 self-start rounded-md bg-primary px-3 font-medium text-primary-foreground disabled:opacity-50"
+          disabled={busy || !draft.providerFamily.trim() || !draft.modelFamily.trim()}>Add rule</button>
+      </form>}
+    </section>
+  );
+}
+
+function Connected({ status, now, busy, save, onSync, onDisconnect }: { status: RunnerStatus; now: number; busy: "sync" | "disconnect" | "save" | null; save: (rules: Rules) => void; onSync: () => void; onDisconnect: () => void }) {
   const navigate = useBbNavigate();
   const [confirming, setConfirming] = useState(false);
   return (
@@ -130,6 +186,7 @@ function Connected({ status, now, busy, onSync, onDisconnect }: { status: Runner
           : <ul className="flex flex-col gap-0.5 text-sm text-foreground">{status.advertisedTargets.map((target) => <li key={target.id} className="truncate">{target.name}</li>)}</ul>}
         <p className="text-xs text-muted-foreground">Each starts on. Switch any off in Context, under Integrations → Coding agents.</p>
       </section>
+      <ModelPriority key={status.priorityChain.length} status={status} busy={busy !== null} save={save} />
       {status.trackedThreads.length > 0 && (
         <section className="flex flex-col gap-1.5">
           <h3 className="text-sm font-medium text-foreground">Context tasks <span className="text-muted-foreground">{countWords(status.trackedThreads.length)}</span></h3>
@@ -169,7 +226,7 @@ function ContextRunner() {
   const [status, setStatus] = useState<RunnerStatus | null>(null);
   const [readError, setReadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [busy, setBusy] = useState<"connect" | "sync" | "disconnect" | null>(null);
+  const [busy, setBusy] = useState<"connect" | "sync" | "disconnect" | "save" | null>(null);
   const [now, setNow] = useState(() => Date.now());
 
   const read = useCallback(async () => {
@@ -197,14 +254,14 @@ function ContextRunner() {
     return () => window.removeEventListener("pageshow", restored);
   }, [read]);
 
-  const act = async (kind: "sync" | "disconnect") => {
+  const act = async (kind: "sync" | "disconnect" | "save", rules?: Rules) => {
     setBusy(kind);
     setActionError(null);
     try {
-      setStatus(kind === "sync" ? await rpc.call("syncNow", {}) : await rpc.call("disconnect", {}));
+      setStatus(kind === "save" ? await rpc.call("updateConfig", { priorityChain: rules }) : kind === "sync" ? await rpc.call("syncNow", {}) : await rpc.call("disconnect", {}));
       setReadError(null);
     } catch (error) {
-      setActionError(errorText(error, kind === "sync" ? "Sync didn't finish. Try again." : "Disconnect didn't finish. Try again."));
+      setActionError(errorText(error, kind === "save" ? "Could not save model priority." : kind === "sync" ? "Sync didn't finish. Try again." : "Disconnect didn't finish. Try again."));
     }
     setNow(Date.now());
     setBusy(null);
@@ -245,7 +302,7 @@ function ContextRunner() {
       {warning && <Notice tone="error">{warning}</Notice>}
       <p className="text-sm text-muted-foreground">New coding tasks use the permissions configured for their BB project and host.</p>
       {status.connected
-        ? <Connected status={status} now={now} busy={busy === "connect" ? null : busy} onSync={() => void act("sync")} onDisconnect={() => void act("disconnect")} />
+        ? <Connected save={rules => void act("save", rules)} status={status} now={now} busy={busy === "connect" ? null : busy} onSync={() => void act("sync")} onDisconnect={() => void act("disconnect")} />
         : (
           <>
             {status.authorizationPending && busy === null && <Notice tone="info">A sign-in to Context is open. Finish it in Context and this page updates, or connect again here.</Notice>}

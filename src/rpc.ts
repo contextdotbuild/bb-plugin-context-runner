@@ -1,6 +1,6 @@
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { gitHubPullRequestUrl } from "./protocol.ts";
+import { gitHubPullRequestUrl, executionOptions, priorityChain, settings } from "./protocol.ts";
 
 export const hostContract = defineRpcContract({
   pullRequestState: {
@@ -15,7 +15,7 @@ export const hostContract = defineRpcContract({
 
 const empty = z.strictObject({});
 const status = z.strictObject({
-  connected: z.boolean(),
+  connected: z.boolean(), priorityChain, resolvedDefault: executionOptions,
   runnerUrl: z.string().nullable(),
   runnerName: z.string().nullable(),
   authorizationPending: z.boolean(),
@@ -46,6 +46,7 @@ export const rpcContract = defineRpcContract({
     }),
     output: z.strictObject({ authorizeUrl: z.string() }),
   },
+  updateConfig: { input: settings, output: status },
   syncNow: { input: empty, output: status },
   disconnect: { input: empty, output: status },
 });
