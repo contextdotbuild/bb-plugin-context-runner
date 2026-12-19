@@ -161,7 +161,7 @@ export class Runner {
   private reportError?: string;
   private reportRefusal?: string;
   private catalog?: Awaited<ReturnType<typeof discover>>;
-  private poll?: AbortController;
+  private pollEvents?: Promise<unknown>;
   private readonly pullRequestLookups = new Map<string, { checkedAt: number; result: PullRequestLookup }>();
   private readonly pendingDoneThreads = new Set<string>();
   private lastOpenThreadIds?: Set<string>;
@@ -187,14 +187,21 @@ export class Runner {
     return configDefaults;
   }
 
-  private exclusive<T>(task: () => Promise<T>, background = false): Promise<T> {
-    // Interrupt only the waiting HTTP request. Leased work runs to completion.
-    if (!background) this.poll?.abort();
+  private exclusive<T>(task: () => Promise<T>): Promise<T> {
     const result = this.queued.then(() => {
       this.stop.signal.throwIfAborted();
       return task();
     });
     this.queued = result.catch(() => undefined);
+    return result;
+  }
+
+  // Events may report while the server holds a claim. Serialize them with each
+  // other and drain them before processing the claim, without cancelling it.
+  private threadEvent(task: () => Promise<void>) {
+    if (!this.pollEvents) return this.exclusive(task);
+    const result = this.pollEvents.then(task);
+    this.pollEvents = result.catch(() => undefined);
     return result;
   }
 
@@ -645,7 +652,7 @@ export class Runner {
         const title = bounded(this.redact(thread.title ?? thread.titleFallback ?? ""), 256) || "Untitled thread";
         if (query && !title.toLowerCase().includes(query)) continue;
         const row: OpenThread = {
-          externalThreadId: thread.id, title, targetId: project.id,
+          externalThreadId: thread.id, title, targetId: project.id, archived: false,
           targetName: bounded(project.name, 256) || project.id,
           url: threadUrl(baseUrl, thread.id), status: openStatus(thread), updatedAt: thread.updatedAt,
         };
@@ -799,7 +806,8 @@ export class Runner {
 
   private async followUpEvidence(threadId: string, reference: string, baseline: number | null, signal: AbortSignal) {
     const queue = await this.bb.sdk.threads.queuedMessages.list({ threadId, signal });
-    if (queue.some(row => row.content.some(item => item.type === "text" && item.text === reference))) return true;
+    const queued = queue.find(row => row.content.some(item => item.type === "text" && item.text === reference));
+    if (queued) return queued.id;
     let beforeSeq: string | undefined;
     for (;;) {
       const events = await this.bb.sdk.threads.events.list({
@@ -823,7 +831,9 @@ export class Runner {
   private async sendFollowUp(thread: Thread, command: Extract<Command, { kind: "message" }>, claimId: number, first: boolean, baseline: number | null, signal: AbortSignal) {
     const threadId = thread.id;
     const reference = followUpReference(claimId, command.taskId);
-    if (first || !await this.followUpEvidence(threadId, reference, baseline, signal)) {
+    const evidence = !first && await this.followUpEvidence(threadId, reference, baseline, signal);
+    if (typeof evidence === "string") return { queuedMessageId: evidence };
+    if (!evidence) {
       signal.throwIfAborted();
       const { model, reasoningLevel, serviceTier } = command.options ?? {};
       if (command.compactFirst && command.sendAt !== undefined) {
@@ -839,12 +849,34 @@ export class Runner {
         input: [{ type: "text", text: command.text, mentions: [] },
           { type: "text", text: reference, mentions: [], visibility: "agent-only" }],
       });
-      if (result.delivery === "queued") return;
+      if (result.delivery === "queued") return { queuedMessageId: result.queuedMessage.id };
     }
     // A sent request may also be awaiting provider acceptance. Never delay
     // journalling delivery if BB cannot supply the event yet.
     const records = await this.followUpEvents(threadId, baseline, signal).catch(() => []);
-    return matchFollowUp(records, reference, fingerprint(command.text))?.turnId;
+    return { turnId: matchFollowUp(records, reference, fingerprint(command.text))?.turnId };
+  }
+
+  private async pendingDeletion(thread: Thread, tracked: Tracking, claimId: number, id: string, signal: AbortSignal) {
+    const pending = this.journal.queuedFollowUp(claimId);
+    if (pending) {
+      if (pending.queuedMessageId !== id) return;
+    } else {
+      // Pre-upgrade claims have only the hidden reference. Match before BB removes the entry.
+      const reference = followUpReference(claimId, tracked.taskId);
+      const queue = await this.bb.sdk.threads.queuedMessages.list({ threadId: thread.id, signal });
+      if (!queue.some(row => row.threadId === thread.id && row.id === id && row.content.some(part =>
+        part.type === "text" && part.text === reference))) return;
+    }
+    if (thread.status !== "idle" && thread.status !== "error") {
+      const live = await currentTurn(this.bb.sdk.threads, thread.id, signal);
+      // The prior execution may be active before BB has published its first turn event.
+      if ((!live || !tracked.turnId || live === tracked.turnId) && (tracked.turnId || pending?.commandId || pending?.answerId)) {
+        return { claimId, running: true, turnId: live ?? tracked.turnId ?? undefined, idleSeq: 0 };
+      }
+    }
+    const [last] = await this.bb.sdk.threads.events.list({ threadId: thread.id, limit: "1", order: "desc", signal });
+    return { claimId, running: false, idleSeq: last?.seq ?? 0 };
   }
 
   private async dispatch(
@@ -949,6 +981,8 @@ export class Runner {
     let control: Awaited<ReturnType<typeof answerInteraction>> | undefined;
     let acceptedTurnId: string | undefined;
     let precedingId: string | undefined;
+    let queuedMessageId: string | undefined;
+    let deleted: Awaited<ReturnType<Runner["pendingDeletion"]>>;
     let awaitingStart = false;
     let dispatchedAt: number | undefined;
     if (!completed) {
@@ -979,15 +1013,28 @@ export class Runner {
         } else if (existing) {
           externalThreadId = existing.id;
           if (command.kind === "control") {
+            if (command.action === "queue_delete" && tracked?.taskId === command.taskId &&
+                tracked.awaitingTurnStart && tracked.followUpClaimId !== null) {
+              deleted = await this.pendingDeletion(existing, tracked, tracked.followUpClaimId,
+                command.controlParams!.queuedMessageId!, signal);
+            }
             const { skipped, ...progress } = await applyControl(this.bb.sdk.threads, existing, command, signal);
+            if (skipped) deleted = undefined;
+            if (deleted) {
+              progress.status = deleted.running ? "running" : "idle";
+              progress.turnId = deleted.turnId;
+            } else if (!skipped && command.action === "queue_delete" && tracked?.awaitingTurnStart) {
+              // Deleting another queue entry leaves this follow-up pending.
+              progress.status = tracked.status;
+            }
             status = progress.status;
             if (command.action === "retry" && (progress.turnStartedAt !== undefined || status === "queued")) {
               acceptedTurnId = progress.turnId;
               dispatchedAt = progress.turnStartedAt;
               awaitingStart = status === "queued";
             } else {
-              const applied = !skipped && (progress.archived !== undefined || command.action === "restore_environment");
-              control = { applied, progress };
+              // Lifecycle and queue receipts never replace the execution being observed.
+              control = { applied: false, progress };
               this.journal.saveThreadSettings(scope, existing.id, progress.archived,
                 command.action === "update" && !skipped ? command.controlParams?.serviceTier : undefined);
             }
@@ -1027,9 +1074,11 @@ export class Runner {
                 summary: "Skipped message because the coding thread had already moved on to a newer turn." } };
             } else {
               dispatchedAt = Date.now();
-              acceptedTurnId = await this.sendFollowUp(existing, command, claim.id, first, claim.baseline, signal);
+              const sent = await this.sendFollowUp(existing, command, claim.id, first, claim.baseline, signal);
+              acceptedTurnId = sent.turnId;
+              queuedMessageId = sent.queuedMessageId;
               this.journal.saveThreadSettings(scope, existing.id, undefined, command.options?.serviceTier);
-              if (!acceptedTurnId && (inFlight || command.sendAt !== undefined || command.compactFirst)) {
+              if (!acceptedTurnId && (queuedMessageId || inFlight || command.sendAt !== undefined || command.compactFirst)) {
                 awaitingStart = true;
                 precedingId = turnId;
               }
@@ -1069,10 +1118,11 @@ export class Runner {
     } as const;
     if (completed) this.journal.enqueue(scope, `ack:${command.outboxId}`,
       { ...report, ...this.journal.receiptDetails(claim.id) }, target.id);
-    else if (control && (!nativeAnswer || !control.applied)) this.journal.acknowledgeControl(claim, target.id, report, control.applied);
-    else this.journal.complete(claim, target.id, report, command.kind === "message" ? fingerprint(command.text) : null,
+    else if ((control && (!nativeAnswer || !control.applied)) || command.kind === "cancel") {
+      this.journal.acknowledgeControl(claim, target.id, report, control?.applied || status === "cancelled", deleted);
+    } else this.journal.complete(claim, target.id, report, command.kind === "message" ? fingerprint(command.text) : null,
       !active.extendedSync, { startedAt: turnStartedAt,
-        precedingId, awaitingStart });
+        precedingId, awaitingStart, queuedMessageId, nativeAnswer });
     await this.flush(active, scope, targets, signal);
     return externalThreadId;
   }
@@ -1129,7 +1179,7 @@ export class Runner {
         const deliveryKey = report.externalThreadId ?? report.outboxId!;
         if (blockedThreads.has(deliveryKey)) continue;
         try {
-          await this.sendReport(active, deliveryReport, tracked?.commandId, Boolean(legacyCommand), signal);
+          await this.sendReport(active, deliveryReport, tracked?.answerId ?? tracked?.commandId, Boolean(legacyCommand), signal);
           const legacyDone = (deliveryReport.status === "done" || deliveryReport.status === "idle") &&
             report.externalThreadId && report.taskId
             ? {
@@ -1207,7 +1257,7 @@ export class Runner {
   }
 
   private async observe(
-    thread: Pick<Thread, "id" | "projectId"> & { updatedAt?: number },
+    thread: Pick<Thread, "id" | "projectId"> & { updatedAt?: number; archivedAt?: number | null },
     progress: Progress,
     observation: string,
     extraObservation?: string,
@@ -1219,9 +1269,12 @@ export class Runner {
     const active = this.connection;
     if (!active?.scope) return false;
     const tracked = this.journal.tracked(active.scope, thread.id, taskId);
-    if (progress.status === "done" && this.journal.threadSettings(active.scope, thread.id)?.archived &&
-        progress.prState !== "merged" && progress.prState !== "closed") {
-      progress = { ...progress, status: "idle", archived: true };
+    // An archive changes visibility independently of execution and PR state.
+    if (thread.archivedAt != null) {
+      progress = { ...progress, archived: true };
+      if (progress.status === "idle" || progress.status === "pr_opened") {
+        extraObservation ??= `archived:${thread.archivedAt}`;
+      }
     }
     const legacyDoneUpgrade = tracked?.status === "done" && !tracked.prUrl &&
       (progress.status === "idle" || progress.status === "running" || progress.status === "pr_opened");
@@ -1257,7 +1310,7 @@ export class Runner {
     this.journal.observe(active.scope, key, {
       contractVersion: version,
       taskId: tracked.taskId, externalThreadId: thread.id, externalThreadUrl: threadUrl(base, thread.id),
-      ...(tracked.commandId ? { outboxId: tracked.commandId } : {}), ...progress,
+      outboxId: tracked.answerId ?? tracked.commandId ?? undefined, ...progress,
     }, Boolean(tracked.legacyCommand), extraKey, progress.status, cursor, effectiveLegacyStatus);
     await this.flush(active, active.scope, targets, signal);
     return true;
@@ -1431,8 +1484,7 @@ export class Runner {
       return false;
     }
     if (completion && mixedInput) {
-      const status = thread.archivedAt !== null ? "done" : "idle";
-      await this.observe(thread, { status, turnId: reportedTurn }, observation, undefined, tracked.taskId, { idleSeq: completion.seq, waitingBackground: false }, "done");
+      await this.observe(thread, { status: "idle", turnId: reportedTurn }, observation, undefined, tracked.taskId, { idleSeq: completion.seq, waitingBackground: false }, "done");
       return false;
     } else if (completion) {
       let text: string | null = null;
@@ -1601,13 +1653,6 @@ export class Runner {
     return this.automatedContinuation(threadId, completion, signal);
   }
 
-  private isTerminalDone(
-    thread: Pick<Thread, "archivedAt">,
-    tracked: Pick<Tracking, "prUrl">,
-  ): boolean {
-    return thread.archivedAt !== null || Boolean(tracked.prUrl);
-  }
-
   private async threadOutputAllowed(threadId: string, signal: AbortSignal): Promise<boolean> {
     const requestInitiators = new Map<string, { initiator: string | undefined; retryOf: string | undefined }>();
     const acceptedRequestIds: string[] = [];
@@ -1670,14 +1715,13 @@ export class Runner {
     completed: boolean,
     tag: "bg-cleared" | "private-cleared",
   ) {
-    const archived = thread.archivedAt !== null;
     if (tracked.prUrl) {
       const linked = await this.linkedPullRequest(thread.environmentId);
       const prState = resolvePullRequestState({
         prUrl: tracked.prUrl, linked, trackedUrl: tracked.prUrl, trackedState: tracked.prState,
       });
       const terminalPr = prState === "merged" || prState === "closed";
-      const status: Report["status"] = terminalPr || archived ? "done" : "pr_opened";
+      const status: Report["status"] = terminalPr ? "done" : "pr_opened";
       const changed = tracked.prState !== prState;
       const revision = changed ? `pr:${tracked.prRevision + 1}` : undefined;
       await this.observe(
@@ -1690,9 +1734,9 @@ export class Runner {
       );
       return;
     }
-    const status: Report["status"] = archived ? "done" : "idle";
+    const status = "idle";
     const legacyStatus: Report["status"] | undefined =
-      status === "idle" && (completed || tracked.idleSeq > 0) ? "done" : undefined;
+      completed || tracked.idleSeq > 0 ? "done" : undefined;
     await this.observe(
       thread,
       { status },
@@ -1923,7 +1967,7 @@ export class Runner {
       if (!record || record.type !== "turn/completed" || record.data.status !== "completed") return;
       if (!await this.automatedContinuation(thread.id, record, signal)) return;
       const turnText = await this.turnAssistantText(thread.id, record, signal);
-      if (this.isTerminalDone(thread, tracked)) {
+      if (tracked.prUrl) {
         if (!completed || !turnText) return;
         await this.reportAddendum(thread, tracked, turnText, record.seq, completed);
         return;
@@ -2040,7 +2084,7 @@ export class Runner {
       const scope = this.connection?.scope;
       let currentTracked = tracked;
       const deliverCompletedTurn = async (row: Tracking, textValue: string | null, seq: number | undefined): Promise<boolean> => {
-        if (row.status === "done" && this.isTerminalDone(thread, row)) {
+        if (row.status === "done" && row.prUrl) {
           return textValue ? this.reportAddendum(thread, row, textValue, seq, true) : true;
         }
         const obs = `${thread.archivedAt !== null ? "done" : "idle"}:${seq ?? row.turn}:${fingerprint(textValue)}`;
@@ -2112,7 +2156,8 @@ export class Runner {
 
   private async reportArchived(thread: Pick<Thread, "id" | "projectId" | "archivedAt" | "updatedAt">, tracked: Tracking): Promise<boolean> {
     if (thread.archivedAt === null) return true;
-    return this.observe(thread, { status: "done" }, `archived:${thread.archivedAt}`, undefined, tracked.taskId);
+    const status = tracked.status === "pr_opened" ? "pr_opened" : "idle";
+    return this.observe(thread, { status, archived: true }, `archived:${thread.archivedAt}`, undefined, tracked.taskId);
   }
 
   private async archived(thread: Thread, tracked: Tracking) {
@@ -2241,8 +2286,7 @@ export class Runner {
     const seen = this.journal.hasReport(scope, fingerprint(thread.id, tracked.taskId, observation));
     const redacted = text === null ? null : this.redact(text);
     const trimmed = redacted?.trim() ?? "";
-    const archived = thread.archivedAt !== null;
-    const targetStatus: "running" | "idle" | "done" = stillRunning ? "running" : archived ? "done" : "idle";
+    const targetStatus = stillRunning ? "running" : "idle";
     // Only the scoped reply or the task's journal can associate a PR with
     // a follow-up. The environment can already be in use by a later turn.
     const shouldCheckLinked = tracked.followUpClaimId === null || Boolean(tracked.prUrl || trimmed.includes("https://github.com/"));
@@ -2266,7 +2310,7 @@ export class Runner {
         });
       const changed = tracked.prUrl !== prUrl || tracked.prState !== prState;
       const terminalPr = prState === "merged" || prState === "closed";
-      const nextStatus: Report["status"] = stillRunning ? "running" : terminalPr || archived ? "done" : "pr_opened";
+      const nextStatus: Report["status"] = stillRunning ? "running" : terminalPr ? "done" : "pr_opened";
       const advancesPrSeq = !stalePrTurn && Boolean(changed || parsedPr?.explicit || linked?.url === prUrl);
       const cursor = {
         ...(advancesPrSeq ? { prSeq: eventSeq } : {}),
@@ -2456,7 +2500,7 @@ export class Runner {
   registerEvents() {
     const run = (threadId: string, task: (tracked: Tracking) => Promise<void>, allowDone = false) => {
       const scope = this.connection?.scope;
-      return this.exclusive(async () => {
+      return this.threadEvent(async () => {
         await this.restoreConnection();
         const activeScope = this.connection?.scope;
         if (!activeScope || (scope && scope !== activeScope)) return;
@@ -2484,7 +2528,7 @@ export class Runner {
     this.bb.events.on("thread.idle", ({ thread, lastAssistantText }) => run(thread.id, tracked => this.idle(thread, tracked, lastAssistantText), true));
     this.bb.events.on("thread.archived", ({ thread }) => {
       const scope = this.connection?.scope;
-      return this.exclusive(async () => {
+      return this.threadEvent(async () => {
         await this.restoreConnection();
         const activeScope = this.connection?.scope;
         if (!activeScope || (scope && scope !== activeScope)) return;
@@ -2549,21 +2593,21 @@ export class Runner {
         if (dto.status !== "idle" || (dto.activeBackgroundAgentCount ?? 0) !== 0) {
           if (dto.status === "idle" && (dto.activeBackgroundAgentCount ?? 0) > 0 &&
             (current.status === "pr_opened" || current.status === "idle" ||
-              (current.status === "done" && !this.isTerminalDone(dto, current)))) {
+              (current.status === "done" && !current.prUrl))) {
             await this.reportIdle(dto, current, turnText, `running:${record.seq}:${fingerprint(turnText)}`, false, record.seq, true);
           }
           this.pendingDoneThreads.add(tracked.threadId);
           return;
         }
         if (!turnText) {
-          if (current.status === "done" && !this.isTerminalDone(dto, current)) {
+          if (current.status === "done" && !current.prUrl) {
             const ok = await this.reportIdle(dto, current, null, idleObservation, true, record.seq);
             if (!ok) return;
           }
           continue;
         }
         const observation = dto.archivedAt !== null ? doneObservation : idleObservation;
-        const ok = current.status === "done" && this.isTerminalDone(dto, current)
+        const ok = current.status === "done" && current.prUrl
           ? await this.reportAddendum(dto, current, turnText, record.seq, true)
           : current.status === "pr_opened" || current.status === "idle" || current.status === "done"
             ? await this.reportIdle(dto, current, turnText, observation, true, record.seq)
@@ -3146,7 +3190,7 @@ export class Runner {
   }
 
   private async syncOnce(callerSignal?: AbortSignal, { claimLimit = 10, poll }: {
-    claimLimit?: number; poll?: { controller: AbortController; elapsed: number; work: boolean };
+    claimLimit?: number; poll?: { elapsed: number; work: boolean };
   } = {}) {
     const connectionSignal = AbortSignal.any([this.stop.signal, this.connectionStop.signal]);
     const signal = callerSignal ? AbortSignal.any([connectionSignal, callerSignal]) : connectionSignal;
@@ -3199,13 +3243,19 @@ export class Runner {
       let sentDirectoryPage = threadDirectoryPage;
       let sentLegacy = !active.extendedSync;
       const started = Date.now();
-      const wait = poll && !poll.controller.signal.aborted && !request &&
+      const wait = poll && !request &&
         !(active.scope && this.journal.pending(active.scope, 0).length);
-      const pollSignal = wait ? AbortSignal.any([signal, poll.controller.signal]) : signal;
+      if (wait) this.pollEvents = Promise.resolve();
       const result = await active.client.sync({
         ...input, openThreads: cached ? undefined : snapshot, threadDirectoryPage, waitMs: wait ? 15_000 : undefined,
-      }, pollSignal).catch(async error => {
-        if (pollSignal.aborted) throw error;
+      }, signal).finally(async () => {
+        if (!wait) return;
+        poll.elapsed = Date.now() - started;
+        const pendingEvents = this.pollEvents;
+        this.pollEvents = undefined;
+        await pendingEvents;
+      }).catch(async error => {
+        if (signal.aborted) throw error;
         if ((!active.extendedSync && !sentDirectoryPage) || !(error instanceof RunnerError) || error.code !== "runner_input_invalid") throw error;
         if (cached) {
           active.inventory = undefined;
@@ -3217,8 +3267,6 @@ export class Runner {
         return active.client.sync({ ...input, openThreads: await legacySnapshot() }, signal);
       });
       if (poll) {
-        this.poll = undefined;
-        poll.elapsed = wait ? Date.now() - started : 0;
         poll.work = Boolean(result.commands.length || result.readRequests?.length || result.invalidCommands.length || result.threadDirectoryRequest);
       }
       const scope = fingerprint(active.credentials.runnerUrl, result.connectionId);
@@ -3327,7 +3375,6 @@ export class Runner {
       if (running) this.activeBurstUntil = Date.now() + 60_000;
       return hasWork || running || this.pendingDoneThreads.size > 0 ? "active" : "idle";
     } catch (error) {
-      if (poll?.controller.signal.aborted && !signal.aborted && this.poll === poll.controller) return "interrupted";
       this.lastError = isTimeout(signal.reason) || isTimeout(error) ? "Sync timed out. Try syncing again."
         : this.errorMessage(error, "Context sync failed. Check that BB can reach Context.");
       throw new RunnerError(this.lastError);
@@ -3341,18 +3388,12 @@ export class Runner {
       const sleeper = this.wake.signal;
       let interval: number;
       try {
-        const poll = { controller: new AbortController(), elapsed: 0, work: false };
+        const poll = { elapsed: 0, work: false };
         const state = await this.exclusive(async () => {
-          this.poll = poll.controller;
-          try {
-            await this.restoreConnection();
-            return await this.syncOnce(lifetime, { poll });
-          } finally {
-            this.poll = undefined;
-          }
-        }, true);
-        interval = state === "interrupted" || poll.work ? 0 : poll.elapsed >= 1000
-          ? 1000 : pollInterval(this.activeBurstUntil, state === "active");
+          await this.restoreConnection();
+          return this.syncOnce(lifetime, { poll });
+        });
+        interval = poll.work || poll.elapsed >= 1000 ? 0 : pollInterval(this.activeBurstUntil, state === "active");
         backoff = 5_000;
       } catch {
         interval = backoff = Math.min(backoff * 2, 120_000);

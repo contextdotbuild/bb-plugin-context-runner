@@ -14,7 +14,7 @@ import { register } from "../server.ts";
 import { Journal } from "../src/journal.ts";
 import { fingerprint } from "../src/policy.ts";
 import type { Fetch } from "../src/oauth.ts";
-import { FULL_REPORT_LIMIT, reportInput, SUMMARY_LIMIT } from "../src/protocol.ts";
+import { FULL_REPORT_LIMIT, reportInput, SUMMARY_LIMIT, syncInput } from "../src/protocol.ts";
 import type { RunnerStatus } from "../src/rpc.ts";
 import { Secrets } from "../src/secrets.ts";
 
@@ -26,6 +26,11 @@ const refreshedAccess = "mock-refreshed-credential";
 const refreshValue = "mock-refresh-credential";
 const rotatedRefresh = "mock-rotated-refresh-credential";
 const code = "mock-authorization-code";
+
+function assertArchived(report?: Record<string, unknown>) {
+  assert.equal(report?.status, "idle");
+  assert.equal(report?.archived, true);
+}
 
 function assertStart(report: Record<string, unknown>) {
   const { turnStartedAt, ...fields } = report;
@@ -442,7 +447,7 @@ function fake(t: TestContext, fetcher: Fetch, options: {
   const finish = (callback: string, origin = "https://example.getbb.app") => harness.behavior.fetchHttp("POST", "/oauth/finish", {
     headers: { origin, "content-type": "application/json" }, body: JSON.stringify({ callback }),
   });
-  return { harness, reload, run, cli, finish, threads, texts, fixtureState, dataDir, storage: bb.storage, kv: bb.storage.kv, records,
+  return { harness, reload, run, cli, finish, threads, texts, fixtureState, dataDir, get storage() { return bb.storage; }, kv: bb.storage.kv, records,
     requestTurn, acceptTurn, finishTurn, rejectTurn, exitTurn, failTurn, lastRequest };
 }
 
@@ -480,8 +485,8 @@ test("headless dynamically registers a public client, binds PKCE to the runner, 
   assert.equal(grant.get("code"), code);
   assert.equal(grant.get("resource"), runnerUrl);
   await cli("sync-now");
-  assert.deepEqual(observed.syncs[0], { ...fixture.sync, runnerVersion: "1.5.0", abilities: ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"] });
-  assert.equal(observed.clientVersion, "1.5.0");
+  assert.deepEqual(observed.syncs[0], { ...fixture.sync, runnerVersion: "1.5.1", abilities: ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"] });
+  assert.equal(observed.clientVersion, "1.5.1");
   observed.acceptedAccess = refreshedAccess;
   observed.rotatedRefresh = rotatedRefresh;
   await cli("sync-now");
@@ -1711,7 +1716,9 @@ test("recovers a committed thread after SDK response loss, and retries identical
   await cli("sync-now");
   assert.equal(restarted.inspection.sdk.callsTo("threads.output").length, 0);
   const nextCompletion = observed.reports.at(-1);
-  assert.deepEqual(nextCompletion, { ...firstCompletion, reportId: nextCompletion?.reportId });
+  assert.equal(firstCompletion?.archived, true);
+  const { archived, ...original } = firstCompletion!;
+  assert.deepEqual(nextCompletion, { ...original, reportId: nextCompletion?.reportId });
   assert.match(String(nextCompletion?.reportId), /^[a-f0-9]{64}$/);
   assert.notEqual(nextCompletion?.reportId, firstCompletion?.reportId);
 });
@@ -2348,11 +2355,11 @@ test("upgrades the saved staging grant and shares idle threads by project ID wit
   const sync = observed.syncs.at(-1)!;
   assert.equal((sync.openThreads as object[]).length, 200);
   assert.deepEqual((sync.openThreads as { targetId: string; status: string }[])[150],
-    { externalThreadId: "thr_filler_149", title: "Thread 149", targetId: project.id, targetName: project.name,
+    { externalThreadId: "thr_filler_149", title: "Thread 149", targetId: project.id, targetName: project.name, archived: false,
       url: "https://example.getbb.app/?thread=thr_filler_149", status: "idle", updatedAt: 0 });
   assert.doesNotMatch(JSON.stringify(sync), /Private Context Mobile|thr_do_not_share/);
   assert.deepEqual(sync.threadDirectoryPage, { id: "search-1", threads: [
-    { externalThreadId: visible.id, title: visible.title, targetId: project.id, targetName: project.name,
+    { externalThreadId: visible.id, title: visible.title, targetId: project.id, targetName: project.name, archived: false,
       url: "https://example.getbb.app/?thread=thr_context_mobile", status: "idle", updatedAt: visible.updatedAt },
   ] });
   assert.equal((await host.cli("status")).includes(runnerUrl), true);
@@ -3777,8 +3784,8 @@ test("F13, F14, F15, F16, F17, F18: recovers multiple missed continuations acros
   }
 });
 
-test("v1.2.2: keeps quiet resumable turns idle until archived or PR terminal, stays loop-safe, preserves privacy fences, blocks casual PR citations, and avoids duplicating reply guidance", async t => {
-  // 1. Quiet resumable turn -> idle (not done), no loop, no fast-polling, automated continuation stays idle, private turns/interactions/errors blocked, follow-up resumes, archive -> done without duplicate summary.
+test("keeps quiet resumable turns idle across archives until a PR is terminal, stays loop-safe, preserves privacy fences, blocks casual PR citations, and avoids duplicating reply guidance", async t => {
+  // 1. Quiet resumable turn -> idle (not done), no loop, no fast-polling, automated continuation stays idle, private turns/interactions/errors blocked, follow-up resumes, archive -> idle without duplicate summary.
   {
     const { observed, fetcher } = await contextMock(t);
     observed.disabledTargetIds = [];
@@ -3838,7 +3845,7 @@ test("v1.2.2: keeps quiet resumable turns idle until archived or PR terminal, st
     assert.equal(observed.reports.length, countAfterAuto);
     assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE_IDLE_/);
 
-    // Approved Context follow-up resumes running -> idle, then archiving reports done WITHOUT re-sending the summary.
+    // Approved Context follow-up resumes running -> idle, then archiving reports idle WITHOUT re-sending the summary.
     observed.commands = [{ ...start, kind: "message", externalThreadId: thread.id, text: "Follow up on edge case.",
       outboxId: "msg-idle-1", idempotencyKey: "msg-idle-1" }];
     await cli("sync-now");
@@ -3848,17 +3855,17 @@ test("v1.2.2: keeps quiet resumable turns idle until archived or PR terminal, st
     assert.equal(observed.posts.at(-1)?.status, "idle");
     assert.equal(observed.posts.at(-1)?.summary, "Follow-up answer ready.");
 
-    // Archiving a message-resumed settled idle thread (observed via periodic sync) -> status: done with NO duplicate summary.
+    // Archiving a message-resumed settled idle thread (observed via periodic sync) -> archived with NO duplicate summary.
     const postsBeforeArchive = observed.posts.length;
     threads.set(thread.id, { ...threads.get(thread.id)!, archivedAt: 1796150009000 });
     observed.commands = [];
     await cli("sync-now");
-    assert.equal(observed.reports.at(-1)?.status, "done");
+    assertArchived(observed.reports.at(-1));
     assert.equal(observed.reports.at(-1)?.summary, undefined);
     assert.equal(observed.posts.length, postsBeforeArchive);
   }
 
-  // 2. Live thread.archived event on settled idle & pr_opened threads, plus offline missed continuation + archive in one done report.
+  // 2. Live thread.archived event on settled idle & pr_opened threads, plus offline missed continuation + archive in one archive report.
   {
     const { observed, fetcher } = await contextMock(t);
     observed.disabledTargetIds = [];
@@ -3873,7 +3880,7 @@ test("v1.2.2: keeps quiet resumable turns idle until archived or PR terminal, st
     await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "Initial research summary." });
     assert.equal(observed.posts.at(-1)?.status, "idle");
 
-    // Offline automated continuation completes, then thread is archived while offline -> delivered as one done report with summary!
+    // Offline automated continuation completes, then thread is archived while offline -> delivered as one archive report with summary!
     const req = requestTurn(thread.id, [{ type: "text", text: "final check", mentions: [] }], { initiator: "system" });
     acceptTurn(thread.id, req, "final-auto");
     finishTurn(thread.id, "final-auto", "Final automated check before archive.");
@@ -3884,11 +3891,11 @@ test("v1.2.2: keeps quiet resumable turns idle until archived or PR terminal, st
     await cli("sync-now");
     const afterArchiveReports = observed.reports.slice(reportsBefore);
     assert.equal(afterArchiveReports.length, 1);
-    assert.equal(afterArchiveReports[0]?.status, "done");
+    assertArchived(afterArchiveReports[0]);
     assert.equal(afterArchiveReports[0]?.summary, "Final automated check before archive.");
   }
 
-  // 3. Live thread.archived on settled idle without missed turns -> emits done with no duplicate summary; hasRunning is false on settled idle.
+  // 3. Live thread.archived on settled idle without missed turns -> reports the archive with no duplicate summary; hasRunning is false on settled idle.
   {
     const { observed, fetcher } = await contextMock(t);
     observed.disabledTargetIds = [];
@@ -3905,7 +3912,7 @@ test("v1.2.2: keeps quiet resumable turns idle until archived or PR terminal, st
     threads.set(thread.id, archivedThread);
     const postsBefore = observed.posts.length;
     await harness.behavior.emitThreadEvent("thread.archived", { thread: archivedThread });
-    assert.equal(observed.reports.at(-1)?.status, "done");
+    assertArchived(observed.reports.at(-1));
     assert.equal(observed.reports.at(-1)?.summary, undefined);
     assert.equal(observed.posts.length, postsBefore);
   }
@@ -4114,7 +4121,7 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
     assert.equal(observed.posts.at(-1)?.summary, "Follow-up waiting on child.");
   }
 
-  // F6: Archiving a message-resumed thread while follow-up is queued (not yet accepted) reports done immediately.
+  // F6: Archiving a message-resumed thread while follow-up is queued (not yet accepted) reports the archive immediately.
   {
     const { observed, fetcher } = await contextMock(t);
     observed.disabledTargetIds = [];
@@ -4139,11 +4146,11 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
     const archivedThread = { ...threads.get(thread.id)!, status: "active" as const, archivedAt: 1796150099000 };
     threads.set(thread.id, archivedThread);
     await harness.behavior.emitThreadEvent("thread.archived", { thread: archivedThread });
-    assert.equal(observed.reports.at(-1)?.status, "done");
+    assertArchived(observed.reports.at(-1));
   }
 
   // F108: Live thread.archived arrives while accepted follow-up foreground turn is still active with 0 children ->
-  // MUST defer done and deliver the final answer once the foreground turn finishes!
+  // MUST defer settlement and deliver the final answer once the foreground turn finishes!
   {
     const { observed, fetcher } = await contextMock(t);
     observed.disabledTargetIds = [];
@@ -4170,16 +4177,16 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
     const archivedThread = { ...threads.get(thread.id)!, status: "active" as const, archivedAt: 1796150099108, activeBackgroundAgentCount: 0 };
     threads.set(thread.id, archivedThread);
     await harness.behavior.emitThreadEvent("thread.archived", { thread: archivedThread });
-    assert.equal(observed.reports.some(r => r.status === "done"), false);
+    assert.equal(observed.reports.some(r => r.status === "done" || (r.archived && r.status === "idle")), false);
 
     finishTurn(thread.id, "fu-f108", "F108 archived follow-up final answer.");
     threads.set(thread.id, { ...archivedThread, status: "idle" });
     await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "F108 archived follow-up final answer." });
-    assert.equal(observed.reports.at(-1)?.status, "done");
+    assertArchived(observed.reports.at(-1));
     assert.equal(observed.reports.at(-1)?.summary, "F108 archived follow-up final answer.");
   }
 
-  // F7: Task A settles idle, Task B takes over thread, user archives thread -> BOTH Task A and Task B receive done!
+  // F7: Task A settles idle, Task B takes over thread, user archives thread -> BOTH Task A and Task B receive the archive!
   {
     const { observed, fetcher } = await contextMock(t);
     observed.disabledTargetIds = [];
@@ -4207,7 +4214,7 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
     threads.set(thread.id, archivedThread);
     observed.commands = [];
     await cli("sync-now");
-    const archiveReports = observed.reports.slice(beforeArchive).filter(r => r.status === "done");
+    const archiveReports = observed.reports.slice(beforeArchive).filter(r => r.status === "idle" && r.archived === true);
     assert.deepEqual(new Set(archiveReports.map(r => r.taskId)), new Set([start.taskId, "task-b-f7"]));
   }
 
@@ -4301,7 +4308,7 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
     fixtureState.unavailableProjects = false;
   }
 
-  // F18: Archived idle start thread with a stale pending BB interaction during offline recovery reports done (not waiting_for_input).
+  // F18: Archived idle start thread with a stale pending BB interaction during offline recovery reports the archive (not waiting_for_input).
   {
     const { observed, fetcher } = await contextMock(t);
     observed.disabledTargetIds = [];
@@ -4319,7 +4326,7 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
         activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 0, activeGoalCount: 0, activePlanModeCount: 0, activeWorkflowCount: 0 },
       }] : []);
     await cli("sync-now");
-    assert.equal(observed.reports.at(-1)?.status, "done");
+    assertArchived(observed.reports.at(-1));
   }
 
   // F19: Mixed-input follow-up that reported waiting_for_input transitions to running when parent completes with active child, then settles idle when child clears!
@@ -4594,7 +4601,7 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
     assert.equal(archiveLookupsAfter, archiveLookupsBefore);
 
     // F34: When the off-page thread is later archived with a missed live event and unchanged inventory,
-    // the periodic bounded off-page archive sweep discovers it and reports done!
+    // the periodic bounded off-page archive sweep discovers the archive!
     threads.set(thread.id, { ...threads.get(thread.id)!, archivedAt: 1796150900000 });
     const realNow = Date.now;
     try {
@@ -4603,7 +4610,7 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
     } finally {
       Date.now = realNow;
     }
-    assert.equal(observed.reports.at(-1)?.status, "done");
+    assertArchived(observed.reports.at(-1));
   }
 
   // F29: Private human turn failure while an automated continuation has an active background child does NOT fail the Context task!
@@ -4784,10 +4791,10 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
     await cli("sync-now");
     assert.equal(observed.reports.length, reportsBefore + 1);
     assert.equal(observed.reports.at(-1)?.status, "idle");
-    // Archiving now emits done, proving the persisted row truly transitioned from 'done' back to 'idle'.
+    // Archiving now reports idle, proving the persisted row truly transitioned from 'done' back to 'idle'.
     await reloaded.behavior.emitThreadEvent("thread.archived", { thread: { ...threads.get(thread.id)!, archivedAt: 1796150999000 } });
     assert.equal(observed.reports.length, reportsBefore + 2);
-    assert.equal(observed.reports.at(-1)?.status, "done");
+    assertArchived(observed.reports.at(-1));
   }
 
   // F35 (TOCTOU): Private human turn arriving between history check and threads.output is discarded and NEVER posted to Context!
@@ -5782,7 +5789,7 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
   }
 
   // F78: Settled idle thread is archived while its foreground continuation is still active ->
-  // offline reconciliation MUST NOT emit done until the continuation completes, then emits done with its final result!
+  // offline reconciliation waits for the final result before reporting the archive.
   {
     const { observed, fetcher } = await contextMock(t);
     observed.disabledTargetIds = [];
@@ -5802,17 +5809,17 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
     acceptTurn(thread.id, autoReq, "turn-f78-auto");
     threads.set(thread.id, { ...thread, status: "active", archivedAt: 780, updatedAt: 210 });
     await cli("sync-now");
-    assert.equal(observed.reports.some(r => r.status === "done"), false);
+    assert.equal(observed.reports.some(r => r.status === "done" || (r.archived && r.status === "idle")), false);
 
-    // Continuation finishes -> next sync delivers final result with status done!
+    // Continuation finishes -> next sync delivers the archived result!
     finishTurn(thread.id, "turn-f78-auto", "F78 final archived continuation result.");
     threads.set(thread.id, { ...thread, status: "idle", archivedAt: 780, updatedAt: 220 });
     await cli("sync-now");
-    assert.equal(observed.reports.at(-1)?.status, "done");
+    assertArchived(observed.reports.at(-1));
     assert.equal(observed.reports.at(-1)?.summary, "F78 final archived continuation result.");
   }
 
-  // F79: Parent running with active verifier is archived -> MUST stay running until verifier clears, then emit done!
+  // F79: Parent running with active verifier is archived -> stays running until the verifier clears.
   {
     const { observed, fetcher } = await contextMock(t);
     observed.disabledTargetIds = [];
@@ -5831,16 +5838,16 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
     const archivedWithBg = { ...thread, archivedAt: 790 };
     threads.set(thread.id, archivedWithBg);
     await harness.behavior.emitThreadEvent("thread.archived", { thread: archivedWithBg });
-    assert.equal(observed.reports.some(r => r.status === "done"), false);
+    assert.equal(observed.reports.some(r => r.status === "done" || (r.archived && r.status === "idle")), false);
 
     // Offline sync while verifier is still active -> STILL MUST NOT emit done!
     await cli("sync-now");
-    assert.equal(observed.reports.some(r => r.status === "done"), false);
+    assert.equal(observed.reports.some(r => r.status === "done" || (r.archived && r.status === "idle")), false);
 
-    // Verifier clears -> next sync emits done!
+    // Verifier clears -> next sync reports the archive.
     threads.set(thread.id, { ...archivedWithBg, activeBackgroundAgentCount: 0 });
     await cli("sync-now");
-    assert.equal(observed.reports.at(-1)?.status, "done");
+    assertArchived(observed.reports.at(-1));
   }
 
   // F80: Settled start forwards automated continuation's question (waiting_for_input with waitingBackground=0);
@@ -5902,10 +5909,10 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
     assert.equal(observed.reports.length, reportsBefore + 1);
     assert.equal(observed.reports.at(-1)?.status, "idle");
     assert.equal(observed.posts.length, postsBefore); // Did not duplicate the old summary text!
-    // Archiving now emits done, proving the persisted row truly transitioned from 'done' to 'idle'.
+    // Archiving now reports idle, proving the persisted row truly transitioned from 'done' to 'idle'.
     await reloaded.behavior.emitThreadEvent("thread.archived", { thread: { ...threads.get(thread.id)!, archivedAt: 825 } });
     assert.equal(observed.reports.length, reportsBefore + 2);
-    assert.equal(observed.reports.at(-1)?.status, "done");
+    assertArchived(observed.reports.at(-1));
   }
 
   // F83 & F88: Quiet start delivers done on legacy -> upgrades to extended (F88 emits correcting idle without new turn!) ->
@@ -5998,14 +6005,14 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
     const archivedWithChild = { ...withChild, archivedAt: 860 };
     threads.set(thread.id, archivedWithChild);
     await harness.behavior.emitThreadEvent("thread.archived", { thread: archivedWithChild });
-    assert.equal(observed.reports.some(r => r.status === "done"), false);
+    assert.equal(observed.reports.some(r => r.status === "done" || (r.archived && r.status === "idle")), false);
     await cli("sync-now");
-    assert.equal(observed.reports.some(r => r.status === "done"), false);
+    assert.equal(observed.reports.some(r => r.status === "done" || (r.archived && r.status === "idle")), false);
 
-    // Verifier clears -> next sync emits done!
+    // Verifier clears -> next sync reports the archive.
     threads.set(thread.id, { ...archivedWithChild, activeBackgroundAgentCount: 0 });
     await cli("sync-now");
-    assert.equal(observed.reports.at(-1)?.status, "done");
+    assertArchived(observed.reports.at(-1));
   }
 
   // F87: Settled start's automated continuation asks a question offline; reconnect sync claims takeover from Task B ->
@@ -6085,7 +6092,7 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
     assert.equal(observed.posts.length, postsBefore);
     await reloaded.behavior.emitThreadEvent("thread.archived", { thread: { ...threads.get(thread.id)!, archivedAt: 895 } });
     assert.equal(observed.reports.length, reportsBefore + 2);
-    assert.equal(observed.reports.at(-1)?.status, "done");
+    assertArchived(observed.reports.at(-1));
   }
 
   // F87 (legacy client/turn/start): Settled start's legacy system turn asks a question without turn/input/accepted ->
@@ -6208,7 +6215,7 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
   }
 
   // F98: Follow-up archived while foreground turn is still running with a child (idleSeq=0, waitingBackground=0 before archive) ->
-  // persists waitingBackground=1 so ordinary sync recovers final done when foreground + child finish without live event!
+  // persists waitingBackground=1 so ordinary sync recovers the archive when foreground + child finish without live event!
   {
     const { observed, fetcher } = await contextMock(t);
     observed.disabledTargetIds = [];
@@ -6238,18 +6245,18 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
     const archivedActive = { ...threads.get(thread.id)!, status: "active" as const, archivedAt: 980, activeBackgroundAgentCount: 1 };
     threads.set(thread.id, archivedActive);
     await harness.behavior.emitThreadEvent("thread.archived", { thread: archivedActive });
-    assert.equal(observed.reports.some(r => r.status === "done"), false);
+    assert.equal(observed.reports.some(r => r.status === "done" || (r.archived && r.status === "idle")), false);
 
     // Poll 1: Child clears while accepted foreground turn is STILL active -> MUST stay running (NOT premature done)!
     threads.set(thread.id, { ...archivedActive, status: "active", activeBackgroundAgentCount: 0 });
     await cli("sync-now");
-    assert.equal(observed.reports.some(r => r.status === "done"), false);
+    assert.equal(observed.reports.some(r => r.status === "done" || (r.archived && r.status === "idle")), false);
 
-    // Poll 2: Foreground finishes without live thread.idle -> ordinary sync MUST recover final done with answer!
+    // Poll 2: Foreground finishes without live thread.idle -> ordinary sync MUST recover the archived answer!
     finishTurn(thread.id, "fu-f98", "F98 archived follow-up final answer.");
     threads.set(thread.id, { ...archivedActive, status: "idle", activeBackgroundAgentCount: 0 });
     await cli("sync-now");
-    assert.equal(observed.reports.at(-1)?.status, "done");
+    assertArchived(observed.reports.at(-1));
     assert.equal(observed.reports.at(-1)?.summary, "F98 archived follow-up final answer.");
   }
 
@@ -6418,7 +6425,7 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
   }
 
   // F111: Newly started Context thread is archived while its first foreground turn is executing (idleSeq=0, 0 children) ->
-  // MUST defer done and deliver the initial turn's final answer when it finishes!
+  // MUST defer settlement and deliver the initial turn's final answer when it finishes!
   {
     const { observed, fetcher } = await contextMock(t);
     observed.disabledTargetIds = [];
@@ -6430,12 +6437,12 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
     const thread = { ...threads.get("thr_new")!, status: "active" as const, archivedAt: 1110, activeBackgroundAgentCount: 0 };
     threads.set(thread.id, thread);
     await harness.behavior.emitThreadEvent("thread.archived", { thread });
-    assert.equal(observed.reports.some(r => r.status === "done"), false);
+    assert.equal(observed.reports.some(r => r.status === "done" || (r.archived && r.status === "idle")), false);
 
     finishTurn(thread.id, "start", "F111 first turn final answer.");
     threads.set(thread.id, { ...thread, status: "idle" });
     await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: "F111 first turn final answer." });
-    assert.equal(observed.reports.at(-1)?.status, "done");
+    assertArchived(observed.reports.at(-1));
     assert.equal(observed.reports.at(-1)?.summary, "F111 first turn final answer.");
   }
 
@@ -6500,7 +6507,7 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
     assert.equal(observed.reports.some(r => r.status === "done"), false);
   }
 
-  // F124: Queued follow-up still in BB's queue when thread is archived -> defers done until accepted & completed!
+  // F124: Queued follow-up still in BB's queue when thread is archived -> defers settlement until accepted and completed.
   {
     const { observed, fetcher } = await contextMock(t);
     observed.disabledTargetIds = [];
@@ -6531,16 +6538,16 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
     const archivedThread = { ...threads.get(thread.id)!, status: "active" as const, archivedAt: 1240, activeBackgroundAgentCount: 0 };
     threads.set(thread.id, archivedThread);
     await harness.behavior.emitThreadEvent("thread.archived", { thread: archivedThread });
-    assert.equal(observed.reports.some(r => r.status === "done"), false);
+    assert.equal(observed.reports.some(r => r.status === "done" || (r.archived && r.status === "idle")), false);
 
-    // Queue drains, follow-up runs and finishes -> delivers done with final answer!
+    // Queue drains, follow-up runs and finishes -> delivers the archived answer.
     const fuReq = requestTurn(thread.id, queuedInput);
     queuedEntries = [];
     acceptTurn(thread.id, fuReq, "fu-f124");
     finishTurn(thread.id, "fu-f124", "F124 queued follow-up final answer.");
     threads.set(thread.id, { ...archivedThread, status: "idle" });
     await cli("sync-now");
-    assert.equal(observed.reports.at(-1)?.status, "done");
+    assertArchived(observed.reports.at(-1));
     assert.equal(observed.reports.at(-1)?.summary, "F124 queued follow-up final answer.");
   }
 
@@ -6570,12 +6577,12 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
     await run("sync-now");
     assert.equal(observed.reports.at(-1)?.status, "waiting_for_input");
     assert.equal(observed.reports.at(-1)?.question, "F125 archived active question?");
-    assert.equal(observed.reports.some(r => r.status === "done"), false);
+    assert.equal(observed.reports.some(r => r.status === "done" || (r.archived && r.status === "idle")), false);
 
-    // Once thread stops/goes idle -> periodic sync reports done!
+    // Once thread stops/goes idle -> periodic sync reports the archive.
     threads.set(thread.id, { ...thread, status: "idle" });
     await run("sync-now");
-    assert.equal(observed.reports.at(-1)?.status, "done");
+    assertArchived(observed.reports.at(-1));
   }
 
   // F126: During original Context start (no turn/input/accepted), BB rejects a human request as busy ->
@@ -6655,17 +6662,17 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
     const archivedThread = { ...threads.get(thread.id)!, status: "idle" as const, archivedAt: 1330, activeBackgroundAgentCount: 0 };
     threads.set(thread.id, archivedThread);
     await harness.behavior.emitThreadEvent("thread.archived", { thread: archivedThread });
-    assert.equal(observed.reports.some(r => r.status === "done"), false);
+    assert.equal(observed.reports.some(r => r.status === "done" || (r.archived && r.status === "idle")), false);
     await cli("sync-now");
-    assert.equal(observed.reports.some(r => r.status === "done"), false);
+    assert.equal(observed.reports.some(r => r.status === "done" || (r.archived && r.status === "idle")), false);
 
     acceptTurn(thread.id, followUpReq, "fu-f133");
     await harness.behavior.emitThreadEvent("thread.archived", { thread: archivedThread });
-    assert.equal(observed.reports.some(r => r.status === "done"), false);
+    assert.equal(observed.reports.some(r => r.status === "done" || (r.archived && r.status === "idle")), false);
     finishTurn(thread.id, "fu-f133", "F133 accepted after archive answer.");
     threads.set(thread.id, { ...archivedThread, status: "idle" });
     await cli("sync-now");
-    assert.equal(observed.reports.at(-1)?.status, "done");
+    assertArchived(observed.reports.at(-1));
     assert.equal(observed.reports.at(-1)?.summary, "F133 accepted after archive answer.");
   }
 
@@ -6723,7 +6730,7 @@ async function waveHost(t: TestContext) {
   observed.disabledTargetIds = [];
   const host = fake(t, fetcher);
   await connect(host);
-  return { ...host, observed };
+  return { ...host, observed, get storage() { return host.storage; } };
 }
 
 test("Wave 1 negotiates a lightweight sync, refreshes inventory on changes and after one minute", async t => {
@@ -6733,7 +6740,7 @@ test("Wave 1 negotiates a lightweight sync, refreshes inventory on changes and a
   await cli("sync-now");
   const first = observed.syncs.at(-1)!;
   assert.deepEqual(first.abilities, ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"]);
-  assert.equal(first.runnerVersion, "1.5.0");
+  assert.equal(first.runnerVersion, "1.5.1");
   assert.ok(first.openThreads);
   const lists = harness.inspection.sdk.callsTo("threads.list").length;
   clock.mock.mockImplementation(() => now + 59_999);
@@ -7273,7 +7280,7 @@ for (const via of ["event", "poll", "delayed turn ID"] as const) {
 
 for (const delivery of ["queue", "auto"] as const) {
   test(`${delivery} delivery behind A reports only accepted turn B and answers its question`, async t => {
-    const { observed, cli, harness, threads, requestTurn, acceptTurn, finishTurn } = await waveHost(t);
+    const { observed, cli, harness, threads, requestTurn, acceptTurn, finishTurn, storage } = await waveHost(t);
     const [start] = fixture.commands.commands;
     observed.commands = [start];
     await cli("sync-now");
@@ -7324,6 +7331,7 @@ for (const delivery of ["queue", "auto"] as const) {
     assert.equal(completion.status, "idle");
     assert.equal(completion.turnId, "B");
     assert.equal(completion.outboxId, answer.outboxId);
+    assert.equal(storage.database().prepare("SELECT commandId FROM tracking WHERE threadId = ?").pluck().get(thread.id), "follow");
     assert.equal(completion.summary, "Parser verified.");
   });
 }
@@ -7476,7 +7484,10 @@ test("Wave 2 controls guard archive, preserve command identity and apply all lif
   sdk.stub("threads.childSummary", () => ({ nonDeletedChildCount: count, unarchivedDescendantCount: count }));
   sdk.stub("threads.archive", () => { threads.set(threadId, { ...thread, archivedAt: 1 }); return { ok: true }; });
   sdk.stub("threads.unarchive", () => { threads.set(threadId, thread); return { ok: true }; });
-  assert.match(String((await run("archive", {}, "guard")).summary), /2 active child/);
+  const refused = await run("archive", {}, "guard");
+  assert.equal(refused.status, "failed");
+  assert.equal("archived" in refused, false);
+  assert.match(String(refused.summary), /2 active child threads. Confirm archiving children or stop them first/);
   assert.equal(inspection.sdk.callsTo("threads.archive").length, 0);
   const archived = await run("archive", { cascadeChildren: true });
   assert.equal(archived.status, "idle");
@@ -7602,21 +7613,37 @@ test("Wave 2 fork checks source visibility and project, sends once and tracks th
   assert.equal((await harness.behavior.callRpc("status", {}) as RunnerStatus).trackedThreads[0].externalThreadId, "thr_fork");
 });
 
-test("Wave 2 sync-now interrupts a held watch and omits waitMs, then watch resumes", { timeout: 3500 }, async t => {
+test("Wave 2 sync-now queues behind a committed long-poll claim and dispatches it once", { timeout: 4500 }, async t => {
   const { observed, fetcher } = await contextMock(t);
-  const host = fake(t, fetcher);
+  const held = Promise.withResolvers<AbortSignal>();
+  const release = Promise.withResolvers<void>();
+  const host = fake(t, async (url, init) => {
+    const rpc = String(url) === runnerUrl ? JSON.parse(String(init?.body ?? "{}")) : {};
+    const response = await fetcher(url, init);
+    if (rpc.params?.arguments?.waitMs && observed.commands.length) {
+      observed.commands = [];
+      held.resolve(init!.signal!);
+      await release.promise;
+      init!.signal!.throwIfAborted();
+    }
+    return response;
+  });
   await connect(host);
-  observed.stall = true;
+  observed.commands = [waveStart];
   const service = host.harness.behavior.runService("sync");
   try {
-    await observed.stalled.promise;
-    assert.equal(observed.syncs[0].waitMs, 15_000);
-    observed.stall = false;
-    await host.cli("sync-now");
-    await observed.aborted.promise;
+    const claim = await held.promise;
+    const manual = host.cli("sync-now");
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(claim.aborted, false);
+    assert.equal(observed.syncs.length, 1);
+    release.resolve();
+    await manual;
     assert.equal(observed.syncs[1].waitMs, undefined);
-    assert.equal(JSON.parse(await host.cli("status")).lastError, null);
+    assert.equal(host.fixtureState.spawnCount, 1);
+    assert.equal(observed.reports[0].outboxId, waveStart.outboxId);
   } finally {
+    release.resolve();
     service.controller.abort();
     await service.done;
   }
@@ -7658,7 +7685,7 @@ test("Wave 2 strict Wave 1 fallback keeps steering, inventory and existing turn 
   const host = fake(t, async (url, init) => {
     const rpc = String(url) === runnerUrl ? JSON.parse(String(init?.body ?? "{}")) : {};
     const args = rpc.params?.arguments;
-    if (args?.abilities?.includes("lifecycle") || args?.runOptions?.hosts || args?.waitMs || args?.turnStartedAt) {
+    if (args?.abilities?.includes("lifecycle") || args?.runOptions?.hosts || args?.waitMs || args?.turnStartedAt || args?.openThreads?.some((row: object) => "archived" in row)) {
       return Response.json({ jsonrpc: "2.0", id: rpc.id, result: fixture.refusals.invalid });
     }
     return fetcher(url, init);
@@ -7669,6 +7696,7 @@ test("Wave 2 strict Wave 1 fallback keeps steering, inventory and existing turn 
   await host.cli("sync-now");
   assert.deepEqual(observed.syncs.at(-1)?.abilities, ["live_read", "steer", "interactions"]);
   assert.ok(observed.syncs.at(-1)?.openThreads);
+  assert.ok((observed.syncs.at(-1)?.openThreads as object[]).every(row => !("archived" in row)));
   assert.equal(observed.reports[0].turnStartedAt, undefined);
   assert.ok(observed.reports[0].turnId);
 });
@@ -7708,14 +7736,18 @@ test("Wave 2 refuses stale lifecycle controls and does not claim unsupported hos
   assert.equal(harness.inspection.sdk.callsTo("threads.clearContext").length, 0);
   assert.equal(harness.inspection.sdk.callsTo("threads.update").length, 0);
   assert.match(String(observed.reports[0].summary), /turn changed/);
+  assert.equal(observed.reports[0].status, "failed");
+  assert.equal("archived" in observed.reports[0], false);
   assert.deepEqual(observed.reports.slice(1).map(r => r.status), ["failed", "failed"]);
 });
 
-test("Wave 2 held empty poll reopens after one second, local event interrupts the next wait", { timeout: 6000 }, async t => {
+test("Wave 2 held empty poll reopens within 100ms and local events report without aborting the next claim", { timeout: 6000 }, async t => {
   const { observed, fetcher } = await contextMock(t);
   observed.wave1 = true;
   observed.disabledTargetIds = [];
-  const held = Promise.withResolvers<void>();
+  const held = Promise.withResolvers<AbortSignal>();
+  const release = Promise.withResolvers<void>();
+  const answered = Promise.withResolvers<void>();
   let ended = 0;
   let elapsed = 0;
   const host = fake(t, async (url, init) => {
@@ -7725,13 +7757,20 @@ test("Wave 2 held empty poll reopens after one second, local event interrupts th
       if (!ended) {
         await new Promise(resolve => setTimeout(resolve, 1050));
         ended = Date.now();
-      } else {
+      } else if (!observed.reads.length) {
         elapsed = Date.now() - ended;
-        held.resolve();
-        return new Promise<Response>((_, reject) => init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason), { once: true }));
+        observed.readRequests = [{ kind: "inspect", requestId: "leased", externalThreadId: "thr_new", sections: ["summary"] }];
+        const response = await fetcher(url, init);
+        observed.readRequests = [];
+        held.resolve(init!.signal!);
+        await release.promise;
+        init!.signal!.throwIfAborted();
+        return response;
       }
     }
-    return fetcher(url, init);
+    const response = await fetcher(url, init);
+    if (rpc.params?.name === "coding_runner_read_result") answered.resolve();
+    return response;
   });
   await connect(host);
   observed.commands = [waveStart];
@@ -7739,13 +7778,175 @@ test("Wave 2 held empty poll reopens after one second, local event interrupts th
   observed.commands = [];
   const service = host.harness.behavior.runService("sync");
   try {
-    await held.promise;
-    assert.ok(elapsed >= 950 && elapsed < 1900, String(elapsed));
+    const claim = await held.promise;
+    assert.ok(elapsed < 100, String(elapsed));
     await host.harness.behavior.emitThreadEvent("interaction.pending", { thread: host.threads.get("thr_new")!, interaction: question() });
     assert.equal(observed.reports.at(-1)?.status, "waiting_for_input");
     assert.ok(observed.policyChecks.every(call => !call.waitMs));
+    assert.equal(claim.aborted, false);
+    release.resolve();
+    await answered.promise;
+    assert.deepEqual(observed.reads.map(r => [r.requestId, r.ok]), [["leased", true]]);
   } finally {
+    release.resolve();
     service.controller.abort();
     await service.done;
   }
+});
+
+test("v1.5.1 settled controls need no turn ID and stale updates fail without changing BB", async t => {
+  const { observed, harness, threads, cli } = await waveHost(t);
+  const externalThreadId = "thr_existing";
+  threads.set(externalThreadId, { ...threads.get(externalThreadId)!, status: "idle" });
+  harness.sdk.stub("threads.update", () => ({ ok: true }));
+  const rename = { externalThreadId, action: "update", controlParams: { title: "New name" } };
+  observed.commands = [operation("control", "stale-name", { ...rename, expectedTurnId: "finished" }),
+    operation("control", "rename", rename)];
+  await cli("sync-now");
+  const [stale, applied] = observed.reports;
+  assert.equal(stale.status, "failed");
+  assert.equal(stale.summary, "Skipped the command because the BB turn changed.");
+  assert.equal("archived" in stale, false);
+  assert.equal(applied.status, "idle");
+  assert.equal(harness.inspection.sdk.callsTo("threads.update").length, 1);
+  assert.equal(harness.inspection.sdk.callsTo("threads.timeline").length, 1);
+});
+
+test("v1.5.1 lifecycle, metadata and queue controls preserve a running execution through reload and completion", async t => {
+  const { observed, harness, threads, cli, storage, finishTurn, reload } = await waveHost(t);
+  observed.commands = [waveStart];
+  await cli("sync-now");
+  const thread = threads.get("thr_new")!;
+  const { sdk } = harness;
+  sdk.stub("threads.childSummary", () => ({ unarchivedDescendantCount: 0 }));
+  sdk.stub("threads.archive", () => { threads.set(thread.id, { ...thread, archivedAt: 10 }); return { ok: true }; });
+  sdk.stub("threads.unarchive", () => { threads.set(thread.id, thread); return { ok: true }; });
+  for (const name of ["update", "restoreEnvironment", "compact", "clearContext", "cancelPlan"] as const) {
+    sdk.stub(`threads.${name}`, () => ({ ok: true }));
+  }
+  const row = makeQueueEntry({ id: "q", threadId: thread.id, editable: true });
+  sdk.stub("threads.queuedMessages.list", () => [row]);
+  sdk.stub("threads.queuedMessages.update", () => row);
+  sdk.stub("threads.queuedMessages.send", () => ({ delivery: "sent", ok: true }));
+  sdk.stub("threads.queuedMessages.delete", () => ({ ok: true }));
+  for (const action of ["archive", "unarchive", "update", "restore_environment", "compact", "cancel_plan",
+    "clear_context", "queue_edit", "queue_send_now", "queue_delete"]) {
+    const controlParams = action === "update" ? { title: "Renamed" } : action.startsWith("queue_")
+      ? { queuedMessageId: "q", newText: "Edited" } : undefined;
+    observed.commands = [operation("control", action, { action, externalThreadId: thread.id, controlParams })];
+    await cli("sync-now");
+    const receipt = observed.reports.find(r => r.outboxId === action);
+    assert.ok(receipt && receipt.status !== "failed", action);
+    assert.deepEqual(storage.database().prepare("SELECT commandId, status FROM tracking WHERE threadId = ?").get(thread.id),
+      { commandId: waveStart.outboxId, status: "running" }, action);
+  }
+  observed.commands = [];
+  const next = await reload();
+  finishTurn(thread.id, "start", "Original work finished.");
+  threads.set(thread.id, { ...thread, status: "idle" });
+  await next.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: null });
+  const completion = observed.reports.at(-1)!;
+  assert.equal(completion.outboxId, waveStart.outboxId);
+  assert.equal(completion.summary, "Original work finished.");
+  assert.equal(completion.status, "idle");
+  assert.ok(completion.reportId);
+});
+
+test("v1.5.1 native BB archive reports idle and unarchive explicitly clears the flag in inventory", async t => {
+  const { observed, harness, threads, cli, finishTurn, reload } = await waveHost(t);
+  observed.commands = [waveStart];
+  await cli("sync-now");
+  observed.commands = [];
+  const thread = { ...threads.get("thr_new")!, status: "idle" as const };
+  finishTurn(thread.id, "start", "Ready.");
+  await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Ready." });
+  const archived = { ...thread, archivedAt: 123 };
+  threads.set(thread.id, archived);
+  await harness.behavior.emitThreadEvent("thread.archived", { thread: archived });
+  assertArchived(observed.reports.at(-1));
+  assert.ok(!observed.reports.some(r => r.status === "done"));
+  threads.set(thread.id, thread);
+  await reload();
+  await cli("sync-now");
+  const rows = observed.syncs.at(-1)!.openThreads as Array<{ externalThreadId: string; archived?: boolean }>;
+  assert.ok(rows.some(row => row.externalThreadId === thread.id));
+  assert.ok(rows.every(row => row.archived === false));
+});
+
+for (const running of [false, true]) {
+  test(`v1.5.1 deleting a scheduled follow-up ${running ? "restores the preceding turn" : "settles idle"} after reload`, async t => {
+    const host = await waveHost(t);
+    const { observed, harness, threads, cli, finishTurn, acceptTurn, reload } = host;
+    observed.commands = [waveStart];
+    await cli("sync-now");
+    const thread = threads.get("thr_new")!;
+    if (running) {
+      acceptTurn(thread.id, "start", "A");
+      await harness.behavior.emitThreadEvent("thread.active", { thread });
+    } else {
+      finishTurn(thread.id, "start", "Already finished.");
+      threads.set(thread.id, { ...thread, status: "idle" });
+      await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: null });
+    }
+    const sendAt = Date.now() + 60_000;
+    harness.sdk.stub("threads.send", ({ input }: Parameters<Sdk["threads"]["send"]>[0]) => ({
+      ok: true, delivery: "queued", queuedMessage: makeQueueEntry({ id: "scheduled", threadId: thread.id, content: input, sendAt }),
+    }));
+    observed.commands = [operation("message", "scheduled-follow", { externalThreadId: thread.id, sendAt })];
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "running");
+    const tracking = () => host.storage.database().prepare(
+      "SELECT commandId, status, followUpClaimId, awaitingTurnStart, turnId FROM tracking WHERE threadId = ?"
+    ).get(thread.id) as { commandId: string; status: string; awaitingTurnStart: number; followUpClaimId: number | null; turnId: string | null };
+    const before = tracking();
+    assert.equal(before.awaitingTurnStart, 1);
+    assert.ok(before.followUpClaimId);
+    const next = await reload();
+    next.sdk.stub("threads.queuedMessages.delete", () => ({ ok: true }));
+    const remove = (queuedMessageId: string) => operation("control", "delete-" + queuedMessageId, {
+      externalThreadId: thread.id, action: "queue_delete", controlParams: { queuedMessageId },
+    });
+    observed.commands = [remove("unrelated")];
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "running");
+    assert.deepEqual(tracking(), before);
+    observed.commands = [remove("scheduled")];
+    await cli("sync-now");
+    const receipt = observed.reports.find(r => r.outboxId === "delete-scheduled")!;
+    assert.equal(receipt.summary, "Deleted the queued message.");
+    assert.equal(receipt.status, running ? "running" : "idle");
+    assert.deepEqual(tracking(), { status: receipt.status, followUpClaimId: null, awaitingTurnStart: 0,
+      commandId: running ? waveStart.outboxId : "scheduled-follow", turnId: running ? "A" : null });
+    observed.commands = [];
+    if (running) {
+      finishTurn(thread.id, "A", "Preceding work finished.");
+      threads.set(thread.id, { ...thread, status: "idle" });
+      await next.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: null });
+      assert.equal(observed.reports.at(-1)?.outboxId, waveStart.outboxId);
+      assert.equal(observed.reports.at(-1)?.status, "idle");
+    }
+    const count = observed.reports.length;
+    await reload();
+    await cli("sync-now");
+    assert.equal(observed.reports.length, count);
+    assert.equal(tracking().status, "idle");
+  });
+}
+
+test("v1.5.1 catalog omits empty and fully filtered selects and the wire rejects empty values", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  observed.supportsRunOptions = true;
+  observed.disabledTargetIds = [];
+  const host = fake(t, fetcher);
+  host.harness.sdk.stub("providers.list", () => [{ id: "provider", available: true }]);
+  host.harness.sdk.stub("providers.models", () => ({ models: [{ model: "test", displayName: "Test", sessionOptions: [
+    { id: "empty", type: "select", label: "Empty", values: [] }, { id: "filtered", type: "select", label: "Filtered", values: [{ id: "bad id" }] },
+    { id: "valid", type: "select", label: "Valid", values: [{ id: "ok" }, { id: "" }] },
+  ] }] }));
+  await connect(host);
+  await host.cli("sync-now");
+  const sync = syncInput.parse(observed.syncs.at(-1));
+  assert.deepEqual(sync.runOptions?.models?.[0].sessionOptions, [{ id: "valid", kind: "select", label: "Valid", values: ["ok"] }]);
+  assert.equal(syncInput.safeParse({ ...sync, runOptions: { models: [{ id: "test",
+    sessionOptions: [{ id: "empty", kind: "select", values: [] }] }] } }).success, false);
 });

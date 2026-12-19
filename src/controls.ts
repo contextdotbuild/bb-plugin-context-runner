@@ -29,10 +29,10 @@ export async function applyControl(threads: Threads, thread: Thread, command: Co
   const args = { threadId, signal };
   const running = thread.status !== "idle" && thread.status !== "error";
   const status = running ? "running" : "idle";
-  if (expectedTurnId) {
+  if (expectedTurnId !== undefined) {
     const live = await activeTurn(threads, threadId, signal);
     if (live.turnId !== expectedTurnId) {
-      return { status, skipped: true, summary: "Skipped the command because the BB turn changed." };
+      return { status: "failed", skipped: true, summary: "Skipped the command because the BB turn changed." };
     }
   }
   signal.throwIfAborted();
@@ -63,7 +63,7 @@ export async function applyControl(threads: Threads, thread: Thread, command: Co
       })).threads.find(row => row.threadId === threadId)?.descendantIds.length;
       if (count === undefined) throw new RunnerError("BB could not check the child threads.", true);
       if (count && !params.cascadeChildren) {
-        return { status, skipped: true, summary: `Kept the thread open. It has ${count} active child thread${count === 1 ? "" : "s"}.` };
+        return { status: "failed", skipped: true, summary: `This thread has ${count} active child thread${count === 1 ? "" : "s"}. Confirm archiving children or stop them first.` };
       }
       await threads.archive(args);
       return { status: "idle", archived: true, summary: "Archived the thread." };

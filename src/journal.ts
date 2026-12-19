@@ -23,11 +23,16 @@ type Claim = {
 type Tracking = {
   threadId: string; taskId: string; projectId: string | null; status: Report["status"]; turn: number;
   prUrl: string | null; prState: Report["prState"] | null; prRevision: number;
-  commandId: string | null;
+  commandId: string | null; answerId: string | null;
   turnId: string | null; turnStartedAt: number | null; awaitingTurnStart: 0 | 1;
   legacyCommand: 0 | 1;
   followUpClaimId: number | null; followUpBaseline: number | null; followUpTextHash: string | null;
   reconcileSeq: number; reconcileUpdatedAt: number; idleSeq: number; prSeq: number; waitingBackground: 0 | 1; legacyDoneSent: 0 | 1; wireRevision: number;
+};
+
+type QueuedFollowUp = {
+  queuedMessageId: string; commandId: string | null; answerId: string | null; followUpClaimId: number | null;
+  turnStartedAt: number | null; legacyCommand: number | null;
 };
 
 const noOptionsSignature = fingerprint(undefined, undefined, undefined, undefined, undefined);
@@ -137,6 +142,7 @@ export class Journal {
     `]);
     const columns = new Set((this.db.prepare("PRAGMA table_info(tracking)").all() as { name: string }[]).map(col => col.name));
     if (columns.has("legacyCommand")) {
+      if (!columns.has("answerId")) this.db.prepare("ALTER TABLE tracking ADD COLUMN answerId TEXT").run();
       if (!columns.has("turnId")) this.db.prepare("ALTER TABLE tracking ADD COLUMN turnId TEXT").run();
       if (!columns.has("turnStartedAt")) this.db.prepare("ALTER TABLE tracking ADD COLUMN turnStartedAt INTEGER").run();
       for (const name of ["reconcileSeq", "reconcileUpdatedAt", "idleSeq", "prSeq", "waitingBackground", "legacyDoneSent", "wireRevision", "awaitingTurnStart"]) {
@@ -151,6 +157,10 @@ export class Journal {
     )`).run();
     this.db.prepare(`CREATE TABLE IF NOT EXISTS runner_receipts (
       claimId INTEGER PRIMARY KEY REFERENCES claims(id), forkId TEXT, details TEXT
+    )`).run();
+    this.db.prepare(`CREATE TABLE IF NOT EXISTS runner_queued_followups (
+      claimId INTEGER PRIMARY KEY REFERENCES claims(id), queuedMessageId TEXT NOT NULL,
+      commandId TEXT, answerId TEXT, followUpClaimId INTEGER REFERENCES claims(id), turnStartedAt INTEGER, legacyCommand INTEGER
     )`).run();
     const reportColumns = new Set((this.db.prepare("PRAGMA table_info(reports)").all() as { name: string }[]).map(col => col.name));
     if (reportColumns.has("legacyCommand")) {
@@ -281,23 +291,39 @@ export class Journal {
   }
 
   complete(claim: Claim, projectId: string, report: ThreadReport & { taskId: string; outboxId: string },
-    followUpTextHash: string | null, legacyCommand: boolean, turn: { startedAt?: number; precedingId?: string; awaitingStart?: boolean } = {}) {
+    followUpTextHash: string | null, legacyCommand: boolean, turn: {
+      startedAt?: number; precedingId?: string; awaitingStart?: boolean; queuedMessageId?: string; nativeAnswer?: boolean;
+    } = {}) {
     const { taskId, outboxId, externalThreadId: threadId, status } = report;
     this.db.transaction(() => {
       this.db.prepare("UPDATE claims SET threadId = ?, status = ?, followUpTextHash = ? WHERE id = ?")
         .run(threadId, status, followUpTextHash, claim.id);
+      if (turn.queuedMessageId) {
+        // A queued follow-up temporarily takes over tracking from the turn ahead of it.
+        const prior = this.tracked(claim.scope, threadId, taskId);
+        const live = prior && (prior.status === "running" || prior.status === "waiting_for_input") &&
+          !prior.awaitingTurnStart && (!turn.precedingId || !prior.turnId || prior.turnId === turn.precedingId) ? prior : undefined;
+        this.db.prepare(`INSERT INTO runner_queued_followups
+          (claimId, queuedMessageId, commandId, answerId, followUpClaimId, turnStartedAt, legacyCommand) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+          .run(claim.id, turn.queuedMessageId, live?.commandId ?? null, live?.answerId ?? null, live?.followUpClaimId ?? null,
+            live?.turnStartedAt ?? null, live?.legacyCommand ?? null);
+      }
       this.db.prepare(`
-        INSERT INTO tracking (scope, threadId, taskId, projectId, status, followUpClaimId, commandId, turn, legacyCommand, turnId, turnStartedAt, awaitingTurnStart)
-        VALUES (?, ?, ?, ?, ?, ?, ?, (SELECT coalesce(max(turn), 0) + 1 FROM tracking WHERE scope = ? AND threadId = ?), ?, ?, ?, ?)
+        INSERT INTO tracking (scope, threadId, taskId, projectId, status, followUpClaimId, commandId, answerId, turn, legacyCommand, turnId, turnStartedAt, awaitingTurnStart)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, (SELECT coalesce(max(turn), 0) + 1 FROM tracking WHERE scope = ? AND threadId = ?), ?, ?, ?, ?)
         ON CONFLICT (scope, threadId, taskId) DO UPDATE SET status = excluded.status, projectId = excluded.projectId,
-          followUpClaimId = excluded.followUpClaimId, commandId = excluded.commandId, turn = excluded.turn,
+          followUpClaimId = excluded.followUpClaimId, commandId = excluded.commandId, answerId = excluded.answerId, turn = excluded.turn,
           turnId = excluded.turnId, turnStartedAt = excluded.turnStartedAt, awaitingTurnStart = excluded.awaitingTurnStart,
           legacyCommand = excluded.legacyCommand, reconcileSeq = 0, reconcileUpdatedAt = 0, idleSeq = 0, prSeq = 0, waitingBackground = 0, legacyDoneSent = 0
-      `).run(claim.scope, threadId, taskId, projectId, status, followUpTextHash === null ? null : claim.id, outboxId,
-        claim.scope, threadId, Number(legacyCommand), report.turnId ?? turn.precedingId ?? null, turn.startedAt ?? null, Number(!!turn.awaitingStart));
+      `).run(claim.scope, threadId, taskId, projectId, status, followUpTextHash === null ? null : claim.id,
+        turn.nativeAnswer ? null : outboxId, turn.nativeAnswer ? outboxId : null, claim.scope, threadId, Number(legacyCommand), report.turnId ?? turn.precedingId ?? null, turn.startedAt ?? null, Number(!!turn.awaitingStart));
       this.saveReceipt(claim.id, report);
       this.enqueue(claim.scope, `ack:${outboxId}`, report, projectId);
     })();
+  }
+
+  queuedFollowUp(claimId: number) {
+    return this.db.prepare("SELECT * FROM runner_queued_followups WHERE claimId = ?").get(claimId) as QueuedFollowUp | undefined;
   }
 
   acceptFollowUp(claimId: number, turnId: string) {
@@ -307,16 +333,27 @@ export class Journal {
 
   // Resolving or skipping a control does not start a new turn. Preserve the
   // follow-up and idle cursors that fence output from unrelated BB turns.
-  acknowledgeControl(claim: Claim, projectId: string, report: ThreadReport & { taskId: string; outboxId: string }, applied: boolean) {
+  acknowledgeControl(claim: Claim, projectId: string, report: ThreadReport & { taskId: string; outboxId: string },
+    updateStatus: boolean, deleted?: { claimId: number; idleSeq: number }) {
     this.db.transaction(() => {
       this.db.prepare("UPDATE claims SET threadId = ?, status = ? WHERE id = ?")
         .run(report.externalThreadId, report.status, claim.id);
-      // A skipped command gets its own receipt, but never owns later observations.
-      // Answering the turn ahead of a queued message must not take over its receipt.
-      if (applied) this.db.prepare(`
-        UPDATE tracking SET status = ?, commandId = CASE WHEN awaitingTurnStart THEN commandId ELSE ? END
+      // v1 routes progress after an answer to its receipt. Keep that separate
+      // from the execution ID, and never redirect the queued turn behind it.
+      if (updateStatus) this.db.prepare(`
+        UPDATE tracking SET status = ?, answerId = CASE WHEN awaitingTurnStart THEN answerId ELSE ? END
         WHERE scope = ? AND threadId = ? AND taskId = ?
-      `).run(report.status, report.outboxId, claim.scope, report.externalThreadId, report.taskId);
+      `).run(report.status, report.status === "running" ? report.outboxId : null, claim.scope, report.externalThreadId, report.taskId);
+      if (deleted) {
+        const prior = report.status === "running" ? this.queuedFollowUp(deleted.claimId) : undefined;
+        this.db.prepare(`UPDATE tracking SET status = ?, awaitingTurnStart = 0, waitingBackground = 0,
+          followUpClaimId = ?, commandId = coalesce(?, commandId), answerId = ?, legacyCommand = coalesce(?, legacyCommand),
+          turnId = ?, turnStartedAt = ?, idleSeq = ?, reconcileSeq = ?
+          WHERE scope = ? AND threadId = ? AND taskId = ? AND followUpClaimId = ? AND awaitingTurnStart = 1`)
+          .run(report.status, prior?.followUpClaimId ?? null, prior?.commandId ?? null, prior?.answerId ?? null, prior?.legacyCommand ?? null,
+            report.turnId ?? null, prior?.turnStartedAt ?? null, deleted.idleSeq, deleted.idleSeq,
+            claim.scope, report.externalThreadId, report.taskId, deleted.claimId);
+      }
       this.saveReceipt(claim.id, report);
       this.enqueue(claim.scope, `ack:${report.outboxId}`, report, projectId);
     })();
@@ -618,7 +655,7 @@ export class Journal {
             AND status <> 'running'
             AND (? IS NULL OR turn = ?)
             AND (? IS NULL OR idleSeq <= ?)
-            AND (? IS NULL OR commandId IS NULL OR commandId = ?)
+            AND (? IS NULL OR coalesce(answerId, commandId) IS NULL OR coalesce(answerId, commandId) = ?)
         `).run(
           sent,
           sent,
