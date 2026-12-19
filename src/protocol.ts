@@ -108,7 +108,7 @@ const threadCommand = { ...commandFields, externalThreadId: threadId, expectedTu
 const command = z.discriminatedUnion("kind", [
   z.object({ ...commandFields, kind: z.literal("start"), title: name.optional(), options: startOptions.optional() }),
   z.object({ ...threadCommand, kind: z.literal("message"), delivery: z.enum(["auto", "steer", "queue"]).optional() }),
-  z.object({ ...threadCommand, kind: z.literal("cancel") }),
+  z.object({ ...threadCommand, kind: z.literal("cancel"), createdAt: z.number().int().nonnegative().optional() }),
   z.object({ ...threadCommand, kind: z.literal("answer_interaction"), interactionId: id, interactionResponse }),
 ]);
 const readRequest = z.object({

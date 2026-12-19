@@ -12,11 +12,29 @@ type Redact = (text: string) => string;
 const direct = "This coding thread requires direct confirmation in BB.";
 const stale = "That question is no longer open in BB (it may have already been answered or superseded).";
 
-export async function currentTurn(threads: Threads, threadId: string, signal: AbortSignal) {
+async function latestTurnEvent(threads: Threads, threadId: string, signal: AbortSignal) {
   const [event] = await threads.events.list({
     threadId, types: ["turn/started", "turn/input/accepted", "turn/completed"], order: "desc", limit: "1", signal,
   });
-  return event?.type !== "turn/completed" && event?.scope?.kind === "turn" ? event.scope.turnId : undefined;
+  const turnId = event?.type !== "turn/completed" && event?.scope?.kind === "turn" ? event.scope.turnId : undefined;
+  return { turnId, startedAt: event?.type === "turn/started" ? event.createdAt : undefined };
+}
+
+export async function currentTurn(threads: Threads, threadId: string, signal: AbortSignal) {
+  return (await latestTurnEvent(threads, threadId, signal)).turnId;
+}
+
+export async function activeTurn(threads: Threads, threadId: string, signal: AbortSignal) {
+  const latest = await latestTurnEvent(threads, threadId, signal);
+  if (latest.turnId && latest.startedAt !== undefined) return latest;
+  // An input acceptance can be a steer long after the start. Only use the
+  // timestamp of the turn itself, never thread.updatedAt or the latest input.
+  const timeline = await Promise.resolve().then(() => threads.timeline({
+    threadId, segmentLimit: "1", summaryOnly: "true", signal,
+  })).catch(() => undefined);
+  const row = timeline?.rows.findLast(row => row.kind === "turn" && row.status === "pending" &&
+    row.threadId === threadId && (!latest.turnId || row.turnId === latest.turnId));
+  return { turnId: latest.turnId ?? row?.turnId ?? undefined, startedAt: row?.startedAt ?? row?.createdAt };
 }
 
 export function sanitizeInteraction(row: Interaction, redact: Redact, hidden = false): PendingInteraction {

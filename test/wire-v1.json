@@ -74,7 +74,7 @@
   },
   "v14": {
     "sync": {
-      "runnerVersion": "1.4.1",
+      "runnerVersion": "1.4.2",
       "abilities": [
         "live_read",
         "steer",

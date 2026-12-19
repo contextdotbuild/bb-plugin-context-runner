@@ -34,8 +34,9 @@ function summary(thread: Summary | Thread, { targets, base, redact }: Access) {
 async function search(request: Request, access: Access, budget: number) {
   const { sdk, targets, signal, redact } = access;
   const limit = request.limit ?? 20;
-  const offset = Number(request.cursor ?? 0);
-  if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("Invalid cursor");
+  // Accept the original numeric cursors as well as text search's opaque offset.
+  const offset = Number(/^(?:off:)?(\d+)$/u.exec(request.cursor ?? "0")?.[1]);
+  if (!Number.isSafeInteger(offset)) throw new Error("Invalid cursor");
   const rows: ReturnType<typeof summary>[] = [];
   if (!request.targetIds?.some(id => targets.has(id))) return { kind: "search" as const, threads: rows };
   let bytes = 100;
@@ -62,8 +63,9 @@ async function search(request: Request, access: Access, budget: number) {
   };
   let more = false;
   if (request.query) {
-    // BB returns two ranked groups, without a native offset.
-    const { active, archived } = await sdk.threads.search({ query: request.query, limitPerGroup: "50", signal });
+    // BB has no search offset. Keep the ranked window stable across pages,
+    // counting only eligible rows, including when disabled hits fill page one.
+    const { active, archived } = await sdk.threads.search({ query: request.query, limitPerGroup: "200", signal });
     for (const group of request.includeArchived ? [active, archived] : [active]) {
       if (group.total > group.results.length) clipped = true;
       for (const { thread, matches } of group.results) {
@@ -83,7 +85,8 @@ async function search(request: Request, access: Access, budget: number) {
       }
     }
   }
-  return { kind: "search" as const, threads: rows, nextCursor: more && rows.length ? String(offset + rows.length) : undefined,
+  const nextCursor = more && rows.length ? `${request.query ? "off:" : ""}${offset + rows.length}` : undefined;
+  return { kind: "search" as const, threads: rows, nextCursor,
     truncated: more || clipped };
 }
 

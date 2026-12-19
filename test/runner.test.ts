@@ -475,7 +475,7 @@ test("headless dynamically registers a public client, binds PKCE to the runner, 
   assert.equal(grant.get("resource"), runnerUrl);
   await cli("sync-now");
   assert.deepEqual(observed.syncs[0], { ...fixture.sync, ...fixture.v14.sync });
-  assert.equal(observed.clientVersion, "1.4.1");
+  assert.equal(observed.clientVersion, "1.4.2");
   observed.acceptedAccess = refreshedAccess;
   observed.rotatedRefresh = rotatedRefresh;
   await cli("sync-now");
@@ -2124,7 +2124,8 @@ test("retries a lost stop on the same turn after a steer and preserves later tur
   let startedAt = 10;
   let requestedAt = 11;
   const readTurn = (request: Parameters<Sdk["threads"]["events"]["list"]>[0]) =>
-    [{ seq: request.types?.includes("turn/started") ? startedAt : requestedAt }];
+    [{ seq: request.types?.includes("turn/started") ? startedAt : requestedAt,
+      type: "turn/started", scope: { kind: "turn", turnId: `turn-${startedAt}` }, createdAt: startedAt }];
   harness.sdk.stub("threads.events.list", readTurn);
   let attempts = 0;
   let reachable = false;
@@ -2153,7 +2154,8 @@ test("retries a lost stop on the same turn after a steer and preserves later tur
   startedAt = 20;
   await cli("sync-now");
   assert.equal(attempts, 3);
-  assert.equal(observed.reports.at(-1)?.status, "failed");
+  assert.equal(observed.reports.at(-1)?.status, "running");
+  assert.equal(observed.reports.at(-1)?.turnId, "turn-20");
 });
 
 test("admission rejects a delayed first spawn once a retry claims the command", async t => {
@@ -6718,7 +6720,7 @@ test("Wave 1 negotiates a lightweight sync, refreshes inventory on changes and a
   await cli("sync-now");
   const first = observed.syncs.at(-1)!;
   assert.deepEqual(first.abilities, ["live_read", "steer", "interactions"]);
-  assert.equal(first.runnerVersion, "1.4.1");
+  assert.equal(first.runnerVersion, "1.4.2");
   assert.ok(first.openThreads);
   const lists = harness.inspection.sdk.callsTo("threads.list").length;
   clock.mock.mockImplementation(() => now + 59_999);
@@ -6833,12 +6835,62 @@ test("steer, auto and queue dispatch modes and turn-bound message and stop guard
   assert.equal(harness.inspection.sdk.callsTo("threads.send").length, 3);
   assert.equal(harness.inspection.sdk.callsTo("threads.stop").length, 0);
   assert.equal(observed.reports.at(-1)?.turnId, "new-turn");
-  assert.equal(observed.reports.at(-1)?.status, "failed");
-  assert.equal(observed.reports.at(-1)?.summary, "Skipped stop because the coding thread had already moved on to a newer turn.");
+  assert.equal(observed.reports.at(-1)?.status, "running");
+  assert.equal(observed.reports.at(-1)?.summary, "Skipped stop because the thread moved on to a newer turn.");
+  assert.equal(observed.reports.find(r => r.outboxId === "late")?.status, "failed");
   observed.commands = [command("current", "cancel", undefined, "new-turn")];
   await cli("sync-now");
   assert.equal(harness.inspection.sdk.callsTo("threads.stop").length, 1);
+  assert.equal(observed.reports.at(-1)?.status, "cancelled");
 });
+
+test("start acknowledges and journals the initial BB turn as soon as it is visible", async t => {
+  const { observed, cli, records, storage } = await waveHost(t);
+  records.push({ id: "initial", seq: 1, threadId: "thr_new", createdAt: 10, type: "turn/started",
+    scope: { kind: "turn", turnId: "A" }, data: { providerThreadId: "provider-thread" } });
+  observed.commands = fixture.commands.commands;
+  await cli("sync-now");
+  assert.equal(observed.reports[0].status, "running");
+  assert.equal(observed.reports[0].turnId, "A");
+  assert.deepEqual(storage.database().prepare("SELECT turnId, turnStartedAt FROM tracking WHERE threadId = ?").get("thr_new"),
+    { turnId: "A", turnStartedAt: 10 });
+});
+
+for (const source of ["start event", "timeline", "settled task"] as const) {
+  test(`stop without a turn ID skips newer work using the ${source}`, async t => {
+    const { observed, cli, harness, threads, records, finishTurn } = await waveHost(t);
+    const [start] = fixture.commands.commands;
+    observed.commands = [start];
+    await cli("sync-now");
+    const thread = threads.get("thr_new")!;
+    if (source === "settled task") {
+      finishTurn(thread.id, "A", "Done.");
+      await harness.behavior.emitThreadEvent("thread.idle", { thread: { ...thread, status: "idle" }, lastAssistantText: "Done." });
+      assert.equal(observed.reports.at(-1)?.status, "idle");
+    }
+    if (source === "timeline") {
+      harness.sdk.stub("threads.timeline", async () => ({ rows: [
+        { threadId: thread.id, turnId: "B", kind: "turn", status: "pending", startedAt: 20 },
+      ] }));
+    } else {
+      records.push({ id: "new", seq: records.length + 1, threadId: thread.id, createdAt: 20, type: "turn/started",
+        scope: { kind: "turn", turnId: "B" }, data: { providerThreadId: "provider-thread" } });
+    }
+    const stop = { ...start, kind: "cancel", externalThreadId: thread.id, outboxId: "stop", idempotencyKey: "stop",
+      createdAt: source === "settled task" ? undefined : 19 };
+    observed.commands = [stop];
+    await cli("sync-now");
+    assert.equal(harness.inspection.sdk.callsTo("threads.stop").length, 0);
+    const receipt = observed.reports.at(-1)!;
+    assert.equal(receipt.status, "running");
+    assert.equal(receipt.turnId, "B");
+    assert.equal(receipt.summary, "Skipped stop because the thread moved on to a newer turn.");
+    observed.commands = [{ ...stop, outboxId: "retry", idempotencyKey: "retry", expectedTurnId: "B" }];
+    await cli("sync-now");
+    assert.equal(harness.inspection.sdk.callsTo("threads.stop").length, 1);
+    assert.equal(observed.reports.at(-1)?.status, "cancelled");
+  });
+}
 
 test("live search filters project, visibility, deleted and archived results and includes failures in inventory", async t => {
   const { observed, harness, threads, cli } = await waveHost(t);
@@ -6867,6 +6919,33 @@ test("live search filters project, visibility, deleted and archived results and 
   assert.deepEqual(empty.threads, []);
   assert.equal(list.nextCursor, "1");
   assert.ok((observed.syncs[0].openThreads as {status: string}[]).some(row => row.status === "failed"));
+});
+
+test("live search pages eligible matches beyond 50 disabled hits within the byte budget", async t => {
+  const { observed, harness, threads, cli } = await waveHost(t);
+  const source = threads.get("thr_existing")!;
+  const results = Array.from({ length: 60 }, (_, i) => ({
+    thread: { ...source, id: `thr_${i}`, projectId: i < 50 ? "proj_disabled" : project.id, hasPendingInteraction: false },
+    matches: [{ text: "parser " + "x".repeat(400) }],
+  }));
+  harness.sdk.stub("threads.search", async ({ limitPerGroup }: Parameters<Sdk["threads"]["search"]>[0]) => ({
+    active: { total: results.length, results: results.slice(0, Number(limitPerGroup)) }, archived: { total: 0, results: [] },
+  }));
+  const [search] = fixture.v14.commands.readRequests;
+  const ids: string[] = [];
+  let cursor: unknown;
+  for (let i = 0; i < 10; i++) {
+    observed.readRequests = [{ ...search, requestId: `page-${i}`, cursor, limit: 6, maxBytes: 3000 }];
+    await cli("sync-now");
+    const page = observed.reads.at(-1)!.result!;
+    assert.ok(Buffer.byteLength(JSON.stringify(page)) <= 3000);
+    ids.push(...(page.threads as { externalThreadId: string }[]).map(row => row.externalThreadId));
+    cursor = page.nextCursor;
+    if (!i) assert.ok(cursor);
+    if (!cursor) break;
+  }
+  assert.equal(cursor, undefined);
+  assert.deepEqual(ids, results.slice(50).map(r => r.thread.id));
 });
 
 test("inspect maps every section, excludes raw approval payloads and confines terminals and diffs to the thread", async t => {
@@ -7095,7 +7174,7 @@ for (const kind of ["answer_interaction", "cancel"] as const) {
     await cli("sync-now");
     const skipped = observed.reports.at(-1)!;
     assert.equal(skipped.outboxId, answer.outboxId);
-    assert.equal(skipped.status, "failed");
+    assert.equal(skipped.status, kind === "cancel" ? "running" : "failed");
     assert.equal(harness.inspection.sdk.callsTo("threads.interactions.resolve").length, 0);
     assert.equal(harness.inspection.sdk.callsTo("threads.stop").length, 0);
     observed.commands = [];
@@ -7111,6 +7190,71 @@ for (const kind of ["answer_interaction", "cancel"] as const) {
     assert.equal(observed.reports.at(-1)?.status, "idle");
     assert.equal(observed.reports.at(-1)?.summary, "Finished the original work.");
     assert.equal(observed.reports.at(-1)?.outboxId, start.outboxId);
+  });
+}
+
+for (const via of ["event", "poll", "delayed turn ID"] as const) {
+  test(`queued B lets A ask and receive an answer via ${via}, then reports only B's completion`, async t => {
+    const { observed, cli, harness, threads, requestTurn, acceptTurn, finishTurn } = await waveHost(t);
+    const [start] = fixture.commands.commands;
+    observed.commands = [start];
+    await cli("sync-now");
+    const thread = threads.get("thr_new")!;
+    const emit = harness.behavior.emitThreadEvent;
+    if (via !== "delayed turn ID") {
+      acceptTurn(thread.id, "start", "A");
+      await emit("thread.active", { thread });
+    }
+    let queued: SendInput = [];
+    harness.sdk.stub("threads.send", async ({ mode, input }: Parameters<Sdk["threads"]["send"]>[0]) => {
+      assert.equal(mode, "queue-if-active");
+      queued = input;
+      return { ok: true, delivery: "queued", queuedMessage: makeQueueEntry({ threadId: thread.id, content: input }) };
+    });
+    observed.commands = [{ ...start, kind: "message", delivery: "queue", externalThreadId: thread.id,
+      outboxId: "follow", idempotencyKey: "follow", text: "Check the parser." }];
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.turnId, undefined);
+    if (via === "delayed turn ID") acceptTurn(thread.id, "start", "A");
+    const interaction = { ...question(), turnId: "A" };
+    let pending = true;
+    harness.sdk.stub("threads.interactions.list", async () => pending ? [interaction] : []);
+    harness.sdk.stub("threads.interactions.resolve", async () => {
+      pending = false;
+      return { ...interaction, status: "resolved" };
+    });
+    if (via !== "poll") {
+      await emit("interaction.pending", { thread, interaction });
+    } else {
+      harness.sdk.stub("threads.list", async () => [{ ...thread, hasPendingInteraction: pending }]);
+      observed.commands = [];
+      await cli("sync-now");
+    }
+    const waiting = observed.reports.at(-1)!;
+    assert.equal(waiting.status, "waiting_for_input");
+    assert.equal(waiting.turnId, "A");
+    assert.deepEqual(waiting.pendingInteraction, { ...fixture.v14.report.pendingInteraction, turnId: "A" });
+    const [answer] = fixture.v14.commands.commands;
+    observed.commands = [{ ...answer, expectedTurnId: "A" }];
+    await cli("sync-now");
+    assert.equal(harness.inspection.sdk.callsTo("threads.interactions.resolve").length, 1);
+    assert.equal(observed.reports.at(-1)?.status, "running");
+    assert.equal(observed.reports.at(-1)?.turnId, "A");
+    finishTurn(thread.id, "A", "Previous result.");
+    await emit("thread.idle", { thread: { ...thread, status: "idle" }, lastAssistantText: "Previous result." });
+    assert.equal(observed.reports.at(-1)?.outboxId, answer.outboxId);
+    acceptTurn(thread.id, requestTurn(thread.id, queued), "B");
+    await emit("thread.active", { thread });
+    assert.equal(observed.reports.at(-1)?.turnId, "B");
+    assert.equal(observed.reports.at(-1)?.outboxId, "follow");
+    finishTurn(thread.id, "B", "Parser verified.");
+    await emit("thread.idle", { thread: { ...thread, status: "idle" }, lastAssistantText: "Previous result." });
+    const completion = observed.reports.at(-1)!;
+    assert.equal(completion.status, "idle");
+    assert.equal(completion.turnId, "B");
+    assert.equal(completion.outboxId, "follow");
+    assert.equal(completion.summary, "Parser verified.");
+    assert.ok(!observed.reports.some(r => r.summary === "Previous result."));
   });
 }
 
@@ -7138,7 +7282,7 @@ for (const delivery of ["queue", "auto"] as const) {
     assert.equal(receipt.outboxId, "follow");
     assert.equal(receipt.turnId, undefined);
     await emit("thread.active", { thread });
-    await emit("interaction.pending", { thread, interaction: { ...question(), turnId: "A", id: "previous" } });
+    await emit("interaction.pending", { thread, interaction: { ...question(), turnId: "stale", id: "previous" } });
     finishTurn(thread.id, "A", "Previous result.");
     await emit("thread.idle", { thread: { ...thread, status: "idle" }, lastAssistantText: "Previous result." });
     assert.equal(observed.reports.at(-1), receipt);

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
-import { answerInteraction, currentTurn, waitingProgress } from "./interactions.ts";
+import { activeTurn, answerInteraction, currentTurn, waitingProgress } from "./interactions.ts";
 import { liveRead } from "./reads.ts";
 import { Journal } from "./journal.ts";
 import { McpClient } from "./mcp.ts";
@@ -733,11 +733,11 @@ export class Runner {
     }
   }
 
-  private async latestSequence(threadId: string, type: "turn/started" | "client/turn/requested", signal: AbortSignal) {
+  private async latestEvent(threadId: string, type: "turn/started" | "client/turn/requested", signal: AbortSignal) {
     const [event] = await this.bb.sdk.threads.events.list({
       threadId, types: [type], limit: "1", order: "desc", signal,
     });
-    return event?.seq ?? 0;
+    return event;
   }
 
   private async sendFollowUp(threadId: string, command: Extract<Command, { kind: "message" }>, claimId: number, first: boolean, baseline: number | null, signal: AbortSignal) {
@@ -757,13 +757,6 @@ export class Runner {
     return matchFollowUp(records, reference, fingerprint(command.text))?.turnId;
   }
 
-  private async cancelThread(thread: Thread, sameTurn: boolean, signal: AbortSignal) {
-    if (thread.status === "idle" || thread.status === "error" || thread.status === "stopping") return "cancelled";
-    if (!sameTurn) return "failed";
-    await this.bb.sdk.threads.stop({ threadId: thread.id, signal });
-    return "cancelled";
-  }
-
   private async dispatch(
     command: ClaimedCommand, active: ConnectionState & { scope: string }, targets: Map<string, Target>,
     advertised: ReadonlySet<string>, base: string | null, signal: AbortSignal,
@@ -773,9 +766,10 @@ export class Runner {
     if (!target) throw new RunnerError("Context requested a BB project that is outside the runner's current targets.");
     const known = this.journal.lookup(scope, command);
     let existing: Thread | undefined;
+    let tracked: Tracking | undefined;
     let nativeAnswer = false;
     if (command.kind !== "start" && !(known?.status && known.threadId)) {
-      const tracked = this.journal.tracked(scope, command.externalThreadId);
+      tracked = this.journal.tracked(scope, command.externalThreadId);
       const sameTask = tracked?.taskId === command.taskId;
       // A first native answer must name the live question and its turn. Stops always require tracking.
       nativeAnswer = !tracked && command.kind === "answer_interaction";
@@ -830,11 +824,12 @@ export class Runner {
       }
     }
 
-    const turn = existing && command.kind === "cancel"
-      ? await this.latestSequence(existing.id, "turn/started", signal)
+    const startEvent = existing && command.kind === "cancel"
+      ? await this.latestEvent(existing.id, "turn/started", signal) : undefined;
+    const baseline = command.kind === "cancel" ? startEvent?.seq ?? 0
       : existing && command.kind === "message" && !known
-        ? await this.latestSequence(existing.id, "client/turn/requested", signal) : null;
-    const { claim, first } = this.journal.claim(scope, command, turn);
+        ? (await this.latestEvent(existing.id, "client/turn/requested", signal))?.seq ?? 0 : null;
+    const { claim, first } = this.journal.claim(scope, command, baseline);
     const reportCommandFailure = async (summary: string, rejectedAfterAdmission = false) => {
       if (!this.journal.failCommand(claim, target.id, {
         contractVersion: version, outboxId: command.outboxId, taskId: command.taskId, status: "failed", summary,
@@ -853,6 +848,9 @@ export class Runner {
     const completed = Boolean(status && externalThreadId);
     let control: Awaited<ReturnType<typeof answerInteraction>> | undefined;
     let acceptedTurnId: string | undefined;
+    let precedingId: string | undefined;
+    let awaitingStart = false;
+    let dispatchedAt: number | undefined;
     if (!completed) {
       try {
         if (command.kind === "start") {
@@ -867,6 +865,7 @@ export class Runner {
           }
           if (!externalThreadId) {
             if (command.optionRefusal) throw new RunnerError(command.optionRefusal, true);
+            dispatchedAt = Date.now();
             externalThreadId = await this.spawn(command, target, scope, claim.id, Boolean(claim.attemptToken), signal);
           }
           status = "running";
@@ -885,21 +884,40 @@ export class Runner {
             }
             control = await answerInteraction(this.bb.sdk.threads, existing, command, text => this.redact(text), signal);
             status = control.progress.status;
-          } else {
-            const bound = command.expectedTurnId && (command.kind === "cancel" || (existing.status !== "idle" && existing.status !== "error"));
-            const turnId = bound ? await currentTurn(this.bb.sdk.threads, existing.id, signal) : undefined;
-            if (bound && command.expectedTurnId !== turnId) {
-              status = "failed";
-              const summary = command.kind === "cancel"
-                ? "Skipped stop because the coding thread had already moved on to a newer turn."
-                : "Skipped message because the coding thread had already moved on to a newer turn.";
-              control = { applied: false, progress: { status, turnId, summary } };
-            } else if (command.kind === "message") {
-              acceptedTurnId = await this.sendFollowUp(existing.id, command, claim.id, first, claim.baseline, signal);
+          } else if (command.kind === "cancel") {
+            const live = await activeTurn(this.bb.sdk.threads, existing.id, signal);
+            const startedAt = live.startedAt ?? (startEvent?.scope?.kind === "turn" &&
+              startEvent.scope.turnId === live.turnId ? startEvent.createdAt : undefined) ??
+              (live.turnId && tracked?.turnId === live.turnId ? tracked.turnStartedAt : undefined);
+            const settled = tracked && (tracked.status === "idle" || tracked.status === "done" || tracked.status === "failed");
+            const newerThanStop = command.createdAt !== undefined && startedAt != null && startedAt > command.createdAt;
+            const changed = command.expectedTurnId ? command.expectedTurnId !== live.turnId
+              : newerThanStop || settled || (live.turnId && tracked?.turnId && tracked.turnId !== live.turnId);
+            if (existing.status === "idle" || existing.status === "error" || existing.status === "stopping") {
+              status = "cancelled";
+            } else if (changed || claim.baseline !== baseline) {
               status = "running";
+              control = { applied: false, progress: { status, turnId: live.turnId,
+                summary: "Skipped stop because the thread moved on to a newer turn." } };
             } else {
-              status = await this.cancelThread(existing, claim.baseline !== null && turn === claim.baseline, signal);
-              if (status === "failed") control = { applied: false, progress: { status } };
+              signal.throwIfAborted();
+              await this.bb.sdk.threads.stop({ threadId: existing.id, signal });
+              status = "cancelled";
+            }
+          } else {
+            const inFlight = existing.status !== "idle" && existing.status !== "error";
+            const turnId = inFlight ? await currentTurn(this.bb.sdk.threads, existing.id, signal) : undefined;
+            if (command.expectedTurnId && inFlight && command.expectedTurnId !== turnId) {
+              status = "failed";
+              control = { applied: false, progress: { status, turnId,
+                summary: "Skipped message because the coding thread had already moved on to a newer turn." } };
+            } else {
+              acceptedTurnId = await this.sendFollowUp(existing.id, command, claim.id, first, claim.baseline, signal);
+              if (!acceptedTurnId && inFlight) {
+                awaitingStart = true;
+                precedingId = turnId;
+              }
+              status = "running";
             }
           }
         }
@@ -923,15 +941,18 @@ export class Runner {
     if (!externalThreadId || !status) throw new RunnerError("BB could not confirm delivery of a Context command.");
     // Turn IDs live on BB events, not on the thread DTO. A delayed event must
     // never prevent journalling an already dispatched command.
-    const turnId = !completed && command.kind === "start" && status === "running"
-      ? await currentTurn(this.bb.sdk.threads, externalThreadId, signal).catch(() => undefined) : acceptedTurnId;
+    const initial = !completed && command.kind === "start" && status === "running"
+      ? await activeTurn(this.bb.sdk.threads, externalThreadId, signal).catch(() => undefined) : undefined;
+    const turnId = initial?.turnId ?? acceptedTurnId;
     const report = {
       contractVersion: version, outboxId: command.outboxId, taskId: command.taskId, status, turnId, ...control?.progress,
       externalThreadId, externalThreadUrl: threadUrl(base, externalThreadId),
     } as const;
     if (completed) this.journal.enqueue(scope, `ack:${command.outboxId}`, report, target.id);
     else if (control && (!nativeAnswer || !control.applied)) this.journal.acknowledgeControl(claim, target.id, report, control.applied);
-    else this.journal.complete(claim, target.id, report, command.kind === "message" ? fingerprint(command.text) : null, !active.extendedSync);
+    else this.journal.complete(claim, target.id, report, command.kind === "message" ? fingerprint(command.text) : null,
+      !active.extendedSync, { startedAt: command.kind === "start" ? initial?.startedAt ?? dispatchedAt : undefined,
+        precedingId, awaitingStart });
     await this.flush(active, scope, targets, signal);
     return externalThreadId;
   }
@@ -1192,6 +1213,17 @@ export class Runner {
     }
     const reference = followUpReference(followUpClaimId, tracked.taskId);
     const match = matchFollowUp(records, reference, followUpTextHash);
+    // The preceding turn can block the queue on a question. Forward only
+    // its live interaction, leaving acceptance and output tied to the reference.
+    if (!match?.acceptance && event && "interaction" in event && tracked.awaitingTurnStart) {
+      const { interaction } = event;
+      if (interaction.status === "pending" && interaction.threadId === thread.id &&
+          interaction.turnId && (!tracked.turnId || interaction.turnId === tracked.turnId) &&
+          (interaction.expiresAt == null || interaction.expiresAt > Date.now()) &&
+          (await activeTurn(this.bb.sdk.threads, thread.id, signal)).turnId === interaction.turnId) {
+        return this.interaction(thread, interaction);
+      }
+    }
     if (!match) return false;
     const { approvedInput, request, acceptance, turnId } = match;
     const { requestId } = request.data;
@@ -1241,6 +1273,7 @@ export class Runner {
       return false;
     }
     if (!acceptance || !turnId) return thread.status !== "error";
+    if (tracked.awaitingTurnStart) this.journal.acceptFollowUp(followUpClaimId, turnId);
     const hasBackgroundAgents = (thread.activeBackgroundAgentCount ?? 0) > 0;
     if (completion && hasBackgroundAgents) {
       if (mixedInput) {
