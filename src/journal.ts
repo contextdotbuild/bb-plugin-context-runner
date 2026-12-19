@@ -322,6 +322,15 @@ export class Journal {
     })();
   }
 
+  queuedClaimId(scope: string, tracked: Tracking) {
+    // Retries have no message reference or text hash. Keep them on the ordinary
+    // turn observer and resolve the queued claim through its original outbox ID.
+    if (tracked.followUpClaimId !== null) return tracked.followUpClaimId;
+    if (!tracked.commandId) return;
+    return this.db.prepare(`SELECT claimId FROM claim_keys JOIN runner_queued_followups USING (claimId)
+      WHERE scope = ? AND key = ?`).pluck().get(scope, `outbox:${tracked.commandId}`) as number | undefined;
+  }
+
   queuedFollowUp(claimId: number) {
     return this.db.prepare("SELECT * FROM runner_queued_followups WHERE claimId = ?").get(claimId) as QueuedFollowUp | undefined;
   }
@@ -334,7 +343,7 @@ export class Journal {
   // Resolving or skipping a control does not start a new turn. Preserve the
   // follow-up and idle cursors that fence output from unrelated BB turns.
   acknowledgeControl(claim: Claim, projectId: string, report: ThreadReport & { taskId: string; outboxId: string },
-    updateStatus: boolean, deleted?: { claimId: number; idleSeq: number }) {
+    updateStatus: boolean, deleted?: { claimId: number; turn: number; idleSeq: number }) {
     this.db.transaction(() => {
       this.db.prepare("UPDATE claims SET threadId = ?, status = ? WHERE id = ?")
         .run(report.externalThreadId, report.status, claim.id);
@@ -349,10 +358,11 @@ export class Journal {
         this.db.prepare(`UPDATE tracking SET status = ?, awaitingTurnStart = 0, waitingBackground = 0,
           followUpClaimId = ?, commandId = coalesce(?, commandId), answerId = ?, legacyCommand = coalesce(?, legacyCommand),
           turnId = ?, turnStartedAt = ?, idleSeq = ?, reconcileSeq = ?
-          WHERE scope = ? AND threadId = ? AND taskId = ? AND followUpClaimId = ? AND awaitingTurnStart = 1`)
+          WHERE scope = ? AND threadId = ? AND taskId = ? AND turn = ? AND awaitingTurnStart = 1`)
           .run(report.status, prior?.followUpClaimId ?? null, prior?.commandId ?? null, prior?.answerId ?? null, prior?.legacyCommand ?? null,
             report.turnId ?? null, prior?.turnStartedAt ?? null, deleted.idleSeq, deleted.idleSeq,
-            claim.scope, report.externalThreadId, report.taskId, deleted.claimId);
+            claim.scope, report.externalThreadId, report.taskId, deleted.turn);
+        this.db.prepare("DELETE FROM runner_queued_followups WHERE claimId = ?").run(deleted.claimId);
       }
       this.saveReceipt(claim.id, report);
       this.enqueue(claim.scope, `ack:${report.outboxId}`, report, projectId);

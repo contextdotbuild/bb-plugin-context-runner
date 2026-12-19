@@ -485,8 +485,8 @@ test("headless dynamically registers a public client, binds PKCE to the runner, 
   assert.equal(grant.get("code"), code);
   assert.equal(grant.get("resource"), runnerUrl);
   await cli("sync-now");
-  assert.deepEqual(observed.syncs[0], { ...fixture.sync, runnerVersion: "1.5.1", abilities: ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"] });
-  assert.equal(observed.clientVersion, "1.5.1");
+  assert.deepEqual(observed.syncs[0], { ...fixture.sync, runnerVersion: "1.5.2", abilities: ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"] });
+  assert.equal(observed.clientVersion, "1.5.2");
   observed.acceptedAccess = refreshedAccess;
   observed.rotatedRefresh = rotatedRefresh;
   await cli("sync-now");
@@ -6740,7 +6740,7 @@ test("Wave 1 negotiates a lightweight sync, refreshes inventory on changes and a
   await cli("sync-now");
   const first = observed.syncs.at(-1)!;
   assert.deepEqual(first.abilities, ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"]);
-  assert.equal(first.runnerVersion, "1.5.1");
+  assert.equal(first.runnerVersion, "1.5.2");
   assert.ok(first.openThreads);
   const lists = harness.inspection.sdk.callsTo("threads.list").length;
   clock.mock.mockImplementation(() => now + 59_999);
@@ -7162,7 +7162,8 @@ test("a first native answer requires a live, turn-bound, answerable question and
   assert.equal((observed.reads[0].result!.interactions as typeof fixture.v14.report.pendingInteraction[])[0].questions[0].allowFreeText, false);
   observed.readRequests = [];
   observed.commands = [{ ...answer, kind: "cancel", outboxId: "native-stop", idempotencyKey: "native-stop" }];
-  assert.match((await run("sync-now")).stderr!, /outside this task's scope/);
+  await cli("sync-now");
+  assert.equal(observed.reports.at(-1)?.status, "idle");
   assert.equal(harness.inspection.sdk.callsTo("threads.stop").length, 0);
   assert.equal(harness.inspection.sdk.callsTo("threads.interactions.resolve").length, 0);
   interaction.payload.questions[0].allowFreeText = true;
@@ -7874,7 +7875,7 @@ test("v1.5.1 native BB archive reports idle and unarchive explicitly clears the 
 });
 
 for (const running of [false, true]) {
-  test(`v1.5.1 deleting a scheduled follow-up ${running ? "restores the preceding turn" : "settles idle"} after reload`, async t => {
+  test(`v1.5.2 deleting a scheduled follow-up ${running ? "restores the preceding turn" : "settles idle"} after reload`, async t => {
     const host = await waveHost(t);
     const { observed, harness, threads, cli, finishTurn, acceptTurn, reload } = host;
     observed.commands = [waveStart];
@@ -7894,13 +7895,15 @@ for (const running of [false, true]) {
     }));
     observed.commands = [operation("message", "scheduled-follow", { externalThreadId: thread.id, sendAt })];
     await cli("sync-now");
-    assert.equal(observed.reports.at(-1)?.status, "running");
+    assert.equal(observed.reports.at(-1)?.status, running ? "running" : "queued");
+    assert.equal(observed.reports.at(-1)?.turnId, undefined);
     const tracking = () => host.storage.database().prepare(
       "SELECT commandId, status, followUpClaimId, awaitingTurnStart, turnId FROM tracking WHERE threadId = ?"
     ).get(thread.id) as { commandId: string; status: string; awaitingTurnStart: number; followUpClaimId: number | null; turnId: string | null };
     const before = tracking();
     assert.equal(before.awaitingTurnStart, 1);
     assert.ok(before.followUpClaimId);
+    assert.equal(before.status, running ? "running" : "queued");
     const next = await reload();
     next.sdk.stub("threads.queuedMessages.delete", () => ({ ok: true }));
     const remove = (queuedMessageId: string) => operation("control", "delete-" + queuedMessageId, {
@@ -7908,7 +7911,7 @@ for (const running of [false, true]) {
     });
     observed.commands = [remove("unrelated")];
     await cli("sync-now");
-    assert.equal(observed.reports.at(-1)?.status, "running");
+    assert.equal(observed.reports.at(-1)?.status, running ? "running" : "queued");
     assert.deepEqual(tracking(), before);
     observed.commands = [remove("scheduled")];
     await cli("sync-now");
@@ -7949,4 +7952,126 @@ test("v1.5.1 catalog omits empty and fully filtered selects and the wire rejects
   assert.deepEqual(sync.runOptions?.models?.[0].sessionOptions, [{ id: "valid", kind: "select", label: "Valid", values: ["ok"] }]);
   assert.equal(syncInput.safeParse({ ...sync, runOptions: { models: [{ id: "test",
     sessionOptions: [{ id: "empty", kind: "select", values: [] }] }] } }).success, false);
+});
+
+test("v1.5.2 deleting a scheduled retry after reload settles the failed thread idle", async t => {
+  const host = await waveHost(t);
+  const { observed, harness, threads, cli, failTurn, reload } = host;
+  observed.commands = [waveStart];
+  await cli("sync-now");
+  const thread = { ...threads.get("thr_new")!, status: "error" as const, latestAttentionAt: 42 };
+  threads.set(thread.id, thread);
+  failTurn(thread.id, "failed-turn");
+  await harness.behavior.emitThreadEvent("thread.failed", { thread, error: "Provider failed." });
+  assert.equal(observed.reports.at(-1)?.status, "failed");
+
+  const sendAt = Date.now() + 60_000;
+  const queuedMessageId = "scheduled-retry";
+  harness.sdk.stub("threads.retry", () => ({
+    ok: true, delivery: "queued", turnRequestId: "request", attempt: 2, queuedMessageId, sendAt, waitingOn: { kind: "time" },
+  }));
+  observed.commands = [operation("control", "retry", { externalThreadId: thread.id, action: "retry", controlParams: { sendAt } })];
+  await cli("sync-now");
+  assert.deepEqual(harness.inspection.sdk.callsTo("threads.retry")[0][0], { threadId: thread.id, sendAt });
+  assert.equal(observed.reports.at(-1)?.status, "queued");
+  const next = await reload();
+  const tracking = () => host.storage.database().prepare(
+    "SELECT status, awaitingTurnStart, turnId, followUpClaimId FROM tracking WHERE threadId = ?"
+  ).get(thread.id);
+  assert.equal(host.storage.database().prepare("SELECT queuedMessageId FROM runner_queued_followups").pluck().get(), queuedMessageId);
+  next.sdk.stub("threads.queuedMessages.delete", () => ({ ok: true }));
+  for (const id of ["unrelated", queuedMessageId]) {
+    observed.commands = [operation("control", "delete-" + id, {
+      externalThreadId: thread.id, action: "queue_delete", controlParams: { queuedMessageId: id },
+    })];
+    await cli("sync-now");
+    assert.deepEqual(next.inspection.sdk.callsTo("threads.queuedMessages.delete").at(-1)?.[0], { threadId: thread.id, queuedMessageId: id });
+    assert.equal(observed.reports.at(-1)?.status, id === queuedMessageId ? "idle" : "queued");
+  }
+  const settled = { status: "idle", awaitingTurnStart: 0, turnId: null, followUpClaimId: null };
+  assert.deepEqual(tracking(), settled);
+  assert.equal(host.storage.database().prepare("SELECT count(*) FROM runner_queued_followups").pluck().get(), 0);
+  const count = observed.reports.length;
+  observed.commands = [];
+  await reload();
+  await cli("sync-now");
+  assert.deepEqual(tracking(), settled);
+  assert.equal(observed.reports.length, count);
+});
+
+for (const scenario of ["matching", "ID only", "timestamp only", "wrong ID", "newer", "unknown start", "unbound", "idle", "disabled"] as const) {
+  test(`v1.5.2 Stop on a watched native thread: ${scenario}`, async t => {
+    const { harness, observed, threads, records, cli, run, storage, acceptTurn } = await waveHost(t);
+    const externalThreadId = "thr_existing";
+    const thread = threads.get(externalThreadId)!;
+    if (scenario === "idle") threads.set(thread.id, { ...thread, status: "idle" });
+    if (scenario === "disabled") observed.disabledTargetIds = [thread.projectId];
+    if (scenario === "unknown start") acceptTurn(thread.id, "steer", "current");
+    else records.push({ id: "start", seq: 1, threadId: thread.id, createdAt: 20, type: "turn/started",
+      scope: { kind: "turn", turnId: "current" }, data: { providerThreadId: "provider" } });
+    const shouldStop = scenario === "matching" || scenario === "timestamp only" || scenario === "ID only";
+    observed.commands = [operation("cancel", "stop-native", {
+      externalThreadId, expectedTurnId: scenario === "timestamp only" || scenario === "unbound" ? undefined
+        : scenario === "wrong ID" ? "previous" : "current",
+      createdAt: scenario === "ID only" || scenario === "unbound" ? undefined : scenario === "newer" ? 19 : 21,
+    })];
+    if (scenario === "disabled") {
+      assert.match((await run("sync-now")).stderr!, /outside the runner's current targets/);
+    } else {
+      await cli("sync-now");
+      const receipt = observed.reports.at(-1)!;
+      assert.equal(receipt.outboxId, "stop-native");
+      assert.equal(receipt.status, shouldStop ? "cancelled"
+        : scenario === "idle" ? "idle" : "running");
+      if (receipt.status === "running") assert.equal(receipt.turnId, "current");
+    }
+    const stops = harness.inspection.sdk.callsTo("threads.stop");
+    assert.deepEqual(stops.map(([args]) => (args as { threadId: string }).threadId),
+      shouldStop ? [thread.id] : []);
+    assert.equal(storage.database().prepare("SELECT count(*) FROM tracking").pluck().get(), 0);
+  });
+}
+
+test("v1.5.2 deleting a scheduled retry stays idle when the failed thread has no event history", async t => {
+  const { observed, harness, threads, cli, reload } = await waveHost(t);
+  const externalThreadId = "thr_existing";
+  threads.set(externalThreadId, { ...threads.get(externalThreadId)!, status: "error" });
+  const sendAt = Date.now() + 60_000;
+  const queuedMessageId = "retry-no-events";
+  harness.sdk.stub("threads.retry", () => ({ delivery: "queued", queuedMessageId, sendAt, turnRequestId: "next" }));
+  harness.sdk.stub("threads.queuedMessages.delete", () => ({ ok: true }));
+  observed.commands = [
+    operation("control", "retry", { externalThreadId, action: "retry", controlParams: { sendAt } }),
+    operation("control", "delete", { externalThreadId, action: "queue_delete", controlParams: { queuedMessageId } }),
+  ];
+  await cli("sync-now");
+  observed.commands = [];
+  await reload();
+  await cli("sync-now");
+  assert.deepEqual(observed.reports.map(r => r.status), ["queued", "idle"]);
+});
+
+test("v1.5.2 a scheduled follow-up only starts when BB accepts that message", async t => {
+  const { observed, harness, threads, cli, requestTurn, acceptTurn, finishTurn, reload } = await waveHost(t);
+  const externalThreadId = "thr_existing";
+  const thread = threads.get(externalThreadId)!;
+  threads.set(thread.id, { ...thread, status: "idle" });
+  let scheduled: SendInput = [];
+  const sendAt = Date.now() + 60_000;
+  harness.sdk.stub("threads.send", ({ input }: Parameters<Sdk["threads"]["send"]>[0]) => {
+    scheduled = input;
+    return { ok: true, delivery: "queued", queuedMessage: makeQueueEntry({ threadId: thread.id, content: input, sendAt }) };
+  });
+  observed.commands = [operation("message", "scheduled", { externalThreadId, sendAt })];
+  await cli("sync-now");
+  observed.commands = [];
+  threads.set(thread.id, thread);
+  acceptTurn(thread.id, "other", "unrelated");
+  await cli("sync-now");
+  assert.deepEqual(observed.reports.map(r => r.status), ["queued"]);
+  finishTurn(thread.id, "unrelated", "Other work.");
+  acceptTurn(thread.id, requestTurn(thread.id, scheduled), "scheduled-turn");
+  await reload();
+  await cli("sync-now");
+  assert.deepEqual(observed.reports.map(r => [r.status, r.turnId]), [["queued", undefined], ["running", "scheduled-turn"]]);
 });

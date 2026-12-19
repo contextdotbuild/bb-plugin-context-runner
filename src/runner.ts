@@ -872,11 +872,12 @@ export class Runner {
       const live = await currentTurn(this.bb.sdk.threads, thread.id, signal);
       // The prior execution may be active before BB has published its first turn event.
       if ((!live || !tracked.turnId || live === tracked.turnId) && (tracked.turnId || pending?.commandId || pending?.answerId)) {
-        return { claimId, running: true, turnId: live ?? tracked.turnId ?? undefined, idleSeq: 0 };
+        return { claimId, turn: tracked.turn, running: true, turnId: live ?? tracked.turnId ?? undefined, idleSeq: 0 };
       }
     }
     const [last] = await this.bb.sdk.threads.events.list({ threadId: thread.id, limit: "1", order: "desc", signal });
-    return { claimId, running: false, idleSeq: last?.seq ?? 0 };
+    // Zero means unresolved. An empty history must not replay the old failure after deletion.
+    return { claimId, turn: tracked.turn, running: false, idleSeq: Math.max(1, last?.seq ?? 0) };
   }
 
   private async dispatch(
@@ -901,9 +902,9 @@ export class Runner {
     if (command.kind !== "start" && !(known?.status && known.threadId)) {
       tracked = this.journal.tracked(scope, command.externalThreadId);
       const sameTask = tracked?.taskId === command.taskId;
-      // A first native answer must name the live question and its turn. Stops always require tracking.
+      // A first native answer or stop must be verified against live BB state below.
       nativeAnswer = !tracked && command.kind === "answer_interaction";
-      const nativeControl = command.kind === "control" && active.extendedSync;
+      const nativeControl = active.extendedSync && (command.kind === "control" || (!tracked && command.kind === "cancel"));
       const wasOffered = advertised.has(command.externalThreadId) ||
         this.journal.wasInDirectory(scope, command.externalThreadId, target.id);
       const stillNeedsThread = tracked && (tracked.status === "queued" || tracked.status === "running" || tracked.status === "waiting_for_input");
@@ -1013,12 +1014,12 @@ export class Runner {
         } else if (existing) {
           externalThreadId = existing.id;
           if (command.kind === "control") {
-            if (command.action === "queue_delete" && tracked?.taskId === command.taskId &&
-                tracked.awaitingTurnStart && tracked.followUpClaimId !== null) {
-              deleted = await this.pendingDeletion(existing, tracked, tracked.followUpClaimId,
+            if (command.action === "queue_delete" && tracked?.taskId === command.taskId && tracked.awaitingTurnStart) {
+              const claimId = this.journal.queuedClaimId(scope, tracked);
+              if (claimId !== undefined) deleted = await this.pendingDeletion(existing, tracked, claimId,
                 command.controlParams!.queuedMessageId!, signal);
             }
-            const { skipped, ...progress } = await applyControl(this.bb.sdk.threads, existing, command, signal);
+            const { skipped, queuedMessageId: retryId, ...progress } = await applyControl(this.bb.sdk.threads, existing, command, signal);
             if (skipped) deleted = undefined;
             if (deleted) {
               progress.status = deleted.running ? "running" : "idle";
@@ -1029,6 +1030,7 @@ export class Runner {
             }
             status = progress.status;
             if (command.action === "retry" && (progress.turnStartedAt !== undefined || status === "queued")) {
+              queuedMessageId = retryId;
               acceptedTurnId = progress.turnId;
               dispatchedAt = progress.turnStartedAt;
               awaitingStart = status === "queued";
@@ -1054,12 +1056,17 @@ export class Runner {
             const newerThanStop = command.createdAt !== undefined && startedAt != null && startedAt > command.createdAt;
             const changed = command.expectedTurnId ? command.expectedTurnId !== live.turnId
               : newerThanStop || settled || (live.turnId && tracked?.turnId && tracked.turnId !== live.turnId);
-            if (existing.status === "idle" || existing.status === "error" || existing.status === "stopping") {
+            // Without prior tracking, a matching ID cannot override the stop's timestamp.
+            const unverified = !tracked && (command.createdAt === undefined ? !command.expectedTurnId : startedAt == null);
+            if (!tracked && (existing.status !== "active" || !live.turnId)) {
+              status = "idle";
+            } else if (existing.status === "idle" || existing.status === "error" || existing.status === "stopping") {
               status = "cancelled";
-            } else if (changed || claim.baseline !== baseline) {
+            } else if (changed || (!tracked && newerThanStop) || unverified || claim.baseline !== baseline) {
               status = "running";
               control = { applied: false, progress: { status, turnId: live.turnId,
-                summary: "Skipped stop because the thread moved on to a newer turn." } };
+                summary: unverified ? "Skipped stop because BB could not verify the requested turn."
+                  : "Skipped stop because the thread moved on to a newer turn." } };
             } else {
               signal.throwIfAborted();
               await this.bb.sdk.threads.stop({ threadId: existing.id, signal });
@@ -1082,7 +1089,7 @@ export class Runner {
                 awaitingStart = true;
                 precedingId = turnId;
               }
-              status = "running";
+              status = command.sendAt !== undefined && !inFlight && awaitingStart ? "queued" : "running";
             }
           }
         }
@@ -2643,8 +2650,9 @@ export class Runner {
       const thread = (await this.bb.sdk.threads.list({ threadIds: [tracked.threadId], archived: false, signal }))[0]
         ?? (await this.bb.sdk.threads.list({ threadIds: [tracked.threadId], archived: true, signal }))[0];
       if (!thread) continue;
-      if (tracked.status === "queued") {
+      if (tracked.status === "queued" && tracked.followUpClaimId === null) {
         // The old failed turn can remain visible until the scheduled retry starts.
+        if (thread.status === "idle" || thread.status === "error") continue;
         const live = await activeTurn(this.bb.sdk.threads, thread.id, signal);
         if (live.turnId) await this.observe(thread, { status: "running", turnId: live.turnId,
           turnStartedAt: live.startedAt ?? Date.now() }, `active:${live.turnId}`);
@@ -2690,7 +2698,7 @@ export class Runner {
             if (await this.observeFollowUp(dto, tracked, { interaction })) inFlight = true;
           }
         } else {
-          inFlight = await this.observeFollowUp(dto, tracked);
+          inFlight = await this.observeFollowUp(dto, tracked, tracked.status === "queued" ? { active: true } : undefined);
         }
         if (thread.archivedAt !== null) {
           const after = this.journal.tracked(scope, thread.id, tracked.taskId);
