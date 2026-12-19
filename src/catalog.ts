@@ -49,10 +49,10 @@ function describe(providerId: string, entry: Descriptor, tiers?: { id: string }[
     .filter(level => reasoningLevelOption.safeParse(level).success))].slice(0, 12);
   const serviceTiers = [...new Set((entry.serviceTiers ?? entry.supportedServiceTiers ?? tiers ?? [])
     .map(tier => typeof tier === "string" ? tier : tier.id).filter(valid))].slice(0, 8);
-  const sessionOptions = entry.sessionOptions?.filter(o => valid(o.id)).slice(0, 12).map(o => ({
+  const sessionOptions = entry.sessionOptions?.filter(o => valid(o.id)).map(o => ({
     id: o.id, label: bounded(o.label, 120) || undefined, kind: o.type,
     values: o.type === "select" ? o.values.map(v => v.id).filter(valid).slice(0, 16) : undefined,
-  }));
+  })).filter(o => o.kind !== "select" || o.values?.length).slice(0, 12);
   return {
     id: entry.model, providerId, name: bounded(entry.displayName, runOptionNameLimit) || undefined,
     reasoningLevels: reasoningLevels.length ? reasoningLevels : undefined,

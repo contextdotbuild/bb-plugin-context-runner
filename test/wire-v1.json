@@ -10,6 +10,7 @@
       {
         "externalThreadId": "thr_existing",
         "title": "Existing work",
+        "archived": false,
         "targetName": "Example repo",
         "url": "https://example.getbb.app/?thread=thr_existing",
         "status": "running",
