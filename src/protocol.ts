@@ -52,7 +52,7 @@ const runOptions = z.strictObject({
     defaultServiceTier: runOptionId.optional(),
     sessionOptions: z.array(z.strictObject({
       id: runOptionId, label: bounded(120).optional(), kind: z.enum(["select", "boolean"]),
-      values: z.array(runOptionId).max(16).optional(),
+      values: z.array(runOptionId).min(1).max(16).optional(),
     }).refine(option => (option.kind === "select") === !!option.values)).max(12).optional(),
   })).max(runOptionModelLimit).optional(),
   hosts: z.array(z.strictObject({ id, name, online: z.boolean().optional() })).max(32).optional(),

@@ -282,12 +282,17 @@ export class McpClient {
           defaultReasoningLevel: levels?.includes(defaultReasoningLevel ?? "") ? defaultReasoningLevel : undefined };
       }),
     };
+    // Strict pre-lifecycle servers also reject archive flags on inventory rows.
+    const { openThreads, threadDirectoryPage } = base;
+    const withoutArchive = (rows: NonNullable<typeof openThreads>) => rows.map(({ archived, ...row }) => row);
+    const legacy = { ...base, openThreads: openThreads && withoutArchive(openThreads),
+      threadDirectoryPage: threadDirectoryPage && { ...threadDirectoryPage, threads: withoutArchive(threadDirectoryPage.threads) } };
     const candidates = [
       { generation: 2, data: args.data },
       ...(waitMs && !claimOnly ? [{ generation: 2, data: { ...args.data, waitMs: undefined } }] : []),
-      { generation: 1, data: { ...base, runnerVersion, abilities: abilities?.slice(0, 3), runOptions: older } },
-      { generation: 0, data: { ...base, runOptions: older } },
-      ...(older ? [{ generation: 0, data: { ...base, runOptions: undefined } }] : []),
+      { generation: 1, data: { ...legacy, runnerVersion, abilities: abilities?.slice(0, 3), runOptions: older } },
+      { generation: 0, data: { ...legacy, runOptions: older } },
+      ...(older ? [{ generation: 0, data: { ...legacy, runOptions: undefined } }] : []),
     ];
     for (const { generation, data } of candidates) {
       if (generation > this.syncGeneration || (claimOnly && generation !== 2)) continue;
