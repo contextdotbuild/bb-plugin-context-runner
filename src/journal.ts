@@ -243,11 +243,12 @@ export class Journal {
 
   // Resolving or skipping a control does not start a new turn. Preserve the
   // follow-up and idle cursors that fence output from unrelated BB turns.
-  acknowledgeControl(claim: Claim, projectId: string, report: ThreadReport & { taskId: string; outboxId: string }) {
+  acknowledgeControl(claim: Claim, projectId: string, report: ThreadReport & { taskId: string; outboxId: string }, applied: boolean) {
     this.db.transaction(() => {
       this.db.prepare("UPDATE claims SET threadId = ?, status = ? WHERE id = ?")
         .run(report.externalThreadId, report.status, claim.id);
-      this.db.prepare(`
+      // A skipped command gets its own receipt, but never owns later observations.
+      if (applied) this.db.prepare(`
         UPDATE tracking SET status = ?, commandId = ?
         WHERE scope = ? AND threadId = ? AND taskId = ?
       `).run(report.status, report.outboxId, claim.scope, report.externalThreadId, report.taskId);

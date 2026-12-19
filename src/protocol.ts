@@ -91,6 +91,7 @@ const pendingInteraction = z.strictObject({
   answerableFromContext: z.boolean(), summary: bounded(1000).optional(),
   questions: z.array(z.strictObject({
     questionId: id, header: bounded(120).optional(), prompt: bounded(1000), multiSelect: z.boolean().optional(),
+    allowFreeText: z.boolean().optional(),
     options: z.array(z.strictObject({ label: bounded(200), description: bounded(500).optional() })).max(12).optional(),
   })).max(10).optional(),
 }).refine(p => p.answerableFromContext === (p.kind === "user_question" || p.kind === "plan_confirmation") &&
@@ -101,7 +102,7 @@ const interactionResponse = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("user_question"), answers: z.array(z.strictObject({
     questionId: id, selectedLabels: z.array(bounded(200)).max(12).optional(), text: bounded(2000).optional(),
   }).refine(a => a.text || a.selectedLabels?.length)).min(1).max(10) }),
-  z.strictObject({ kind: z.literal("plan_confirmation"), decision: z.enum(["approve", "reject"]), note: bounded(2000).optional() }),
+  z.strictObject({ kind: z.literal("plan_confirmation"), decision: z.enum(["approve", "reject"]) }),
 ]);
 const threadCommand = { ...commandFields, externalThreadId: threadId, expectedTurnId: id.optional(), options: z.never().optional() };
 const command = z.discriminatedUnion("kind", [

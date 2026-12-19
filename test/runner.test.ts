@@ -475,7 +475,7 @@ test("headless dynamically registers a public client, binds PKCE to the runner, 
   assert.equal(grant.get("resource"), runnerUrl);
   await cli("sync-now");
   assert.deepEqual(observed.syncs[0], { ...fixture.sync, ...fixture.v14.sync });
-  assert.equal(observed.clientVersion, "1.4.0");
+  assert.equal(observed.clientVersion, "1.4.1");
   observed.acceptedAccess = refreshedAccess;
   observed.rotatedRefresh = rotatedRefresh;
   await cli("sync-now");
@@ -6718,7 +6718,7 @@ test("Wave 1 negotiates a lightweight sync, refreshes inventory on changes and a
   await cli("sync-now");
   const first = observed.syncs.at(-1)!;
   assert.deepEqual(first.abilities, ["live_read", "steer", "interactions"]);
-  assert.equal(first.runnerVersion, "1.4.0");
+  assert.equal(first.runnerVersion, "1.4.1");
   assert.ok(first.openThreads);
   const lists = harness.inspection.sdk.callsTo("threads.list").length;
   clock.mock.mockImplementation(() => now + 59_999);
@@ -6776,7 +6776,7 @@ test("answers resolve live labels to BB values exactly once across replay and re
   assert.equal(next.inspection.sdk.callsTo("threads.send").length, 0);
 });
 
-test("stale answers preserve the live status, and only plan subjects allow approval decisions", async t => {
+test("stale answers fail only the control, and only plan subjects allow approval decisions", async t => {
   const { harness, cli, observed, threads } = await waveHost(t);
   observed.commands = fixture.commands.commands;
   await cli("sync-now");
@@ -6789,13 +6789,14 @@ test("stale answers preserve the live status, and only plan subjects allow appro
     await cli("sync-now");
     return observed.reports.find(r => r.outboxId === id)!;
   };
-  assert.equal((await send("missing")).status, "running");
+  assert.equal((await send("missing")).status, "failed");
   rows = [{ ...question(), status: "resolved" }];
   threads.set("thr_new", { ...threads.get("thr_new")!, status: "idle" });
-  assert.equal((await send("resolved")).status, "idle");
+  assert.equal((await send("resolved")).status, "failed");
   rows = [{ ...question(), turnId: "new" }];
   const stale = await send("moved");
-  assert.equal(stale.status, "waiting_for_input");
+  assert.equal(stale.status, "failed");
+  assert.equal(stale.pendingInteraction, undefined);
   assert.equal(stale.summary, "That question is no longer open in BB (it may have already been answered or superseded).");
   for (const kind of ["command", "file_change", "permission_grant", "tool_use", "plugin"]) {
     const payload = kind === "plugin" ? { kind, data: "private" } :
@@ -6832,7 +6833,7 @@ test("steer, auto and queue dispatch modes and turn-bound message and stop guard
   assert.equal(harness.inspection.sdk.callsTo("threads.send").length, 3);
   assert.equal(harness.inspection.sdk.callsTo("threads.stop").length, 0);
   assert.equal(observed.reports.at(-1)?.turnId, "new-turn");
-  assert.equal(observed.reports.at(-1)?.status, "running");
+  assert.equal(observed.reports.at(-1)?.status, "failed");
   assert.equal(observed.reports.at(-1)?.summary, "Skipped stop because the coding thread had already moved on to a newer turn.");
   observed.commands = [command("current", "cancel", undefined, "new-turn")];
   await cli("sync-now");
@@ -7034,4 +7035,176 @@ test("a competing BB resolution is stale and tampered answer labels are refused"
   assert.equal(observed.reports.find(r => r.outboxId === "wrong")?.status, "failed");
   assert.match(String(observed.reports.at(-1)?.summary), /no longer open in BB/);
   assert.doesNotMatch(JSON.stringify(observed.reports), /private resolution details/);
+});
+
+test("a first native answer requires a live, turn-bound, answerable question and starts tracking only on success", async t => {
+  const { observed, cli, harness, threads, run } = await waveHost(t);
+  const thread = threads.get("thr_existing")!;
+  const interaction = question(thread.id);
+  const answer = { ...fixture.v14.commands.commands[0], externalThreadId: thread.id,
+    interactionResponse: { kind: "user_question", answers: [{ questionId: "branch", text: "release" }] } };
+  const send = async (id: string, changes: object = {}) => {
+    observed.commands = [{ ...answer, ...changes, outboxId: id, idempotencyKey: id }];
+    await cli("sync-now");
+    return observed.reports.find(r => r.outboxId === id);
+  };
+  let open: object = interaction;
+  harness.sdk.stub("threads.interactions.list", async () => [open]);
+  harness.sdk.stub("threads.interactions.resolve", async () => ({ ...interaction, status: "resolved" }));
+  assert.equal((await send("missing-turn", { expectedTurnId: undefined }))?.status, "failed");
+  assert.equal((await send("wrong-turn", { expectedTurnId: "old" }))?.status, "failed");
+  assert.equal((await send("wrong-question", { interactionId: "old" }))?.status, "failed");
+  open = { ...interaction, payload: { kind: "approval", subject: { kind: "command" } } };
+  assert.equal((await send("direct", { interactionResponse: { kind: "plan_confirmation", decision: "approve" } }))?.status, "failed");
+  open = interaction;
+  interaction.payload.questions[0].allowFreeText = false;
+  observed.readRequests = [{ kind: "inspect", requestId: "choice", externalThreadId: thread.id, sections: ["interactions"] }];
+  assert.equal((await send("no-text"))?.status, "failed");
+  assert.equal((observed.reads[0].result!.interactions as typeof fixture.v14.report.pendingInteraction[])[0].questions[0].allowFreeText, false);
+  observed.readRequests = [];
+  observed.commands = [{ ...answer, kind: "cancel", outboxId: "native-stop", idempotencyKey: "native-stop" }];
+  assert.match((await run("sync-now")).stderr!, /outside this task's scope/);
+  assert.equal(harness.inspection.sdk.callsTo("threads.stop").length, 0);
+  assert.equal(harness.inspection.sdk.callsTo("threads.interactions.resolve").length, 0);
+  interaction.payload.questions[0].allowFreeText = true;
+  assert.equal((await send("accepted"))?.status, "running");
+  await cli("sync-now");
+  assert.deepEqual(harness.inspection.sdk.callsTo("threads.interactions.resolve"), [[{
+    threadId: thread.id, interactionId: "iq", resolution: { kind: "user_answer", answers: { branch: { selected: [], freeText: "release" } } },
+  }]]);
+  await harness.behavior.emitThreadEvent("interaction.pending", { thread, interaction: { ...interaction, id: "next" } });
+  assert.equal(observed.reports.at(-1)?.outboxId, "accepted");
+  assert.equal(observed.reports.at(-1)?.status, "waiting_for_input");
+  observed.commands = [{ ...answer, taskId: "other", outboxId: "other", idempotencyKey: "other" }];
+  assert.match((await run("sync-now")).stderr!, /another conversation still needs/);
+  assert.equal(harness.inspection.sdk.callsTo("threads.interactions.resolve").length, 1);
+});
+
+for (const kind of ["answer_interaction", "cancel"] as const) {
+  test(`skipped ${kind} preserves the original command for ordinary progress and completion across reload`, async t => {
+    const { observed, cli, harness, threads, records, finishTurn, reload } = await waveHost(t);
+    const [start] = fixture.commands.commands;
+    observed.commands = [start];
+    await cli("sync-now");
+    const thread = threads.get("thr_new")!;
+    records.push({ id: "second", seq: 1, threadId: thread.id, createdAt: 1, type: "turn/started",
+      scope: { kind: "turn", turnId: "turn-2" }, data: { providerThreadId: "provider-thread" } });
+    const [answer] = fixture.v14.commands.commands;
+    harness.sdk.stub("threads.interactions.list", async () => [{ ...question(), id: "replacement", turnId: "turn-2" }]);
+    observed.commands = [{ ...answer, kind }];
+    await cli("sync-now");
+    const skipped = observed.reports.at(-1)!;
+    assert.equal(skipped.outboxId, answer.outboxId);
+    assert.equal(skipped.status, "failed");
+    assert.equal(harness.inspection.sdk.callsTo("threads.interactions.resolve").length, 0);
+    assert.equal(harness.inspection.sdk.callsTo("threads.stop").length, 0);
+    observed.commands = [];
+    const next = await reload();
+    await cli("sync-now");
+    const emit = next.behavior.emitThreadEvent;
+    await emit("thread.active", { thread });
+    assert.equal(observed.reports.at(-1)?.turnId, "turn-2");
+    assert.equal(observed.reports.at(-1)?.status, "running");
+    assert.equal(observed.reports.at(-1)?.outboxId, start.outboxId);
+    finishTurn(thread.id, "turn-2", "Finished the original work.");
+    await emit("thread.idle", { thread: { ...thread, status: "idle" }, lastAssistantText: "Finished the original work." });
+    assert.equal(observed.reports.at(-1)?.status, "idle");
+    assert.equal(observed.reports.at(-1)?.summary, "Finished the original work.");
+    assert.equal(observed.reports.at(-1)?.outboxId, start.outboxId);
+  });
+}
+
+for (const delivery of ["queue", "auto"] as const) {
+  test(`${delivery} delivery behind A reports only accepted turn B and answers its question`, async t => {
+    const { observed, cli, harness, threads, requestTurn, acceptTurn, finishTurn } = await waveHost(t);
+    const [start] = fixture.commands.commands;
+    observed.commands = [start];
+    await cli("sync-now");
+    const thread = threads.get("thr_new")!;
+    const emit = harness.behavior.emitThreadEvent;
+    acceptTurn(thread.id, "start", "A");
+    await emit("thread.active", { thread });
+    assert.equal(observed.reports.at(-1)?.turnId, "A");
+    let queued: SendInput = [];
+    harness.sdk.stub("threads.send", async ({ mode, input }: Parameters<Sdk["threads"]["send"]>[0]) => {
+      assert.equal(mode, delivery === "queue" ? "queue-if-active" : "auto");
+      queued = input;
+      return { ok: true, delivery: "queued", queuedMessage: makeQueueEntry({ threadId: thread.id, content: input }) };
+    });
+    observed.commands = [{ ...start, kind: "message", delivery, externalThreadId: thread.id,
+      outboxId: "follow", idempotencyKey: "follow", text: "Check the parser." }];
+    await cli("sync-now");
+    const receipt = observed.reports.at(-1)!;
+    assert.equal(receipt.outboxId, "follow");
+    assert.equal(receipt.turnId, undefined);
+    await emit("thread.active", { thread });
+    await emit("interaction.pending", { thread, interaction: { ...question(), turnId: "A", id: "previous" } });
+    finishTurn(thread.id, "A", "Previous result.");
+    await emit("thread.idle", { thread: { ...thread, status: "idle" }, lastAssistantText: "Previous result." });
+    assert.equal(observed.reports.at(-1), receipt);
+    const request = requestTurn(thread.id, queued);
+    acceptTurn(thread.id, request, "B");
+    await emit("thread.active", { thread });
+    assert.equal(observed.reports.at(-1)?.turnId, "B");
+    assert.equal(observed.reports.at(-1)?.outboxId, "follow");
+    const interaction = { ...question(), turnId: "B" };
+    await emit("interaction.pending", { thread, interaction });
+    const waiting = observed.reports.at(-1)!;
+    assert.equal(waiting.status, "waiting_for_input");
+    assert.equal(waiting.outboxId, "follow");
+    assert.deepEqual(waiting.pendingInteraction, { ...fixture.v14.report.pendingInteraction, turnId: "B" });
+    harness.sdk.stub("threads.interactions.list", async () => [interaction]);
+    harness.sdk.stub("threads.interactions.resolve", async () => ({ ...interaction, status: "resolved" }));
+    const [answer] = fixture.v14.commands.commands;
+    observed.commands = [{ ...answer, expectedTurnId: "B" }];
+    await cli("sync-now");
+    assert.equal(harness.inspection.sdk.callsTo("threads.interactions.resolve").length, 1);
+    assert.equal(observed.reports.at(-1)?.outboxId, answer.outboxId);
+    assert.equal(observed.reports.at(-1)?.turnId, "B");
+    finishTurn(thread.id, "B", "Parser verified.");
+    await emit("thread.idle", { thread: { ...thread, status: "idle" }, lastAssistantText: "Previous result." });
+    const completion = observed.reports.at(-1)!;
+    assert.equal(completion.status, "idle");
+    assert.equal(completion.turnId, "B");
+    assert.equal(completion.outboxId, answer.outboxId);
+    assert.equal(completion.summary, "Parser verified.");
+  });
+}
+
+test("live search beyond the 200-thread inventory admits only returned threads for message, steer and answer", async t => {
+  const { observed, harness, cli, run, threads, reload } = await waveHost(t);
+  const source = threads.get("thr_existing")!;
+  for (let i = 0; i < 200; i++) {
+    const id = `thr_filler_${i}`;
+    threads.set(id, { ...source, id });
+  }
+  const ids = ["thr_message", "thr_steer", "thr_answer", "thr_unoffered"];
+  for (const id of ids) threads.set(id, { ...source, id, updatedAt: 1 });
+  const results = ids.slice(0, 3).map(id => ({ thread: { ...threads.get(id)!, hasPendingInteraction: id === "thr_answer" }, matches: [] }));
+  harness.sdk.stub("threads.search", async () => ({ active: { total: results.length, results }, archived: { total: 0, results: [] } }));
+  observed.readRequests = [fixture.v14.commands.readRequests[0]];
+  await cli("sync-now");
+  const inventory = observed.syncs.at(-1)!.openThreads as { externalThreadId: string }[];
+  assert.equal(inventory.length, 200);
+  assert.ok(inventory.every(thread => !ids.includes(thread.externalThreadId)));
+  assert.deepEqual((observed.reads[0].result!.threads as typeof inventory).map(t => t.externalThreadId), ids.slice(0, 3));
+  observed.readRequests = [];
+  const next = await reload();
+  const interaction = question("thr_answer");
+  next.sdk.stub("threads.interactions.list", async () => [interaction]);
+  next.sdk.stub("threads.interactions.resolve", async () => ({ ...interaction, status: "resolved" }));
+  const [start] = fixture.commands.commands;
+  const [answer] = fixture.v14.commands.commands;
+  observed.commands = ids.slice(0, 3).map((id, index) => ({
+    ...(index === 2 ? answer : { ...start, kind: "message", delivery: index === 1 ? "steer" : "queue" }),
+    externalThreadId: id, taskId: id, outboxId: id, idempotencyKey: id,
+  }));
+  await cli("sync-now");
+  assert.deepEqual(next.inspection.sdk.callsTo("threads.send").map(([input]) => (input as { mode: string }).mode),
+    ["queue-if-active", "steer-if-active"]);
+  assert.equal(next.inspection.sdk.callsTo("threads.interactions.resolve").length, 1);
+  assert.deepEqual(observed.reports.filter(r => !r.reportId).map(r => r.outboxId), ids.slice(0, 3));
+  observed.commands = [{ ...answer, externalThreadId: ids[3] }];
+  assert.match((await run("sync-now")).stderr!, /outside this task's scope/);
+  assert.equal(next.inspection.sdk.callsTo("threads.interactions.resolve").length, 1);
 });

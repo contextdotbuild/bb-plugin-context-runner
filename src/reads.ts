@@ -8,6 +8,7 @@ import type { CodingRunnerReadRequest as Request, Workspace } from "./protocol.t
 type Sdk = BbPluginApi["sdk"];
 type Summary = Awaited<ReturnType<Sdk["threads"]["list"]>>[number];
 type Result = Record<string, unknown>;
+type Inspection = Result & { kind: "inspect" };
 type Access = {
   sdk: Sdk; targets: ReadonlyMap<string, Workspace>; base: string | null;
   redact: (text: string) => string; signal: AbortSignal;
@@ -35,8 +36,8 @@ async function search(request: Request, access: Access, budget: number) {
   const limit = request.limit ?? 20;
   const offset = Number(request.cursor ?? 0);
   if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("Invalid cursor");
-  const rows: Result[] = [];
-  if (!request.targetIds?.some(id => targets.has(id))) return { kind: "search", threads: rows };
+  const rows: ReturnType<typeof summary>[] = [];
+  if (!request.targetIds?.some(id => targets.has(id))) return { kind: "search" as const, threads: rows };
   let bytes = 100;
   let seen = 0;
   let clipped = false;
@@ -82,13 +83,13 @@ async function search(request: Request, access: Access, budget: number) {
       }
     }
   }
-  return { kind: "search", threads: rows, nextCursor: more && rows.length ? String(offset + rows.length) : undefined,
+  return { kind: "search" as const, threads: rows, nextCursor: more && rows.length ? String(offset + rows.length) : undefined,
     truncated: more || clipped };
 }
 
 // Reserve space for the truncation flag and keep every returned section valid JSON.
 // Shrink long excerpts or arrays first. Never slice serialized JSON or interaction IDs.
-function fit(result: Result, budget: number): Result {
+function fit(result: Inspection, budget: number): Inspection {
   if (size(result) <= budget) return result;
   result.truncated = true;
   const clips: Array<{ length: number; reduce: () => void }> = [];
@@ -126,7 +127,7 @@ function fit(result: Result, budget: number): Result {
   return result;
 }
 
-async function inspect(request: Request, access: Access, budget: number): Promise<Result> {
+async function inspect(request: Request, access: Access, budget: number) {
   const { sdk, targets, signal, redact } = access;
   const threadId = request.externalThreadId!;
   const args = { threadId, signal };
@@ -138,7 +139,7 @@ async function inspect(request: Request, access: Access, budget: number): Promis
   const environmentId = thread.environmentId;
   const details = { ...summary(thread, access), providerId: redact(thread.providerId),
     turnId: thread.status === "active" ? await currentTurn(sdk.threads, threadId, signal) : undefined };
-  const result: Result = { kind: "inspect", thread: details };
+  const result: Inspection = { kind: "inspect", thread: details };
   if (sections.has("interactions")) {
     const pending = (await sdk.threads.interactions.list(args)).filter(row => row.threadId === threadId && row.status === "pending");
     result.interactions = pending.map(row => sanitizeInteraction(row, redact));
