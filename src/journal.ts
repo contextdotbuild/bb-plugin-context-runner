@@ -24,6 +24,7 @@ type Tracking = {
   threadId: string; taskId: string; projectId: string | null; status: Report["status"]; turn: number;
   prUrl: string | null; prState: Report["prState"] | null; prRevision: number;
   commandId: string | null;
+  turnId: string | null; turnStartedAt: number | null; awaitingTurnStart: 0 | 1;
   legacyCommand: 0 | 1;
   followUpClaimId: number | null; followUpBaseline: number | null; followUpTextHash: string | null;
   reconcileSeq: number; reconcileUpdatedAt: number; idleSeq: number; prSeq: number; waitingBackground: 0 | 1; legacyDoneSent: 0 | 1; wireRevision: number;
@@ -136,7 +137,9 @@ export class Journal {
     `]);
     const columns = new Set((this.db.prepare("PRAGMA table_info(tracking)").all() as { name: string }[]).map(col => col.name));
     if (columns.has("legacyCommand")) {
-      for (const name of ["reconcileSeq", "reconcileUpdatedAt", "idleSeq", "prSeq", "waitingBackground", "legacyDoneSent", "wireRevision"]) {
+      if (!columns.has("turnId")) this.db.prepare("ALTER TABLE tracking ADD COLUMN turnId TEXT").run();
+      if (!columns.has("turnStartedAt")) this.db.prepare("ALTER TABLE tracking ADD COLUMN turnStartedAt INTEGER").run();
+      for (const name of ["reconcileSeq", "reconcileUpdatedAt", "idleSeq", "prSeq", "waitingBackground", "legacyDoneSent", "wireRevision", "awaitingTurnStart"]) {
         if (!columns.has(name)) {
           this.db.prepare(`ALTER TABLE tracking ADD COLUMN ${name} INTEGER NOT NULL DEFAULT 0`).run();
         }
@@ -225,20 +228,28 @@ export class Journal {
     this.db.prepare("UPDATE claims SET retryAllowed = 1, spawnRequested = 0, attemptToken = NULL, threadObserved = NULL WHERE id = ?").run(claim.id);
   }
 
-  complete(claim: Claim, projectId: string, report: ThreadReport & { taskId: string; outboxId: string }, followUpTextHash: string | null, legacyCommand: boolean) {
+  complete(claim: Claim, projectId: string, report: ThreadReport & { taskId: string; outboxId: string },
+    followUpTextHash: string | null, legacyCommand: boolean, turn: { startedAt?: number; precedingId?: string; awaitingStart?: boolean } = {}) {
     const { taskId, outboxId, externalThreadId: threadId, status } = report;
     this.db.transaction(() => {
       this.db.prepare("UPDATE claims SET threadId = ?, status = ?, followUpTextHash = ? WHERE id = ?")
         .run(threadId, status, followUpTextHash, claim.id);
       this.db.prepare(`
-        INSERT INTO tracking (scope, threadId, taskId, projectId, status, followUpClaimId, commandId, turn, legacyCommand, reconcileSeq, reconcileUpdatedAt, idleSeq, prSeq, waitingBackground, legacyDoneSent)
-        VALUES (?, ?, ?, ?, ?, ?, ?, (SELECT coalesce(max(turn), 0) + 1 FROM tracking WHERE scope = ? AND threadId = ?), ?, 0, 0, 0, 0, 0, 0)
+        INSERT INTO tracking (scope, threadId, taskId, projectId, status, followUpClaimId, commandId, turn, legacyCommand, turnId, turnStartedAt, awaitingTurnStart)
+        VALUES (?, ?, ?, ?, ?, ?, ?, (SELECT coalesce(max(turn), 0) + 1 FROM tracking WHERE scope = ? AND threadId = ?), ?, ?, ?, ?)
         ON CONFLICT (scope, threadId, taskId) DO UPDATE SET status = excluded.status, projectId = excluded.projectId,
           followUpClaimId = excluded.followUpClaimId, commandId = excluded.commandId, turn = excluded.turn,
+          turnId = excluded.turnId, turnStartedAt = excluded.turnStartedAt, awaitingTurnStart = excluded.awaitingTurnStart,
           legacyCommand = excluded.legacyCommand, reconcileSeq = 0, reconcileUpdatedAt = 0, idleSeq = 0, prSeq = 0, waitingBackground = 0, legacyDoneSent = 0
-      `).run(claim.scope, threadId, taskId, projectId, status, followUpTextHash === null ? null : claim.id, outboxId, claim.scope, threadId, Number(legacyCommand));
+      `).run(claim.scope, threadId, taskId, projectId, status, followUpTextHash === null ? null : claim.id, outboxId,
+        claim.scope, threadId, Number(legacyCommand), report.turnId ?? turn.precedingId ?? null, turn.startedAt ?? null, Number(!!turn.awaitingStart));
       this.enqueue(claim.scope, `ack:${outboxId}`, report, projectId);
     })();
+  }
+
+  acceptFollowUp(claimId: number, turnId: string) {
+    this.db.prepare("UPDATE tracking SET turnId = ?, awaitingTurnStart = 0 WHERE followUpClaimId = ? AND awaitingTurnStart = 1")
+      .run(turnId, claimId);
   }
 
   // Resolving or skipping a control does not start a new turn. Preserve the
@@ -248,8 +259,9 @@ export class Journal {
       this.db.prepare("UPDATE claims SET threadId = ?, status = ? WHERE id = ?")
         .run(report.externalThreadId, report.status, claim.id);
       // A skipped command gets its own receipt, but never owns later observations.
+      // Answering the turn ahead of a queued message must not take over its receipt.
       if (applied) this.db.prepare(`
-        UPDATE tracking SET status = ?, commandId = ?
+        UPDATE tracking SET status = ?, commandId = CASE WHEN awaitingTurnStart THEN commandId ELSE ? END
         WHERE scope = ? AND threadId = ? AND taskId = ?
       `).run(report.status, report.outboxId, claim.scope, report.externalThreadId, report.taskId);
       this.enqueue(claim.scope, `ack:${report.outboxId}`, report, projectId);
@@ -307,7 +319,7 @@ export class Journal {
       WHERE tracking.scope = ? AND (
         tracking.status = 'pr_opened'
         OR (tracking.status = 'done' AND tracking.prUrl IS NOT NULL AND tracking.prState IS NOT NULL AND tracking.prState NOT IN ('merged', 'closed'))
-        OR (tracking.status IN ('running', 'waiting_for_input') AND (tracking.waitingBackground = 1 OR tracking.idleSeq > 0)
+        OR (tracking.status IN ('running', 'waiting_for_input') AND (tracking.waitingBackground = 1 OR tracking.idleSeq > 0 OR tracking.awaitingTurnStart = 1)
           AND tracking.turn = (SELECT max(latest.turn) FROM tracking AS latest WHERE latest.scope = tracking.scope AND latest.threadId = tracking.threadId))
         OR (tracking.status = 'idle' AND tracking.idleSeq = 0 AND tracking.followUpClaimId IS NULL
           AND tracking.turn = (SELECT max(latest.turn) FROM tracking AS latest WHERE latest.scope = tracking.scope AND latest.threadId = tracking.threadId))
@@ -484,12 +496,13 @@ export class Journal {
       )) return;
       if (extraKey) this.db.prepare("INSERT OR IGNORE INTO reports (scope, key) VALUES (?, ?)").run(scope, extraKey);
       this.db.prepare(`
-        UPDATE tracking SET status = ?, idleSeq = max(idleSeq, ?), prSeq = max(prSeq, ?),
+        UPDATE tracking SET status = ?, turnId = coalesce(turnId, ?), idleSeq = max(idleSeq, ?), prSeq = max(prSeq, ?),
           waitingBackground = coalesce(?, CASE WHEN ? IN ('running', 'waiting_for_input') THEN waitingBackground ELSE 0 END),
           legacyDoneSent = CASE WHEN ? = 'running' OR (? = 'idle' AND ? > idleSeq) THEN 0 ELSE legacyDoneSent END
         WHERE scope = ? AND threadId = ? AND taskId = ?
       `).run(
         report.status,
+        report.turnId ?? null,
         cursor?.idleSeq ?? 0,
         cursor?.prSeq ?? 0,
         cursor?.waitingBackground === undefined ? null : Number(cursor.waitingBackground),
