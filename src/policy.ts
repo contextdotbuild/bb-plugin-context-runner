@@ -35,7 +35,7 @@ export function appendReplyGuidance(text: string): string {
 type Sdk = BbPluginApi["sdk"];
 type Project = Awaited<ReturnType<Sdk["projects"]["list"]>>[number];
 export type Thread = Awaited<ReturnType<Sdk["threads"]["get"]>>;
-export type Progress = Pick<Report, "status" | "summary" | "fullReport" | "question" | "turnId" | "pendingInteraction" | "prUrl" | "prState">;
+export type Progress = Pick<Report, "status" | "summary" | "fullReport" | "question" | "turnId" | "turnStartedAt" | "archived" | "pendingInteraction" | "prUrl" | "prState">;
 
 export function fingerprint(...parts: unknown[]): string {
   return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
@@ -75,7 +75,7 @@ export function boundFullReport(text: string, limit = FULL_REPORT_LIMIT): string
 }
 
 export function isObservingTaskStatus(status: Report["status"]): boolean {
-  return status === "running" || status === "idle" || status === "waiting_for_input" || status === "pr_opened";
+  return status === "queued" || status === "running" || status === "idle" || status === "waiting_for_input" || status === "pr_opened";
 }
 
 export function isAutomatedContinuationInitiator(initiator: string | undefined): boolean {

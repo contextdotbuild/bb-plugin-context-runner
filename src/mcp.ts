@@ -23,6 +23,7 @@ const runOptionsSchema = z.union([z.boolean(), z.object({
 })]);
 
 const runOptionFields = [
+  "supportsServiceTier", "supportsWorkspaceMode", "supportsPlan", "supportsFork", "hosts", "priorityChain", "resolvedDefault",
   "models", "supportsModel", "supportsProviderId", "supportsReasoningLevel", "supportsBaseBranch",
 ] as const satisfies readonly (keyof RunOptions)[];
 
@@ -57,7 +58,7 @@ function invalidInput(error: unknown) {
   return error instanceof RunnerError && (error.code === "runner_input_invalid" || error.code === "-32602");
 }
 
-const reportReceipt = z.object({ contractVersion: z.literal(1), taskId: z.string().min(1) });
+const reportReceipt = z.object({ contractVersion: z.literal(1), taskId: z.string().min(1).nullish(), outboxId: z.string().optional() });
 const refusedReport = new Set([
   "runner_task_unavailable",
   "runner_report_unavailable",
@@ -137,7 +138,7 @@ export class McpClient {
   private sessionId: string | null = null;
   private version: string | undefined;
   private nextId = 0;
-  private legacySync = false;
+  private syncGeneration = 2;
 
   constructor(
     private fetcher: Fetch,
@@ -145,7 +146,7 @@ export class McpClient {
     private save: (connection: Connection) => Promise<void>,
   ) {}
 
-  private async post(body: object, signal: AbortSignal): Promise<Response> {
+  private async post(body: object, signal: AbortSignal, timeout?: number): Promise<Response> {
     const send = () => request(this.fetcher, this.connection.runnerUrl, {
       method: "POST",
       headers: {
@@ -156,7 +157,7 @@ export class McpClient {
         ...(this.version ? { "mcp-protocol-version": this.version } : {}),
       },
       body: JSON.stringify({ jsonrpc: "2.0", ...body }),
-    }, signal);
+    }, signal, timeout);
     let response = await send();
     if (response.status === 401) {
       await response.body?.cancel();
@@ -169,7 +170,8 @@ export class McpClient {
 
   private async rpc(method: string, params: object, signal: AbortSignal, report = false, recoverSession = true): Promise<unknown> {
     const id = ++this.nextId;
-    const response = await this.post({ id, method, params }, signal);
+    const longPoll = "arguments" in params && (params.arguments as { waitMs?: number }).waitMs;
+    const response = await this.post({ id, method, params }, signal, longPoll ? 30_000 : undefined);
     if (response.status === 404 && this.sessionId && recoverSession) {
       await response.body?.cancel();
       this.sessionId = null;
@@ -265,30 +267,40 @@ export class McpClient {
   }
 
   async sync(input: z.input<typeof syncInput>, signal: AbortSignal) {
-    const args = syncInput.safeParse({ ...input, runnerVersion: manifest.version, abilities: ["live_read", "steer", "interactions"] });
+    const args = syncInput.safeParse({ ...input, runnerVersion: manifest.version,
+      abilities: ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"] });
     if (!args.success) throw new RunnerError("BB workspace or thread data does not match the Context runner contract.");
-    const { runnerVersion: _version, abilities: _abilities, ...legacy } = args.data;
-    let acceptedRunOptions = Boolean(legacy.runOptions);
-    const send = async (input: typeof args.data) => {
-      try {
-        return await this.tool("coding_runner_sync", input, signal);
-      } catch (error) {
-        if (!input.runOptions || !invalidInput(error)) throw error;
-        const { runOptions: _runOptions, ...withoutOptions } = input;
-        const reply = await this.tool("coding_runner_sync", withoutOptions, signal);
-        acceptedRunOptions = false;
-        return reply;
-      }
+    const { waitMs, claimOnly, abilities, runnerVersion, runOptions, ...base } = args.data;
+    // Strict v1 servers may reject the new abilities, wait fields or model shape.
+    // Retain Wave 1 live reads and steering wherever the server accepts them.
+    const older = runOptions && {
+      supportsProviderId: runOptions.supportsProviderId, supportsModel: runOptions.supportsModel,
+      supportsBaseBranch: runOptions.supportsBaseBranch, supportsReasoningLevel: runOptions.supportsReasoningLevel,
+      models: runOptions.models?.slice(0, 32).map(({ id, providerId, name, reasoningLevels, defaultReasoningLevel }) => {
+        const levels = reasoningLevels?.filter(level => ["low", "medium", "high", "xhigh"].includes(level));
+        return { id, providerId, name, reasoningLevels: levels?.length ? levels : undefined,
+          defaultReasoningLevel: levels?.includes(defaultReasoningLevel ?? "") ? defaultReasoningLevel : undefined };
+      }),
     };
-    const result = await send(this.legacySync ? legacy : args.data).catch(async error => {
-      if (this.legacySync || !invalidInput(error)) throw error;
-      const reply = await send(legacy);
-      this.legacySync = true;
-      return reply;
-    });
-    const parsed = parseClaimedSync(toolPayload(result));
-    if (!parsed) throw new RunnerError("Context returned an incompatible runner sync response.");
-    return { ...parsed, acceptedRunOptions, acceptedAbilities: !this.legacySync };
+    const candidates = [
+      { generation: 2, data: args.data },
+      ...(waitMs && !claimOnly ? [{ generation: 2, data: { ...args.data, waitMs: undefined } }] : []),
+      { generation: 1, data: { ...base, runnerVersion, abilities: abilities?.slice(0, 3), runOptions: older } },
+      { generation: 0, data: { ...base, runOptions: older } },
+      ...(older ? [{ generation: 0, data: { ...base, runOptions: undefined } }] : []),
+    ];
+    for (const { generation, data } of candidates) {
+      if (generation > this.syncGeneration || (claimOnly && generation !== 2)) continue;
+      const result = await this.tool("coding_runner_sync", data, signal).catch(error => {
+        if (!invalidInput(error) || claimOnly || (generation === 0 && !data.runOptions)) throw error;
+      });
+      if (!result) continue;
+      const parsed = parseClaimedSync(toolPayload(result));
+      if (!parsed) throw new RunnerError("Context returned an incompatible runner sync response.");
+      this.syncGeneration = generation;
+      return { ...parsed, acceptedRunOptions: !!data.runOptions, acceptedAbilities: generation > 0 };
+    }
+    throw new RunnerError("Context does not support this runner sync.");
   }
 
   async sendReadResult(input: z.input<typeof readResultInput>, signal: AbortSignal) {
@@ -301,13 +313,20 @@ export class McpClient {
   async report(input: Report, signal: AbortSignal) {
     const args = reportInput.safeParse(input);
     if (!args.success) throw new RunnerError("BB progress does not match the Context runner contract.", true);
-    const reply = await this.tool("coding_runner_report", args.data, signal).catch(error => {
-      const { turnId, pendingInteraction, ...legacy } = args.data;
-      if (!(turnId || pendingInteraction) || !invalidInput(error)) throw error;
+    const reply = await this.tool("coding_runner_report", args.data, signal).catch(async error => {
+      if (!invalidInput(error)) throw error;
+      const { archived, turnStartedAt, ...wave1 } = args.data;
+      const { turnId, pendingInteraction, ...legacy } = wave1;
+      if (archived !== undefined || turnStartedAt !== undefined) {
+        try { return await this.tool("coding_runner_report", wave1, signal); }
+        catch (failure) { if (!invalidInput(failure) || !(turnId || pendingInteraction)) throw failure; }
+      }
+      if (!(turnId || pendingInteraction)) throw error;
       return this.tool("coding_runner_report", legacy, signal);
     });
     const receipt = reportReceipt.safeParse(toolPayload(reply));
-    if (!receipt.success || (args.data.taskId && receipt.data.taskId !== args.data.taskId)) {
+    if (!receipt.success || (args.data.taskId && receipt.data.taskId !== args.data.taskId) ||
+        (receipt.data.outboxId && receipt.data.outboxId !== args.data.outboxId)) {
       throw new RunnerError("Context returned an invalid or mismatched BB report receipt.");
     }
   }

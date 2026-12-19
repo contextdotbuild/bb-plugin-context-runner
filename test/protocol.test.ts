@@ -30,7 +30,7 @@ test("wire v1 validates and round-trips Context sync and reports", () => {
   }
 });
 
-test("run options round-trip only on start commands and are bounded on sync", () => {
+test("run options with base branches round-trip only on start commands and are bounded on sync", () => {
   const options = { providerId: "custom-provider", model: "vendor/model@v1", reasoningLevel: "xhigh", baseBranch: "release/v1.2" };
   const start = fixture.commands.commands[0];
   const input = (options: unknown) => ({ ...fixture.commands, commands: [{ ...start, options }] });
@@ -45,7 +45,7 @@ test("run options round-trip only on start commands and are bounded on sync", ()
     const followUp = { ...fields, kind, externalThreadId: "thr_existing" };
     assert.ok(!syncResult.safeParse({ ...fixture.commands, commands: [{ ...followUp, options }] }).success);
     assert.deepEqual(parseClaimedSync({ ...fixture.commands, commands: [{ ...followUp, options }] })?.commands[0],
-      { ...followUp, optionRefusal: "Run options apply only to coding starts." });
+      { ...followUp, optionRefusal: "Context returned invalid options for this thread command." });
   }
 
   const model = { id: options.model, providerId: options.providerId, name: "Vendor model",
@@ -53,9 +53,9 @@ test("run options round-trip only on start commands and are bounded on sync", ()
   const runOptions = { models: [model], supportsModel: true, supportsProviderId: true, supportsReasoningLevel: true, supportsBaseBranch: true };
   assert.deepEqual(syncInput.parse({ ...fixture.sync, runOptions }).runOptions, runOptions);
   assert.ok(syncInput.safeParse({ ...fixture.sync, runOptions: { supportsBaseBranch: false } }).success);
-  assert.ok(!syncInput.safeParse({ ...fixture.sync, runOptions: { models: Array(33).fill(model) } }).success);
+  assert.ok(!syncInput.safeParse({ ...fixture.sync, runOptions: { models: Array(101).fill(model) } }).success);
   assert.ok(!syncInput.safeParse({ ...fixture.sync, runOptions: { models: [{ ...model, name: "x".repeat(121) }] } }).success);
-  assert.ok(!syncInput.safeParse({ ...fixture.sync, runOptions: { models: [{ ...model, reasoningLevels: ["max"] }] } }).success);
+  assert.ok(!syncInput.safeParse({ ...fixture.sync, runOptions: { models: [{ ...model, reasoningLevels: ["bad effort"] }] } }).success);
 });
 
 test("claimed start run options refuse malformed IDs, reasoning levels and unsafe branch refs", () => {
@@ -69,10 +69,10 @@ test("claimed start run options refuse malformed IDs, reasoning levels and unsaf
       assert.ok(!syncResult.safeParse(input({ [field]: value })).success);
     }
   }
-  for (const reasoningLevel of ["low", "medium", "high", "xhigh"]) {
+  for (const reasoningLevel of ["low", "medium", "high", "xhigh", "max", "High", "pro:v2"]) {
     assert.ok(syncResult.safeParse(input({ reasoningLevel })).success);
   }
-  for (const reasoningLevel of ["max", "High", "", null]) {
+  for (const reasoningLevel of ["bad effort", "a".repeat(41), "", null]) {
     assert.ok(!syncResult.safeParse(input({ reasoningLevel })).success);
   }
   for (const baseBranch of ["", "-main", "HEAD", "v1..v2", "/main", "main/", ".hidden", "foo/.hidden",
@@ -168,7 +168,7 @@ test("extended sync carries immutable targets and a bounded searchable thread pa
     ({ ...row, externalThreadId: `thr_${i}` })) } }).success);
 });
 
-test("only a failed claimed start can omit the thread ID", () => {
+test("failed claimed starts can omit the thread ID", () => {
   const { externalThreadId, externalThreadUrl, ...fields } = fixture.report;
   const report = { ...fields, status: "failed", summary: "The workspace is unavailable." };
   assert.deepEqual(reportInput.parse(report), report);
@@ -209,12 +209,12 @@ test("parseClaimedSync preserves valid commands and maps invalid start option fi
 
   const { title: _title, ...followUpBase } = baseCommand;
   const cases: Array<[Record<string, unknown>, string]> = [
-    [{ ...followUpBase, kind: "message", externalThreadId: "thr_1", options: { model: "gpt-6" } }, "Run options apply only to coding starts."],
+    [{ ...followUpBase, kind: "message", externalThreadId: "thr_1", options: { model: "bad model" } }, "Context returned invalid options for this thread command."],
     [{ ...baseCommand, options: { baseBranch: "bad branch name" } }, "Context returned an invalid coding base branch."],
     [{ ...baseCommand, options: { model: " " } }, "Context returned an invalid coding model."],
     [{ ...baseCommand, options: { providerId: " " } }, "Context returned an invalid coding provider."],
-    [{ ...baseCommand, options: { reasoningLevel: "turbo" } }, "Context returned an unsupported coding reasoning level."],
-    [{ ...baseCommand, options: { unknownKey: "x" } }, "Coding start options support only providerId, model, reasoningLevel and baseBranch."],
+    [{ ...baseCommand, options: { reasoningLevel: "bad effort" } }, "Context returned an unsupported coding reasoning level."],
+    [{ ...baseCommand, options: { unknownKey: "x" } }, "Context returned an unknown coding start option."],
     [{ ...baseCommand, options: "not-an-object" }, "Coding start options must be an object."],
   ];
   for (const [cmd, expected] of cases) {
@@ -262,4 +262,36 @@ test("malformed reads, options and future command kinds never drop leased siblin
     ["unknown", answer.taskId, answer.externalThreadId], ["invalid", answer.taskId, answer.externalThreadId],
   ]);
   assert.deepEqual(parseClaimedSync({ ...fixture.commands, readRequests: "bad" })?.commands, [start]);
+});
+
+test("Wave 2 adds bounded claim-only polling, settings receipts and model metadata to v1", () => {
+  const claim = { contractVersion: 1, runnerName: "BB", runnerKind: "bb", claimLimit: 10, claimOnly: true, waitMs: 15_000 };
+  assert.deepEqual(syncInput.parse(claim), claim);
+  for (const patch of [{ claimOnly: false }, { workspaces: [] }, { runOptions: {} }, { openThreads: [] }, { waitMs: -1 },
+    { waitMs: 20_001 }, { waitMs: 1.5 }]) assert.equal(syncInput.safeParse({ ...claim, ...patch }).success, false);
+  const ack = { contractVersion: 1, outboxId: "config", status: "done", summary: "Saved" };
+  assert.deepEqual(reportInput.parse(ack), ack);
+  assert.equal(reportInput.safeParse({ ...fixture.report, archived: false, turnStartedAt: 0 }).success, true);
+  assert.equal(reportInput.safeParse({ ...fixture.report, turnStartedAt: -1 }).success, false);
+  const model = { id: "m", reasoningLevels: ["max"], serviceTiers: ["fast"] };
+  const valid = (runOptions: unknown) => syncInput.safeParse({ ...fixture.sync, runOptions }).success;
+  assert.ok(valid({ models: Array(100).fill(model) }));
+  for (const patch of [{ reasoningLevels: Array(13).fill("max") }, { serviceTiers: Array(9).fill("fast") },
+    { sessionOptions: Array(13).fill({ id: "id", kind: "boolean" }) },
+    { sessionOptions: [{ id: "id", kind: "select", values: Array(17).fill("a") }] }]) {
+    assert.ok(!valid({ models: [{ ...model, ...patch }] }));
+  }
+});
+
+test("invalid settings, controls, and fork options never consume valid sibling commands", () => {
+  const base = fixture.commands.commands[0];
+  const control = { ...base, kind: "control", externalThreadId: "thr_existing", action: "archive" };
+  const settings = { ...base, taskId: undefined, kind: "update_settings", settings: { priorityChain: null } };
+  const commands = [control, { ...control, action: "queue_edit" }, { ...control, action: "other" },
+    { ...settings, settings: { allowedRepos: "" } }, settings, { ...base, options: { forkFrom: { externalThreadId: "../" } } },
+    { ...base, options: { sessionOptions: Object.fromEntries(Array.from({ length: 13 }, (_, i) => [i, true])) } }, base];
+  const parsed = parseClaimedSync({ ...fixture.commands, commands })!;
+  assert.deepEqual(parsed.commands.filter(c => !c.optionRefusal).map(c => c.kind), ["control", "update_settings", "start"]);
+  assert.equal(parsed.commands.filter(c => c.optionRefusal).length, 2);
+  assert.equal(parsed.invalidCommands.length, 3);
 });

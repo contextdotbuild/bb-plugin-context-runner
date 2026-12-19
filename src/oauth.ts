@@ -77,11 +77,11 @@ export function loadConnection(value: string | undefined): Connection | undefine
   }
 }
 
-export function request(fetcher: Fetch, url: string, init: RequestInit, signal: AbortSignal): Promise<Response> {
+export function request(fetcher: Fetch, url: string, init: RequestInit, signal: AbortSignal, timeout = 12_000): Promise<Response> {
   return fetcher(url, {
     ...init,
     redirect: "error",
-    signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
+    signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
   });
 }
 
