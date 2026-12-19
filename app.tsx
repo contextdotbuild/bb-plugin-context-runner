@@ -1,4 +1,4 @@
-// bb-plugin-context-runner — frontend entry. Settings → Context Runner: connect this BB to Context with one press, see what it offers, sync or disconnect.
+// bb-plugin-context-runner frontend entry. Settings → Context Runner: connect this BB to Context with one press, see what it offers, sync or disconnect.
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { definePluginApp, useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract, RunnerStatus } from "./src/rpc.ts";
@@ -11,7 +11,7 @@ function placeName(url: string | null): string {
   if (!url) return "Context";
   if (url === DEFAULT_RUNNER_URL) return "Context";
   if (url === STAGING) return "Context staging";
-  return URL.parse(url)?.host ?? url;
+  return URL.parse(url)?.host || "Context";
 }
 
 /** The server sends at most 100 of each list. */
@@ -85,19 +85,16 @@ function ConnectForm({ status, busy, onConnect }: { status: RunnerStatus; busy: 
   const field = "h-8 w-full rounded-md border border-border bg-transparent px-2.5 text-sm text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring";
   return (
     <form className="flex flex-col gap-3" onSubmit={(event) => { event.preventDefault(); onConnect(runnerUrl.trim(), runnerName.trim()); }}>
-      <details className="text-sm text-muted-foreground">
-        <summary className="cursor-pointer">Developer options</summary>
-        <div className="mt-2 flex flex-col gap-2">
-          <label className="flex flex-col gap-1.5">
-            <span className="text-foreground">Runner address</span>
-            <input className={field} value={runnerUrl} maxLength={2048} onChange={(event) => setRunnerUrl(event.target.value)} autoComplete="off" />
-          </label>
-          <div className="flex gap-2">
-            <Button onClick={() => setRunnerUrl(DEFAULT_RUNNER_URL)}>Use Context</Button>
-            <Button onClick={() => setRunnerUrl(STAGING)}>Use Context staging</Button>
-          </div>
+      <div className="flex flex-col gap-2">
+        <label className="flex flex-col gap-1.5 text-sm">
+          <span className="text-foreground">Runner address</span>
+          <input type="url" className={field} value={runnerUrl} maxLength={2048} onChange={(event) => setRunnerUrl(event.target.value)} autoComplete="off" spellCheck={false} />
+        </label>
+        <div className="flex flex-wrap gap-2">
+          <Button onClick={() => setRunnerUrl(DEFAULT_RUNNER_URL)}>Context</Button>
+          <Button onClick={() => setRunnerUrl(STAGING)}>Context staging</Button>
         </div>
-      </details>
+      </div>
       <label className="flex flex-col gap-1.5 text-sm">
         <span className="text-foreground">Name in Context</span>
         <input className={field} value={runnerName} maxLength={256} onChange={(event) => setRunnerName(event.target.value)} autoComplete="off" />
@@ -105,8 +102,8 @@ function ConnectForm({ status, busy, onConnect }: { status: RunnerStatus; busy: 
       </label>
       <div>
         <button type="submit" disabled={busy || !runnerUrl.trim() || !runnerName.trim()}
-          className="inline-flex h-8 items-center justify-center rounded-md bg-primary px-3 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:pointer-events-none disabled:opacity-50">
-          {busy ? "Opening Context…" : runnerUrl === STAGING ? "Connect to Context staging" : "Connect to Context"}
+          className="inline-flex h-8 max-w-full items-center justify-center rounded-md bg-primary px-3 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90 disabled:pointer-events-none disabled:opacity-50">
+          <span className="truncate">{busy ? "Opening Context…" : `Connect to ${placeName(runnerUrl.trim())}`}</span>
         </button>
       </div>
     </form>
@@ -177,6 +174,7 @@ function Connected({ status, now, busy, save, onSync, onDisconnect }: { status: 
       <div className="divide-y divide-border">
         <Row label="Connected to">{placeName(status.runnerUrl)}</Row>
         <Row label="Shows in Context as">{status.runnerName ?? "BB"}</Row>
+        {status.threadLinkBaseUrl && <Row label="BB thread link base URL"><span title={status.threadLinkBaseUrl}>{status.threadLinkBaseUrl}</span></Row>}
         <Row label="Last sync">{status.lastSync ? agoWords(status.lastSync, now) : "Waiting for the first sync"}</Row>
       </div>
       <section className="flex flex-col gap-1.5">

@@ -134,7 +134,7 @@ export function register(bb: BbPluginApi, fetcher: Fetch) {
           const authorization = await runner.connect(positionals.url ?? (options.staging ? staging : production),
             options.name ?? "BB", Boolean(options.headless), ctx.signal);
           const forward = authorization.forwardPort
-            ? `\nFrom a remote computer, first forward the BB port with ssh -L ${authorization.forwardPort}:127.0.0.1:${authorization.forwardPort} <bb-host>, or set the public BB URL with config --base-url.`
+            ? `\nFrom a remote computer, first forward the BB port with ssh -L ${authorization.forwardPort}:127.0.0.1:${authorization.forwardPort} <bb-host>, or set the HTTPS BB URL with config --base-url.`
             : "";
           const finish = authorization.finishUrl
             ? `${forward}\nAfter approving, paste the redirect URL or code into this BB page:\n${authorization.finishUrl}`
@@ -166,7 +166,7 @@ export function register(bb: BbPluginApi, fetcher: Fetch) {
           "reasoning-level": stringOption("Default reasoning level."),
           "priority-chain": stringOption("Ordered model rules as a JSON array, or clear."),
           "service-tier": stringOption("Default service tier."),
-          "base-url": stringOption("Public HTTPS base URL for BB thread links."),
+          "base-url": stringOption("HTTPS base URL for BB thread links and sign-in callbacks."),
           "allowed-repos": stringOption("Comma-separated BB project IDs or exact Git remotes. Empty allows all eligible BB projects."),
         },
         run: ({ options }) => cli(async () => {

@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-context-runner",
-  "version": "1.5.2",
+  "version": "1.6.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -26,11 +26,17 @@
   },
   "devDependencies": {
     "@get-bb/plugin-sdk": "0.6.79",
+    "@testing-library/react": "^16.3.3",
     "@types/better-sqlite3": "^7.6.12",
+    "@types/jsdom": "^21.1.7",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "better-sqlite3": "^12.11.1",
+    "jsdom": "^26.1.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tsx": "^4.23.16",
     "typescript": "^5.9.3"
   }
 }

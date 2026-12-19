@@ -38,7 +38,8 @@ function assertStart(report: Record<string, unknown>) {
   assert.deepEqual(fields, fixture.report);
 }
 
-async function contextMock(t: TestContext) {
+async function contextMock(t: TestContext, origin = staging) {
+  const resource = `${origin}/mcp/runner`;
   const observed = {
     commands: [] as object[],
     readRequests: [] as object[],
@@ -93,13 +94,13 @@ async function contextMock(t: TestContext) {
     };
     switch (path) {
       case "/.well-known/oauth-protected-resource/mcp/runner":
-        json({ resource: runnerUrl, authorization_servers: [staging], scopes_supported: ["offline_access"] });
+        json({ resource, authorization_servers: [origin], scopes_supported: ["offline_access"] });
         return;
       case "/.well-known/oauth-authorization-server":
         json({
-          issuer: staging, authorization_endpoint: staging + "/mcp/authorize", token_endpoint: staging + "/mcp/token",
-          registration_endpoint: staging + "/mcp/register", code_challenge_methods_supported: ["S256"],
-          ...(observed.advertiseRevoke ? { revocation_endpoint: staging + "/mcp/revoke" } : {}),
+          issuer: origin, authorization_endpoint: origin + "/mcp/authorize", token_endpoint: origin + "/mcp/token",
+          registration_endpoint: origin + "/mcp/register", code_challenge_methods_supported: ["S256"],
+          ...(observed.advertiseRevoke ? { revocation_endpoint: origin + "/mcp/revoke" } : {}),
         });
         return;
     }
@@ -285,7 +286,7 @@ async function contextMock(t: TestContext) {
   assert.ok(address && typeof address !== "string");
   const fetcher: Fetch = (input, init) => {
     const url = new URL(String(input));
-    assert.equal(url.origin, staging);
+    assert.equal(url.origin, origin);
     return fetch(`http://127.0.0.1:${address.port}${url.pathname}${url.search}`, init);
   };
   return { observed, fetcher };
@@ -485,8 +486,8 @@ test("headless dynamically registers a public client, binds PKCE to the runner, 
   assert.equal(grant.get("code"), code);
   assert.equal(grant.get("resource"), runnerUrl);
   await cli("sync-now");
-  assert.deepEqual(observed.syncs[0], { ...fixture.sync, runnerVersion: "1.5.2", abilities: ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"] });
-  assert.equal(observed.clientVersion, "1.5.2");
+  assert.deepEqual(observed.syncs[0], { ...fixture.sync, runnerVersion: "1.6.0", abilities: ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"] });
+  assert.equal(observed.clientVersion, "1.6.0");
   observed.acceptedAccess = refreshedAccess;
   observed.rotatedRefresh = rotatedRefresh;
   await cli("sync-now");
@@ -594,6 +595,40 @@ test("browser RPC accepts only this BB's exact configured origins and validates 
   assert.equal((await local("status", {}) as { defaultOrigin: string }).defaultOrigin, loopback);
   const auth = authorizeResult(await local("startConnect", browserInput));
   assert.equal(auth.searchParams.get("redirect_uri"), loopback + callbackApiPath);
+});
+
+test("self-hosted Context receives configured tailnet BB links in inventory and task reports", async t => {
+  const context = "https://context.team.ts.net";
+  const base = "https://bb.team.ts.net";
+  const { observed, fetcher } = await contextMock(t, context);
+  const { cli, run, harness } = fake(t, fetcher, { ...browserOptions, appUrl: null });
+  const { callRpc: rpc, fetchHttp: http } = harness.behavior;
+  await cli("config", "--base-url", base);
+  for (const unsafe of ["http://bb.team.ts.net", "https://name@bb.team.ts.net", "https://name:pass@bb.team.ts.net"]) {
+    assert.notEqual((await run("config", "--base-url", unsafe)).exitCode, 0);
+  }
+  assert.equal(JSON.parse(await cli("config")).baseUrl, base);
+  const endpoint = context + "/mcp/runner";
+  const auth = authorizeResult(await rpc("startConnect", { runnerUrl: endpoint, callbackOrigin: base }));
+  assert.equal(auth.origin, context);
+  assert.equal(auth.searchParams.get("redirect_uri"), base + callbackApiPath);
+  const reply = await http("GET", browserCallback({ code, state: callbackState(auth) }));
+  assert.equal(reply.headers.get("location"), pluginPage + "?connected=1");
+  const inventory = syncInput.parse(observed.syncs[0]);
+  assert.equal(inventory.contractVersion, 1);
+  assert.equal(inventory.openThreads?.[0].url, base + "/?thread=thr_existing");
+
+  observed.commands = [{ ...fixture.commands.commands[0], workUrl: context + "/work/example" }];
+  const status = await rpc("syncNow", {}) as RunnerStatus;
+  assert.equal(status.runnerUrl, endpoint);
+  assert.equal(status.threadLinkBaseUrl, base + "/");
+  assert.equal(status.trackedThreads[0].url, base + "/?thread=thr_new");
+  assert.equal(reportInput.parse(observed.reports[0]).externalThreadUrl, base + "/?thread=thr_new");
+
+  await cli("config", "--base-url", base + "/bb?old=1#old");
+  const updated = await rpc("status", {}) as RunnerStatus;
+  assert.equal(updated.threadLinkBaseUrl, base + "/bb");
+  assert.equal(updated.trackedThreads[0].url, base + "/bb?thread=thr_new");
 });
 
 test("browser callback binds its code to state and PKCE and syncs All without claiming commands", async t => {
@@ -6708,7 +6743,7 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
 test("uses only the public BB plugin SDK", () => {
   const packageRoot = new URL("..", import.meta.url).pathname;
   /* The panel (app.tsx) uses React, which BB provides to every plugin app. */
-  const result = experimental_scanPublicSdkOnly(packageRoot, { allow: [/^react$/u] });
+  const result = experimental_scanPublicSdkOnly(packageRoot, { allow: [/^react$/u, /^jsdom$/u, /^tsx\/esm$/u, /^@testing-library\/react$/u] });
   assert.deepEqual(result.violations, []);
   assert.deepEqual(result.privateDependencies, []);
 });
@@ -6740,7 +6775,7 @@ test("Wave 1 negotiates a lightweight sync, refreshes inventory on changes and a
   await cli("sync-now");
   const first = observed.syncs.at(-1)!;
   assert.deepEqual(first.abilities, ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"]);
-  assert.equal(first.runnerVersion, "1.5.2");
+  assert.equal(first.runnerVersion, "1.6.0");
   assert.ok(first.openThreads);
   const lists = harness.inspection.sdk.callsTo("threads.list").length;
   clock.mock.mockImplementation(() => now + 59_999);

@@ -1,6 +1,6 @@
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { gitHubPullRequestUrl, executionOptions, priorityChain, settings } from "./protocol.ts";
+import { gitHubPullRequestUrl, executionOptions, httpsUrl, priorityChain, settings } from "./protocol.ts";
 
 export const hostContract = defineRpcContract({
   pullRequestState: {
@@ -22,6 +22,7 @@ const status = z.strictObject({
   lastSync: z.string().nullable(),
   lastError: z.string().nullable(),
   defaultOrigin: z.string().nullable(),
+  threadLinkBaseUrl: httpsUrl.optional(),
   advertisedTargets: z.array(z.strictObject({
     id: z.string(),
     name: z.string(),
