@@ -1,6 +1,7 @@
+import manifest from "../package.json" with { type: "json" };
 import { z } from "zod";
 import { refresh, request, RunnerError, type Connection, type Fetch } from "./oauth.ts";
-import { parseClaimedSync, reportInput, syncInput, type Report, type RunOptions } from "./protocol.ts";
+import { parseClaimedSync, readResultInput, reportInput, syncInput, type Report, type RunOptions } from "./protocol.ts";
 
 const versions = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const rpcBase = { jsonrpc: z.literal("2.0"), id: z.number() };
@@ -50,6 +51,10 @@ function resolveLocalRunOptionsSchema(root: unknown, schema: unknown): z.infer<t
     parsed = runOptionsSchema.safeParse(value).data;
   }
   return parsed;
+}
+
+function invalidInput(error: unknown) {
+  return error instanceof RunnerError && (error.code === "runner_input_invalid" || error.code === "-32602");
 }
 
 const reportReceipt = z.object({ contractVersion: z.literal(1), taskId: z.string().min(1) });
@@ -132,6 +137,7 @@ export class McpClient {
   private sessionId: string | null = null;
   private version: string | undefined;
   private nextId = 0;
+  private legacySync = false;
 
   constructor(
     private fetcher: Fetch,
@@ -193,7 +199,7 @@ export class McpClient {
   private async initialize(signal: AbortSignal) {
     try {
       const result = initialized.safeParse(await this.rpc("initialize", {
-        protocolVersion: versions[0], capabilities: {}, clientInfo: { name: "BB", version: "0.1.0" },
+        protocolVersion: versions[0], capabilities: {}, clientInfo: { name: "BB", version: manifest.version },
       }, signal));
       if (!result.success) throw new RunnerError("Context did not negotiate a supported MCP version.");
       this.version = result.data.protocolVersion;
@@ -228,6 +234,8 @@ export class McpClient {
     if (!this.version) await this.initialize(signal);
     let cursor: string | undefined;
     const seen = new Set<string>();
+    let syncTool: z.infer<typeof toolsList>["tools"][number] | undefined;
+    let liveReads = false;
     do {
       const result = await this.rpc("tools/list", cursor ? { cursor } : {}, signal).catch(error => {
         if (!cursor && error instanceof RunnerError && error.code === "-32601") return { tools: [] };
@@ -235,13 +243,16 @@ export class McpClient {
       });
       const catalog = toolsList.safeParse(result);
       if (!catalog.success) throw new RunnerError("Context returned an invalid runner tool directory.");
-      const tool = catalog.data.tools.find(tool => tool.name === "coding_runner_sync");
-      if (tool) {
+      syncTool ??= catalog.data.tools.find(tool => tool.name === "coding_runner_sync");
+      liveReads ||= catalog.data.tools.some(tool => tool.name === "coding_runner_read_result");
+      if (syncTool && (liveReads || !catalog.data.nextCursor)) {
+        const tool = syncTool;
         const input = tool.inputSchema?.properties;
         const schema = resolveLocalRunOptionsSchema(tool.inputSchema, input?.runOptions);
         const supportsField = (field: string) => schema === true || (schema != null && schema !== false &&
           (schema.properties?.[field] !== undefined ? schema.properties[field] !== false : schema.additionalProperties !== false));
         return {
+          liveReads,
           sharingPolicy: Boolean(input?.threadDirectoryPage || input?.openThreads?.items.properties.targetId),
           runOptions: new Set<keyof RunOptions>(runOptionFields.filter(supportsField)),
         };
@@ -250,29 +261,51 @@ export class McpClient {
       if (cursor && seen.has(cursor)) throw new RunnerError("Context repeated a runner tool directory page.");
       if (cursor) seen.add(cursor);
     } while (cursor);
-    return { sharingPolicy: false, runOptions: new Set<keyof RunOptions>() };
+    return { liveReads: false, sharingPolicy: false, runOptions: new Set<keyof RunOptions>() };
   }
 
   async sync(input: z.input<typeof syncInput>, signal: AbortSignal) {
-    const args = syncInput.safeParse(input);
+    const args = syncInput.safeParse({ ...input, runnerVersion: manifest.version, abilities: ["live_read", "steer", "interactions"] });
     if (!args.success) throw new RunnerError("BB workspace or thread data does not match the Context runner contract.");
-    let acceptedRunOptions = Boolean(args.data.runOptions);
-    const result = await this.tool("coding_runner_sync", args.data, signal).catch(error => {
-      if (!acceptedRunOptions || !(error instanceof RunnerError) ||
-          (error.code !== "runner_input_invalid" && error.code !== "-32602")) throw error;
-      const { runOptions: _runOptions, ...legacy } = args.data;
-      acceptedRunOptions = false;
-      return this.tool("coding_runner_sync", legacy, signal);
+    const { runnerVersion: _version, abilities: _abilities, ...legacy } = args.data;
+    let acceptedRunOptions = Boolean(legacy.runOptions);
+    const send = async (input: typeof args.data) => {
+      try {
+        return await this.tool("coding_runner_sync", input, signal);
+      } catch (error) {
+        if (!input.runOptions || !invalidInput(error)) throw error;
+        const { runOptions: _runOptions, ...withoutOptions } = input;
+        const reply = await this.tool("coding_runner_sync", withoutOptions, signal);
+        acceptedRunOptions = false;
+        return reply;
+      }
+    };
+    const result = await send(this.legacySync ? legacy : args.data).catch(async error => {
+      if (this.legacySync || !invalidInput(error)) throw error;
+      const reply = await send(legacy);
+      this.legacySync = true;
+      return reply;
     });
     const parsed = parseClaimedSync(toolPayload(result));
     if (!parsed) throw new RunnerError("Context returned an incompatible runner sync response.");
-    return { ...parsed, acceptedRunOptions };
+    return { ...parsed, acceptedRunOptions, acceptedAbilities: !this.legacySync };
+  }
+
+  async sendReadResult(input: z.input<typeof readResultInput>, signal: AbortSignal) {
+    const args = readResultInput.parse(input);
+    const reply = await this.tool("coding_runner_read_result", args, signal);
+    const receipt = z.object({ contractVersion: z.literal(1), requestId: z.literal(args.requestId) });
+    if (!receipt.safeParse(toolPayload(reply)).success) throw new RunnerError("Context returned a mismatched BB read receipt.");
   }
 
   async report(input: Report, signal: AbortSignal) {
     const args = reportInput.safeParse(input);
     if (!args.success) throw new RunnerError("BB progress does not match the Context runner contract.", true);
-    const reply = await this.tool("coding_runner_report", args.data, signal);
+    const reply = await this.tool("coding_runner_report", args.data, signal).catch(error => {
+      const { turnId, pendingInteraction, ...legacy } = args.data;
+      if (!(turnId || pendingInteraction) || !invalidInput(error)) throw error;
+      return this.tool("coding_runner_report", legacy, signal);
+    });
     const receipt = reportReceipt.safeParse(toolPayload(reply));
     if (!receipt.success || (args.data.taskId && receipt.data.taskId !== args.data.taskId)) {
       throw new RunnerError("Context returned an invalid or mismatched BB report receipt.");
