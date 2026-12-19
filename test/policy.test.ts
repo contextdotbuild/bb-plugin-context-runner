@@ -15,7 +15,8 @@ test("observation fingerprints are stable and preserve field boundaries", () => 
   assert.notEqual(fingerprint("a", "bc"), fingerprint("ab", "c"));
 });
 
-test("only builds public HTTPS thread URLs and replaces any existing query and fragment", () => {
+test("only builds HTTPS thread URLs without credentials and replaces any existing query and fragment", () => {
+  assert.equal(threadUrl("https://bb.team.ts.net", "thr_1"), "https://bb.team.ts.net/?thread=thr_1");
   assert.equal(threadUrl("https://example.getbb.app/?stale=1#fragment", "thr_1"), "https://example.getbb.app/?thread=thr_1");
   assert.equal(threadUrl("https://example.getbb.app/space", "thr_a+b"), "https://example.getbb.app/space?thread=thr_a%2Bb");
   for (const url of [null, "", "http://example.test", "https://me@example.test", "https://bad:port"]) assert.equal(threadUrl(url, "thr_1"), undefined);

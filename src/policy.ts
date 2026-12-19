@@ -41,11 +41,18 @@ export function fingerprint(...parts: unknown[]): string {
   return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 }
 
-export function threadUrl(base: string | null, id: string): string | undefined {
+export function threadLinkBase(base: string | null): URL | undefined {
   const parsed = httpsUrl.safeParse(base);
   if (!parsed.success) return undefined;
   const url = new URL(parsed.data);
   url.hash = "";
+  url.search = "";
+  return url;
+}
+
+export function threadUrl(base: string | null, id: string): string | undefined {
+  const url = threadLinkBase(base);
+  if (!url) return undefined;
   url.search = new URLSearchParams({ thread: id }).toString();
   return httpsUrl.safeParse(url.href).data;
 }

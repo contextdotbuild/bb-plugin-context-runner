@@ -11,8 +11,11 @@ On a compatible Context server, you can search visible threads in enabled projec
 
 ## Connect
 
-Open **Settings → Context Runner** in BB and click **Connect to Context**.
-BB connects to Context by default. For staging, open **Developer options** and choose **Use Context staging**. Approve access in Context. BB returns you to **Settings → Context Runner** and shows the projects it shares. BB connects to one Context account at a time.
+Open **Settings → Context Runner** in BB. **Runner address** defaults to Context.
+For staging, choose **Context staging**. For self-hosted Context, paste your
+installation's HTTPS runner address ending in `/mcp/runner`.
+Click **Connect to Context** or the button naming your server and approve access
+in Context. BB shows the projects it shares. BB connects to one account at a time.
 
 For headless setups or automation, run `bb context-runner connect --headless`
 and open the printed URL in your browser. Add `--staging` for Context staging
@@ -43,8 +46,9 @@ The pending authorization expires after ten minutes.
   If no rule matches, it uses the configured defaults.
   `bb context-runner config --priority-chain clear` removes all rules.
 - `bb context-runner config --base-url https://<handle>.getbb.app` sets the base
-  for browser callbacks and thread links. By default BB uses its configured public app URL and
-  omits the link if it has no HTTPS address.
+  for browser callbacks and thread links. For BB on a private tailnet, use
+  `https://<host>.<tailnet>.ts.net`. BB uses its app URL by default and omits
+  thread links if it has no HTTPS address.
 - `bb context-runner config --allowed-repos proj_one,proj_two` limits advertised
   projects. An exact Git remote selects matching projects whose sources are
   all Git checkouts. Use the project ID to select a shared folder such as All.
