@@ -1,5 +1,5 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { bounded, openStatus, type Progress, type Thread } from "./policy.ts";
+import { bounded, type Progress, type Thread } from "./policy.ts";
 import type { Command, PendingInteraction } from "./protocol.ts";
 import { RunnerError } from "./oauth.ts";
 
@@ -27,6 +27,7 @@ export function sanitizeInteraction(row: Interaction, redact: Redact, hidden = f
     const questions = payload.questions.slice(0, 10).map(q => ({
       questionId: q.id, header: q.shortLabel && text(q.shortLabel, 120) || undefined,
       prompt: text(q.prompt, 1000) || "Open BB to see this question.", multiSelect: q.multiSelect,
+      allowFreeText: Boolean(q.allowFreeText),
       options: q.options?.slice(0, 12).map(option => ({
         label: text(option.label, 200) || "[redacted]",
         description: option.description && text(option.description, 500) || undefined,
@@ -82,20 +83,16 @@ function resolutionFor(row: Interaction, response: Answer["interactionResponse"]
 
 export async function answerInteraction(
   threads: Threads, thread: Thread, command: Answer, redact: Redact, signal: AbortSignal,
-): Promise<Progress> {
+): Promise<{ applied: boolean; progress: Progress }> {
   const threadId = thread.id;
   const pending = async () => (await threads.interactions.list({ threadId, signal }))
     .filter(row => row.threadId === threadId && row.status === "pending" && (row.expiresAt == null || row.expiresAt > Date.now()));
   const rows = await pending();
   const match = rows.find(row => row.id === command.interactionId);
-  const staleProgress = async (open: Interaction[]): Promise<Progress> => {
-    const live = await threads.get({ threadId, signal });
-    // Do not disclose a replacement question from a different turn in this command's acknowledgement.
-    if (open.length) return { ...waitingProgress(open[0], redact, true), summary: stale };
-    const status = openStatus({ status: live.status, hasPendingInteraction: false, activity: live });
-    return { status, summary: stale, turnId: status === "running" ? await currentTurn(threads, threadId, signal) : undefined };
-  };
-  if (!match || (command.expectedTurnId && command.expectedTurnId !== match.turnId)) return staleProgress(rows);
+  // A failed control receipt leaves the task and its original command live in
+  // Context. Reporting a live status here would acknowledge a successful answer.
+  const skipped = { applied: false, progress: { status: "failed", summary: stale } } as const;
+  if (!match || (command.expectedTurnId && command.expectedTurnId !== match.turnId)) return skipped;
   const resolution = resolutionFor(match, command.interactionResponse, redact);
   signal.throwIfAborted();
   try {
@@ -104,7 +101,7 @@ export async function answerInteraction(
     // A local BB answer can win the race between list and resolve.
     const remaining = await pending();
     if (remaining.some(row => row.id === match.id)) throw error;
-    return staleProgress(remaining);
+    return skipped;
   }
-  return { status: "running", turnId: match.turnId || undefined };
+  return { applied: true, progress: { status: "running", turnId: match.turnId || undefined } };
 }
