@@ -321,8 +321,31 @@ export function projectTargets(projects: Project[], allow: readonly string[], ve
   }).slice(0, 100);
 }
 
+function isWebhookUrl(link: string): boolean {
+  const url = URL.parse(link);
+  if (!url) return false;
+  const host = url.hostname.replace(/\.$/u, "");
+  const path = url.pathname;
+  if (/^hooks\.slack(?:-gov)?\.com$/u.test(host)) return /^\/(?:services|triggers)\//iu.test(path);
+  if (/(?:^|\.)discord(?:app)?\.com$/u.test(host)) return /^\/api\/(?:v\d+\/)?webhooks\//iu.test(path);
+  if (host === "hooks.zapier.com") return /^\/hooks\/catch\//iu.test(path);
+  if (/(?:^|\.)(?:office(?:365)?|teams\.microsoft)\.com$/u.test(host)) {
+    return /^\/(?:webhook(?:b2)?|incomingwebhook)\//iu.test(path);
+  }
+  if (/(?:^|\.)(?:logic\.azure|api\.powerplatform|api\.flow\.microsoft)\.com$/u.test(host)) {
+    return /\/workflows\//iu.test(path);
+  }
+  return false;
+}
+
+// Remove the whole endpoint, including query signatures, before clipping can split the credential.
+export function redactWebhookUrls(text: string): string {
+  return text.replace(/https?:\/\/(?:(?!https?:\/\/)[^\s<>"'`|\p{Cc}\p{Pi}\p{Pf}])+(?<![).,!?;:\]}*…])/giu,
+    link => isWebhookUrl(link) ? "[redacted webhook]" : link);
+}
+
 export function redactSecrets(text: string): string {
-  return text
+  return redactWebhookUrls(text)
     .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi, "[redacted]")
     .replace(/\bBearer[ \t]+[a-z0-9._~+/-]+=*/gi, "Bearer [redacted]")
     .replace(/\b(?:gh[pousr]_|github_pat_|sk-(?:proj-)?|xox[baprs]-|AKIA)[a-z0-9_-]{12,}/gi, "[redacted]")
