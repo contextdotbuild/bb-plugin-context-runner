@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { FULL_REPORT_LIMIT, httpsUrl, SUMMARY_LIMIT, type OpenThread, type Report } from "./protocol.ts";
+import { FULL_REPORT_LIMIT, httpsUrl, SAFE_THREAD_PARAM_RE, SUMMARY_LIMIT, type OpenThread, type Report } from "./protocol.ts";
 
 const SUMMARY_TRUNCATION_MARKER = "\n\n[… earlier detail omitted …]\n\n";
 const PR_URL_RE = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*(?=$|[\s)\]>,.!?#`"'])/gu;
@@ -41,16 +41,21 @@ export function fingerprint(...parts: unknown[]): string {
   return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 }
 
+export function isPrivateLink(value: string): boolean {
+  const url = URL.parse(value);
+  return !!url && /\.(?:ts\.net|local)\.?$/iu.test(url.hostname);
+}
+
 export function threadLinkBase(base: string | null): URL | undefined {
   const parsed = httpsUrl.safeParse(base);
   if (!parsed.success) return undefined;
   const url = new URL(parsed.data);
-  url.hash = "";
   url.search = "";
   return url;
 }
 
 export function threadUrl(base: string | null, id: string): string | undefined {
+  if (!SAFE_THREAD_PARAM_RE.test(id)) return undefined;
   const url = threadLinkBase(base);
   if (!url) return undefined;
   url.search = new URLSearchParams({ thread: id }).toString();

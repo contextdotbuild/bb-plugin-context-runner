@@ -486,8 +486,8 @@ test("headless dynamically registers a public client, binds PKCE to the runner, 
   assert.equal(grant.get("code"), code);
   assert.equal(grant.get("resource"), runnerUrl);
   await cli("sync-now");
-  assert.deepEqual(observed.syncs[0], { ...fixture.sync, runnerVersion: "1.6.0", abilities: ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"] });
-  assert.equal(observed.clientVersion, "1.6.0");
+  assert.deepEqual(observed.syncs[0], { ...fixture.sync, runnerVersion: "1.6.1", abilities: ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"] });
+  assert.equal(observed.clientVersion, "1.6.1");
   observed.acceptedAccess = refreshedAccess;
   observed.rotatedRefresh = rotatedRefresh;
   await cli("sync-now");
@@ -597,6 +597,53 @@ test("browser RPC accepts only this BB's exact configured origins and validates 
   assert.equal(auth.searchParams.get("redirect_uri"), loopback + callbackApiPath);
 });
 
+for (const [origin, base] of [
+  ["https://app.context.build", "https://bb.team.ts.net"],
+  [staging, "https://BB.Local:8443"],
+]) {
+  test(`${origin} omits private BB links from inventory, directory pages, live reads and reports`, async t => {
+    const { observed, fetcher } = await contextMock(t, origin);
+    observed.wave1 = true;
+    observed.disabledTargetIds = [];
+    observed.directoryRequest = { id: "page", offset: 0 };
+    observed.policyReads = [{ requestId: "policy", kind: "search", targetIds: [project.id] }];
+    const { harness, cli, threads, finishTurn } = fake(t, fetcher, browserOptions);
+    const { callRpc: rpc, fetchHttp: http } = harness.behavior;
+    await cli("config", "--base-url", base);
+    const auth = authorizeResult(await rpc("startConnect", { runnerUrl: origin + "/mcp/runner" }));
+    const reply = await http("GET", browserCallback({ code, state: callbackState(auth) }));
+    assert.equal(reply.headers.get("location"), pluginPage + "?connected=1");
+    const inventory = syncInput.parse(observed.syncs[0]);
+    assert.equal(inventory.openThreads?.[0].externalThreadId, "thr_existing");
+    assert.equal(inventory.openThreads[0].url, undefined);
+    assert.equal(inventory.threadDirectoryPage?.threads[0].externalThreadId, "thr_existing");
+    assert.equal(inventory.threadDirectoryPage.threads[0].url, undefined);
+
+    observed.commands = [fixture.commands.commands[0]];
+    observed.readRequests = [{ requestId: "inspect", kind: "inspect", externalThreadId: "thr_existing", sections: ["summary"] }];
+    await cli("sync-now");
+    assert.deepEqual(observed.reads.map(r => [r.requestId, r.ok]), [["policy", true], ["inspect", true]]);
+    for (const read of observed.reads) assert.match(JSON.stringify(read.result), /thr_existing/);
+    assert.doesNotMatch(JSON.stringify(observed.reads), /\.ts\.net|\.local/i);
+    const report = reportInput.parse(observed.reports[0]);
+    assert.equal(report.externalThreadId, "thr_new");
+    assert.equal(report.externalThreadUrl, undefined);
+
+    const thread = threads.get("thr_new")!;
+    const text = "Result at " + base + "/build";
+    finishTurn(thread.id, "start", text);
+    observed.reportHttpStatus = 503;
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: text });
+    const failed = observed.attempts.at(-1)!;
+    assert.equal(failed.summary, "Result at [private link]");
+    assert.equal(failed.externalThreadUrl, undefined);
+    observed.commands = [];
+    observed.readRequests = [];
+    await cli("sync-now");
+    assert.deepEqual(observed.posts.at(-1), failed);
+  });
+}
+
 test("self-hosted Context receives configured tailnet BB links in inventory and task reports", async t => {
   const context = "https://context.team.ts.net";
   const base = "https://bb.team.ts.net";
@@ -625,7 +672,8 @@ test("self-hosted Context receives configured tailnet BB links in inventory and 
   assert.equal(status.trackedThreads[0].url, base + "/?thread=thr_new");
   assert.equal(reportInput.parse(observed.reports[0]).externalThreadUrl, base + "/?thread=thr_new");
 
-  await cli("config", "--base-url", base + "/bb?old=1#old");
+  assert.notEqual((await run("config", "--base-url", base + "/bb?old=1#old")).exitCode, 0);
+  await cli("config", "--base-url", base + "/bb?old=1");
   const updated = await rpc("status", {}) as RunnerStatus;
   assert.equal(updated.threadLinkBaseUrl, base + "/bb");
   assert.equal(updated.trackedThreads[0].url, base + "/bb?thread=thr_new");
@@ -6775,7 +6823,7 @@ test("Wave 1 negotiates a lightweight sync, refreshes inventory on changes and a
   await cli("sync-now");
   const first = observed.syncs.at(-1)!;
   assert.deepEqual(first.abilities, ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"]);
-  assert.equal(first.runnerVersion, "1.6.0");
+  assert.equal(first.runnerVersion, "1.6.1");
   assert.ok(first.openThreads);
   const lists = harness.inspection.sdk.callsTo("threads.list").length;
   clock.mock.mockImplementation(() => now + 59_999);
@@ -7001,6 +7049,33 @@ test("live search pages eligible matches beyond 50 disabled hits within the byte
   }
   assert.equal(cursor, undefined);
   assert.deepEqual(ids, results.slice(50).map(r => r.thread.id));
+});
+
+test("live reads redact private links in prose while keeping public links and surrounding text", async t => {
+  const { observed, harness, threads, texts, cli } = await waveHost(t);
+  const threadId = "thr_existing";
+  const prose = "See [BB](https://bb.team.TS.NET:443/path?thread=thr_1#step), http://build.local:8080/logs. " +
+    "**https://deploy.local** and “https://bb.team.ts.net”. Keep https://bb.local.example/path and https://example.org/file.ts.net";
+  const safe = "See [BB]([private link]), [private link]. **[private link]** and “[private link]”. " +
+    "Keep https://bb.local.example/path and https://example.org/file.ts.net";
+  threads.set(threadId, { ...threads.get(threadId)!, title: prose });
+  texts.set(threadId, prose);
+  const stub = harness.sdk.stub;
+  stub("threads.conversationOutline", async () => ({ items: [{ role: "assistant", preview: prose }] }));
+  stub("threads.timeline", async () => ({
+    rows: [{ threadId, kind: "conversation", text: prose, role: "user", sourceSeqStart: 2 }], timelinePage: {},
+  }));
+  stub("terminals.list", async () => ({ sessions: [{ id: "mine", title: "Build", threadId, status: "running" }] }));
+  stub("terminals.output", async () => ({ chunks: [{ dataBase64: Buffer.from(prose).toString("base64") }], truncated: false }));
+  observed.readRequests = [{ requestId: "private", kind: "inspect", externalThreadId: threadId, terminalId: "mine",
+    sections: ["summary", "output", "outline", "timeline", "terminals"] }];
+  await cli("sync-now");
+  const data = observed.reads[0].result!;
+  assert.equal((data.thread as { title: string }).title, safe);
+  assert.deepEqual(data.output, { text: safe, truncated: false });
+  assert.deepEqual(data.outline, [{ role: "assistant", summary: safe }]);
+  assert.deepEqual(data.timeline, { items: [{ kind: "conversation", seq: 2, role: "user", text: safe }], truncated: false });
+  assert.equal((data.terminals as { outputTail: string }[])[0].outputTail, safe);
 });
 
 test("inspect maps every section, excludes raw approval payloads and confines terminals and diffs to the thread", async t => {

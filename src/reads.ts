@@ -2,7 +2,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { stripVTControlCharacters } from "node:util";
 import { addAbortListener } from "node:events";
 import { currentTurn, sanitizeInteraction } from "./interactions.ts";
-import { bounded, openStatus, threadUrl, type Thread } from "./policy.ts";
+import { bounded, isPrivateLink, openStatus, threadUrl, type Thread } from "./policy.ts";
 import type { CodingRunnerReadRequest as Request, Workspace } from "./protocol.ts";
 
 type Sdk = BbPluginApi["sdk"];
@@ -16,6 +16,12 @@ type Access = {
 
 const size = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 const defaults = ["summary", "output", "interactions", "queue", "status"] as const;
+
+// Match links in prose and Markdown, leaving closing delimiters and sentence punctuation intact.
+export function redactPrivateLinks(text: string): string {
+  return text.replace(/https?:\/\/(?:(?!https?:\/\/)[^\s<>"'`|\p{Cc}\p{Pi}\p{Pf}])+(?<![).,!?;:\]}*_~…])/giu,
+    link => isPrivateLink(link) ? "[private link]" : link);
+}
 
 function visible(thread: Summary | Thread, targets: Access["targets"]) {
   return thread && thread.deletedAt === null && thread.visibility === "visible" && targets.has(thread.projectId);
@@ -262,7 +268,8 @@ async function inspect(request: Request, access: Access, budget: number) {
   return fit(result, budget);
 }
 
-export async function liveRead(request: Request, access: Access) {
+export async function liveRead(request: Request, source: Access) {
+  const access: Access = { ...source, redact: text => source.redact(redactPrivateLinks(text)) };
   const budget = Math.min(request.maxBytes ?? 32768, 48000);
   const { signal } = access;
   signal.throwIfAborted();

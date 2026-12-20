@@ -2,14 +2,12 @@ import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import { cliCommand, defineCli, experimental_PluginRpcRefusal, PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { RunnerError, type Fetch } from "./src/oauth.ts";
-import { Runner } from "./src/runner.ts";
+import { productionRunnerUrl, Runner, stagingRunnerUrl } from "./src/runner.ts";
 import { priorityChain } from "./src/protocol.ts";
 import { rpcContract } from "./src/rpc.ts";
 
 export { rpcContract } from "./src/rpc.ts";
 
-const production = "https://app.context.build/mcp/runner";
-const staging = "https://staging.context.build/mcp/runner";
 const stringOption = (description: string) => ({ type: "string" as const, description });
 
 export function register(bb: BbPluginApi, fetcher: Fetch) {
@@ -131,7 +129,7 @@ export function register(bb: BbPluginApi, fetcher: Fetch) {
         },
         run: ({ positionals, options }, ctx) => cli(async () => {
           if (options.staging && positionals.url) throw new RunnerError("Use either --staging or a runner URL.");
-          const authorization = await runner.connect(positionals.url ?? (options.staging ? staging : production),
+          const authorization = await runner.connect(positionals.url ?? (options.staging ? stagingRunnerUrl : productionRunnerUrl),
             options.name ?? "BB", Boolean(options.headless), ctx.signal);
           const forward = authorization.forwardPort
             ? `\nFrom a remote computer, first forward the BB port with ssh -L ${authorization.forwardPort}:127.0.0.1:${authorization.forwardPort} <bb-host>, or set the HTTPS BB URL with config --base-url.`

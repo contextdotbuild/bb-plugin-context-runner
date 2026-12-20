@@ -15,10 +15,18 @@ test("observation fingerprints are stable and preserve field boundaries", () => 
   assert.notEqual(fingerprint("a", "bc"), fingerprint("ab", "c"));
 });
 
-test("only builds HTTPS thread URLs without credentials and replaces any existing query and fragment", () => {
+test("only builds credential-free HTTPS thread links with a safe thread parameter and no fragment", () => {
   assert.equal(threadUrl("https://bb.team.ts.net", "thr_1"), "https://bb.team.ts.net/?thread=thr_1");
-  assert.equal(threadUrl("https://example.getbb.app/?stale=1#fragment", "thr_1"), "https://example.getbb.app/?thread=thr_1");
-  assert.equal(threadUrl("https://example.getbb.app/space", "thr_a+b"), "https://example.getbb.app/space?thread=thr_a%2Bb");
+  const base = "https://example.getbb.app/space";
+  const longest = "thr_" + "a".repeat(120);
+  assert.equal(threadUrl(base + "?stale=1", longest), base + "?thread=" + longest);
+  assert.equal(threadUrl(base + "?thread=thr_old", "thr_A-b_1"), base + "?thread=thr_A-b_1");
+  for (const id of ["thr_a+b", "thr_a b", "thr_", "other", longest + "x"]) {
+    assert.equal(threadUrl(base, id), undefined, id);
+  }
+  for (const suffix of ["#", "?stale=1#fragment", "?thread=thr_a+b", "?thread=thr_a%2Bb"]) {
+    assert.equal(threadUrl(base + suffix, "thr_1"), undefined, suffix);
+  }
   for (const url of [null, "", "http://example.test", "https://me@example.test", "https://bad:port"]) assert.equal(threadUrl(url, "thr_1"), undefined);
   assert.equal(threadUrl("https://example.test/" + "a".repeat(2010), "thr_abcdefghijklmno"), undefined);
 });

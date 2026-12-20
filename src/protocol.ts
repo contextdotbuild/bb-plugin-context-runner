@@ -64,8 +64,14 @@ const runOptions = z.strictObject({
   supportsReasoningLevel: z.boolean().optional(),
   supportsBaseBranch: z.boolean().optional(),
 });
+export const SAFE_THREAD_PARAM_RE = /^thr_[A-Za-z0-9_-]{1,120}$/u;
 export const httpsUrl = z.string().max(2048)
-  .regex(/^https:\/\/[^@/?#\\\s]+(?:[/?#][^\\\s]*)?$/iu).refine(value => URL.canParse(value));
+  .regex(/^https:\/\/[^@/?#\\\s]+(?:[/?][^#\\\s]*)?$/iu).refine(value => {
+    const url = URL.parse(value);
+    if (!url) return false;
+    const threads = url.searchParams.getAll("thread");
+    return threads.length === 0 || (threads.length === 1 && SAFE_THREAD_PARAM_RE.test(threads[0]));
+  });
 
 export const gitHubPullRequestUrl = httpsUrl.refine(value =>
   /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*$/u.test(value));
