@@ -8037,7 +8037,7 @@ test("v1.5.1 native BB archive reports idle and unarchive explicitly clears the 
 });
 
 for (const running of [false, true]) {
-  test(`v1.5.2 deleting a scheduled follow-up ${running ? "restores the preceding turn" : "settles idle"} after reload`, async t => {
+  test(`after reload, deleting another entry keeps the follow-up queued, then deleting it ${running ? "restores the preceding turn" : "settles idle"}`, async t => {
     const host = await waveHost(t);
     const { observed, harness, threads, cli, finishTurn, acceptTurn, reload } = host;
     observed.commands = [waveStart];
@@ -8073,13 +8073,17 @@ for (const running of [false, true]) {
     });
     observed.commands = [remove("unrelated")];
     await cli("sync-now");
-    assert.equal(observed.reports.at(-1)?.status, running ? "running" : "queued");
+    const unrelated = observed.reports.at(-1)!;
+    assert.equal(unrelated.outboxId, "delete-unrelated");
+    assert.equal(unrelated.status, "queued");
+    assert.equal(unrelated.turnId, undefined);
     assert.deepEqual(tracking(), before);
     observed.commands = [remove("scheduled")];
     await cli("sync-now");
     const receipt = observed.reports.find(r => r.outboxId === "delete-scheduled")!;
     assert.equal(receipt.summary, "Deleted the queued message.");
     assert.equal(receipt.status, running ? "running" : "idle");
+    assert.equal(receipt.turnId, running ? "A" : undefined);
     assert.deepEqual(tracking(), { status: receipt.status, followUpClaimId: null, awaitingTurnStart: 0,
       commandId: running ? waveStart.outboxId : "scheduled-follow", turnId: running ? "A" : null });
     observed.commands = [];
