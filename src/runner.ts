@@ -1043,8 +1043,8 @@ export class Runner {
               progress.status = deleted.running ? "running" : "idle";
               progress.turnId = deleted.turnId;
             } else if (!skipped && command.action === "queue_delete" && tracked?.awaitingTurnStart) {
-              // Deleting another queue entry leaves this follow-up pending.
-              progress.status = tracked.status;
+              // The preceding turn may still be running, but this follow-up remains queued.
+              progress.status = "queued";
             }
             status = progress.status;
             if (command.action === "retry" && (progress.turnStartedAt !== undefined || status === "queued")) {
