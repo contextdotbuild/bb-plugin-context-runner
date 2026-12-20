@@ -12,7 +12,7 @@ import { createFakePluginHost, experimental_scanPublicSdkOnly, makeMessageDispat
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { register } from "../server.ts";
 import { Journal } from "../src/journal.ts";
-import { fingerprint } from "../src/policy.ts";
+import { boundSummary, fingerprint } from "../src/policy.ts";
 import type { Fetch } from "../src/oauth.ts";
 import { FULL_REPORT_LIMIT, reportInput, SUMMARY_LIMIT, syncInput } from "../src/protocol.ts";
 import type { RunnerStatus } from "../src/rpc.ts";
@@ -486,8 +486,8 @@ test("headless dynamically registers a public client, binds PKCE to the runner, 
   assert.equal(grant.get("code"), code);
   assert.equal(grant.get("resource"), runnerUrl);
   await cli("sync-now");
-  assert.deepEqual(observed.syncs[0], { ...fixture.sync, runnerVersion: "1.6.1", abilities: ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"] });
-  assert.equal(observed.clientVersion, "1.6.1");
+  assert.deepEqual(observed.syncs[0], { ...fixture.sync, runnerVersion: "1.6.2", abilities: ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"] });
+  assert.equal(observed.clientVersion, "1.6.2");
   observed.acceptedAccess = refreshedAccess;
   observed.rotatedRefresh = rotatedRefresh;
   await cli("sync-now");
@@ -3139,6 +3139,58 @@ async function emitIdleReply(t: TestContext, text: string, prepare?: (observed: 
   await host.harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: text });
   return { observed, host, post: observed.posts.at(-1) };
 }
+
+const webhookUrls = [
+  "https://hooks.slack.com/services/T123/B456/fixtureSecret",
+  "https://discord.com/api/webhooks/123/discordSecret",
+  "https://discordapp.com/api/webhooks/456/legacySecret",
+  "https://tenant.webhook.office.com/webhookb2/teamsSecret/IncomingWebhook/key/id",
+  "https://prod-01.westus.logic.azure.com/workflows/flowId/triggers/manual/paths/invoke?sig=flowSecret",
+  "https://hooks.zapier.com/hooks/catch/123/zapierSecret/",
+];
+const webhookText = webhookUrls.join(" ");
+const safeWebhookText = webhookUrls.map(() => "[redacted webhook]").join(" ");
+
+test("live read output reaches MCP with webhook credentials removed", async t => {
+  const { observed, texts, cli } = await waveHost(t);
+  texts.set("thr_existing", webhookText);
+  observed.readRequests = [{ requestId: "hooks", kind: "inspect", externalThreadId: "thr_existing", sections: ["output"] }];
+  await cli("sync-now");
+  assert.deepEqual(observed.reads[0].result?.output, { text: safeWebhookText, truncated: false });
+});
+
+test("redacts webhooks before clipping, queuing and sending summaries and full reports", async t => {
+  const reply = `${webhookText} ${"x".repeat(SUMMARY_LIMIT)} ${webhookText}`;
+  const { observed, host } = await emitIdleReply(t, reply, current => { current.reportHttpStatus = 503; });
+  const attempt = observed.attempts.at(-1)!;
+  const queued = host.storage.database().prepare("SELECT payload FROM reports WHERE payload IS NOT NULL").pluck().get() as string;
+  const safe = reply.replaceAll(webhookText, safeWebhookText);
+  for (const report of [JSON.parse(queued), attempt]) {
+    assert.equal(report.summary, boundSummary(safe));
+    assert.equal(report.fullReport, safe);
+    assert.doesNotMatch(JSON.stringify(report), /Secret|T123|B456|flowId/);
+  }
+  observed.commands = [];
+  await host.cli("sync-now");
+  assert.deepEqual(observed.posts.at(-1), attempt);
+});
+
+test("scrubs webhook URLs from pre-upgrade queued reports before the first retry", async t => {
+  const { observed, host } = await emitIdleReply(t, "Offline", current => { current.reportHttpStatus = 503; });
+  const previous = observed.attempts.at(-1)!;
+  // Start the clipped tail at the secret itself, with no hostname left to match.
+  const tailLength = boundSummary("y".repeat(SUMMARY_LIMIT + 1)).split("\n").at(-1)!.length;
+  const padding = "y".repeat(tailLength - "fixtureSecret ".length);
+  const fullReport = `${webhookText} ${"x".repeat(SUMMARY_LIMIT)} ${webhookUrls[0]} ${padding}`;
+  const summary = boundSummary(fullReport);
+  assert.ok(summary.endsWith("\n\nfixtureSecret " + padding));
+  const safe = fullReport.replaceAll(webhookText, safeWebhookText).replace(webhookUrls[0], "[redacted webhook]");
+  host.storage.database().prepare("UPDATE reports SET payload = ? WHERE payload IS NOT NULL")
+    .run(JSON.stringify({ ...previous, summary, fullReport }));
+  observed.commands = [];
+  await host.cli("sync-now");
+  assert.deepEqual(observed.posts.at(-1), { ...previous, summary: boundSummary(safe), fullReport: safe });
+});
 
 test("omits fullReport when the redacted reply fits in the summary", async t => {
   const { post } = await emitIdleReply(t, "Parser updated.");
@@ -6823,7 +6875,7 @@ test("Wave 1 negotiates a lightweight sync, refreshes inventory on changes and a
   await cli("sync-now");
   const first = observed.syncs.at(-1)!;
   assert.deepEqual(first.abilities, ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"]);
-  assert.equal(first.runnerVersion, "1.6.1");
+  assert.equal(first.runnerVersion, "1.6.2");
   assert.ok(first.openThreads);
   const lists = harness.inspection.sdk.callsTo("threads.list").length;
   clock.mock.mockImplementation(() => now + 59_999);

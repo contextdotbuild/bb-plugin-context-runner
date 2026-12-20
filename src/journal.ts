@@ -1,5 +1,5 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { fingerprint } from "./policy.ts";
+import { boundSummary, fingerprint, redactWebhookUrls } from "./policy.ts";
 import type { ClaimedCommand, Report, ThreadReport } from "./protocol.ts";
 import { RunnerError } from "./oauth.ts";
 
@@ -36,6 +36,22 @@ type QueuedFollowUp = {
 };
 
 const noOptionsSignature = fingerprint(undefined, undefined, undefined, undefined, undefined);
+
+// Pre-upgrade reports can still contain webhook URLs. Preserve opaque IDs on every retry.
+const reportTextFields = new Set(["summary", "fullReport", "question", "header", "prompt", "label", "description"]);
+
+function parseQueuedReport(payload: string): Report {
+  let fullReportChanged = false;
+  const report: Report = JSON.parse(payload, (key, value) => {
+    if (typeof value !== "string" || !reportTextFields.has(key)) return value;
+    const safe = redactWebhookUrls(value);
+    if (key === "fullReport") fullReportChanged = safe !== value;
+    return safe;
+  });
+  // The old summary's tail may start halfway through a credential, without its URL prefix.
+  if (fullReportChanged && report.fullReport && report.summary) report.summary = boundSummary(report.fullReport);
+  return report;
+}
 
 export class Journal {
   private db: Database;
@@ -638,7 +654,7 @@ export class Journal {
       trackingIdleSeq: number | null;
       payload: string;
     }[];
-    return rows.map(({ payload, ...entry }) => ({ ...entry, report: JSON.parse(payload) as Report }));
+    return rows.map(({ payload, ...entry }) => ({ ...entry, report: parseQueuedReport(payload) }));
   }
 
   confirm(
