@@ -5,14 +5,14 @@ import { z } from "zod";
 import { activeTurn, answerInteraction, currentTurn, waitingProgress } from "./interactions.ts";
 import { discover, fitCatalog, type Defaults } from "./catalog.ts";
 import { applyControl, planInput, updateThread } from "./controls.ts";
-import { liveRead } from "./reads.ts";
+import { liveRead, redactPrivateLinks } from "./reads.ts";
 import { Journal } from "./journal.ts";
 import { McpClient } from "./mcp.ts";
 import {
   beginAuthorization, exchange, isTimeout, loadBrowserAttempt, loadConnection, loopbackCallback, matchesBrowserState, revoke, runnerEndpoint,
   RunnerError, type Authorization, type Connection, type Fetch,
 } from "./oauth.ts";
-import { appendReplyGuidance, bounded, boundFullReport, boundSummary, fingerprint, idleProgress, isAutomatedContinuationInitiator, isObservingTaskStatus, openStatus, pollInterval, redactSecrets, parsePrReference, projectTargets, repoAllowlist, resolvePullRequestState, threadLinkBase, threadUrl, type Progress, type Thread } from "./policy.ts";
+import { appendReplyGuidance, bounded, boundFullReport, boundSummary, fingerprint, idleProgress, isAutomatedContinuationInitiator, isObservingTaskStatus, isPrivateLink, openStatus, pollInterval, redactSecrets, parsePrReference, projectTargets, repoAllowlist, resolvePullRequestState, threadLinkBase, threadUrl, type Progress, type Thread } from "./policy.ts";
 import {
   CODING_AGENT_CONTRACT_VERSION as version, extendedThreadLimit, httpsUrl, LEGACY_SUMMARY_LIMIT, legacyThreadLimit,
   settings, type Settings, SUMMARY_LIMIT,
@@ -20,6 +20,17 @@ import {
 } from "./protocol.ts";
 import { hostContract, type RunnerStatus, type StartConnect } from "./rpc.ts";
 import { Secrets } from "./secrets.ts";
+
+export const productionRunnerUrl = "https://app.context.build/mcp/runner";
+export const stagingRunnerUrl = "https://staging.context.build/mcp/runner";
+
+function isHosted(runnerUrl: string) {
+  return runnerUrl === productionRunnerUrl || runnerUrl === stagingRunnerUrl;
+}
+
+function sharedThreadLink(active: ConnectionState, url: string | null) {
+  return url && isHosted(active.credentials.runnerUrl) && isPrivateLink(url) ? null : url;
+}
 
 const offPageArchiveSweepMs = 10 * 60_000;
 
@@ -583,6 +594,10 @@ export class Runner {
   }
 
   private redact(text: string): string {
+    return this.redactCredentials(this.connection && isHosted(this.connection.credentials.runnerUrl) ? redactPrivateLinks(text) : text);
+  }
+
+  private redactCredentials(text: string): string {
     const tokens = this.connection?.credentials.tokens;
     for (const value of [tokens?.access_token, tokens?.refresh_token]) {
       if (value) text = text.replaceAll(value, "[redacted]");
@@ -1253,6 +1268,11 @@ export class Runner {
   }
 
   private async sendReport(active: ConnectionState, report: Report, savedCommandId: string | null | undefined, legacyCommand: boolean, signal: AbortSignal) {
+    // Include reports queued before the upgrade, and filter before all compatibility retries.
+    if (report.externalThreadUrl && (!httpsUrl.safeParse(report.externalThreadUrl).success ||
+        !sharedThreadLink(active, report.externalThreadUrl))) {
+      report = { ...report, externalThreadUrl: undefined };
+    }
     if (!report.reportId || !report.taskId) return this.deliverReport(active, report, signal);
     const { outboxId, ...taskReport } = report;
     if (!active.extendedSync) return this.deliverReport(active, taskReport, signal);
@@ -3162,7 +3182,7 @@ export class Runner {
     if (policy.readRequests?.length) {
       // A policy-only sync can still lease reads. Apply its fresh disabled list before any SDK access.
       const targets = new Map(workspaces.filter(w => !active.disabledTargetIds?.includes(w.id)).map(w => [w.id, w]));
-      await this.readBatch(active, policy.readRequests, targets, config.baseUrl || this.bb.server.experimental_appUrl, signal);
+      await this.readBatch(active, policy.readRequests, targets, sharedThreadLink(active, config.baseUrl || this.bb.server.experimental_appUrl), signal);
     }
     return policy.acceptedRunOptions ? runOptions : undefined;
   }
@@ -3179,7 +3199,7 @@ export class Runner {
       const signal = AbortSignal.any([connectionSignal, AbortSignal.timeout(8_000)]);
       const input = { contractVersion: version, requestId: request.requestId } as const;
       try {
-        const result = await liveRead(request, { sdk: this.bb.sdk, targets, base, redact: text => this.redact(text), signal });
+        const result = await liveRead(request, { sdk: this.bb.sdk, targets, base, redact: text => this.redactCredentials(text), signal });
         return { ...input, ok: true, result };
       } catch {
         return { ...input, ok: false, errorCode: signal.aborted ? "read_timeout" : "read_unavailable",
@@ -3210,7 +3230,7 @@ export class Runner {
     try {
       const config = await this.readConfig("require");
       const { allowedRepos, baseUrl } = config;
-      const base = baseUrl || this.bb.server.experimental_appUrl;
+      const base = sharedThreadLink(active, baseUrl || this.bb.server.experimental_appUrl);
       const projects = await this.targets(allowedRepos, signal);
       const workspaces = this.workspaces(projects);
       const inventoryKeyFor = () => fingerprint(active.scope, workspaces, config, base, active.disabledTargetIds);

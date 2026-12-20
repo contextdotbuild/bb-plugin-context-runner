@@ -128,7 +128,13 @@ test("rejects invalid versions, unsafe URLs, unrecognized fields and enum values
   ]) {
     assert.ok(!reportInput.safeParse({ ...fixture.report, externalThreadUrl }).success, externalThreadUrl);
   }
-  assert.ok(reportInput.safeParse({ ...fixture.report, externalThreadUrl: "https://x.test/?thread=thr_1#turn" }).success);
+  for (const suffix of ["#", "#turn", "?thread=thr_1#turn", "?thread=thr_a+b", "?thread=thr_a%2Bb", "?thread=",
+    "?thread=thr_1&thread=thr_2", "?thread=thr_" + "a".repeat(121)]) {
+    const url = "https://x.test/" + suffix;
+    const openThreads = [{ ...fixture.sync.openThreads[0], url }];
+    assert.equal(syncInput.safeParse({ ...fixture.sync, openThreads }).success, false, url);
+    assert.equal(reportInput.safeParse({ ...fixture.report, externalThreadUrl: url }).success, false, url);
+  }
   assert.ok(reportInput.safeParse({ ...fixture.report, externalThreadUrl: "https://x.test" }).success);
   assert.deepEqual(reportInput.parse({ ...fixture.report, taskId: " task-1 " }).taskId, "task-1");
   for (const externalThreadId of ["prefix_thr_1", "thr_1!"]) {
