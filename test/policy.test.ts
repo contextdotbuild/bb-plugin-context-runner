@@ -578,3 +578,23 @@ test("redacts credentials and multiline or unfinished PEM blocks before clipping
   assert.match(safe, /^ok\nBearer \[redacted\]/);
   assert.doesNotMatch(safe, /PRIVATE/);
 });
+
+test("redacts webhook paths and signatures without hiding ordinary links or nearby prose", () => {
+  for (const url of [
+    "https://hooks.slack.com/services/T123/B456/fixtureSecret",
+    "https://hooks.slack-gov.com/services/T123/B456/fixtureSecret",
+    "https://discord.com/api/webhooks/123/fixtureSecret_-",
+    "https://discordapp.com/api/webhooks/123/fixtureSecret/slack",
+    "https://canary.discord.com/api/v10/webhooks/123/fixtureSecret?wait=true",
+    "https://outlook.office.com/webhook/fixtureSecret/IncomingWebhook/key/id",
+    "https://tenant.webhook.office.com/webhookb2/fixtureSecret/IncomingWebhook/key/id",
+    "https://prod-01.westus.logic.azure.com:443/workflows/fixtureSecret/triggers/manual/paths/invoke?sig=signature",
+    "https://tenant.environment.api.powerplatform.com/powerautomate/automations/direct/workflows/fixtureSecret/triggers/manual/paths/invoke?api-version=1&sig=signature",
+    "HTTPS://HOOKS.ZAPIER.COM/hooks/catch/123/fixtureSecret/",
+  ]) {
+    assert.equal(redactSecrets(`See [hook](${url}), then \`${url}\`.`), "See [hook]([redacted webhook]), then `[redacted webhook]`.");
+  }
+  const ordinary = "https://discord.com/developers/docs/resources/webhook https://hooks.slack.com/help " +
+    "https://hooks.slack.com.example.org/services/a/b/c https://example.org/api/webhooks/123/public";
+  assert.equal(redactSecrets(ordinary), ordinary);
+});
