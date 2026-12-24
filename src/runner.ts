@@ -3021,7 +3021,7 @@ export class Runner {
         if (thread.archivedAt !== null) {
           this.journal.closeRecovery(scope, thread.id);
           const after = this.journal.tracked(scope, thread.id, tracked.taskId);
-          if (after && isObservingTaskStatus(after.status)) await this.reportArchived(thread, after);
+          if (after && !after.waitingBackground && isObservingTaskStatus(after.status)) await this.reportArchived(thread, after);
         }
         continue;
       }

@@ -9298,3 +9298,23 @@ test("a recovered turn that failed again on an archived thread stays failed", as
   await cli("sync-now");
   assert.equal(observed.attempts.length, before);
 });
+
+test("a recovered follow-up archived while its background agents run is not reported as finished", async t => {
+  const { observed, cli, lastRequest, failTurn, startTurn, finishTurn, emit, harness, setThread, id } = await failedStart(t);
+  observed.commands = [operation("message", "follow-up", { externalThreadId: id })];
+  await cli("sync-now");
+  observed.commands = [];
+  failTurn(id, lastRequest());
+  await harness.behavior.emitThreadEvent("thread.failed", { thread: setThread("error"), error: "Failed." });
+  startTurn("recovery", "system");
+  await emit("thread.active", "active");
+  finishTurn(id, "recovery", "The follow-up is done.");
+  setThread("idle", { activeBackgroundAgentCount: 1 });
+  await cli("sync-now");
+  setThread("idle", { archivedAt: 9 });
+  await cli("sync-now");
+  assert.deepEqual([observed.reports.at(-1)?.status, observed.reports.at(-1)?.archived], ["running", undefined]);
+  setThread("idle", { activeBackgroundAgentCount: 0 });
+  await cli("sync-now");
+  assert.deepEqual([observed.reports.at(-1)?.status, observed.reports.at(-1)?.archived], ["idle", true]);
+});
