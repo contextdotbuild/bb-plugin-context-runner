@@ -8763,6 +8763,8 @@ test("a failure that names only the thread still checks every message in its tur
     acceptTurn(id, start, "failed-turn");
     if (mixed) acceptTurn(id, requestTurn(id, plain("PRIVATE_STEER")), "failed-turn");
     acceptTurn(id, requestTurn(id, plain("A child finished."), { initiator: "system" }), "failed-turn");
+    // BB recorded this one but the provider exited before accepting it.
+    requestTurn(id, plain("Another child finished."), { initiator: "system" });
     records.push({ id: "exit", seq: records.length + 1, threadId: id, createdAt: 1, scope: { kind: "thread" },
       type: "system/error", data: { code: "provider_process_exited", message: "Exited." } });
     const thread = { ...threads.get(id)!, status: "error" as const, updatedAt: 1796150000100, latestAttentionAt: 7 };
@@ -8810,10 +8812,97 @@ test("a recovery repeats the pull request that an older Context server refused",
   await cli("sync-now");
   observed.closedFailures = false;
   startTurn("second", "system");
-  finishTurn(id, "second", "Checks are green.");
   setThread("active");
+  await cli("sync-now");
+  assert.deepEqual([observed.reports.at(-1)?.status, observed.reports.at(-1)?.recoveredFromFailed], ["running", true]);
+  finishTurn(id, "second", "Checks are green.");
   setThread("idle");
   await cli("sync-now");
   const report = observed.reports.at(-1)!;
-  assert.deepEqual([report.status, report.prUrl, report.prState, report.recoveredFromFailed], ["pr_opened", url, "open", true]);
+  assert.deepEqual([report.status, report.prUrl, report.prState], ["pr_opened", url, "open"]);
+});
+
+test("a failed Context follow-up never recovers with a pull request from other work in its environment", async t => {
+  const host = await failedStart(t);
+  const { observed, cli, harness, lastRequest, failTurn, finishTurn, startTurn, emit, setThread, id } = host;
+  harness.sdk.stub("plugins.callRpc", () => ({ env_shared: { outcome: "available",
+    pullRequest: { url: "https://github.com/example/test/pull/99", state: "open" } } }));
+  observed.commands = [operation("message", "follow-up", { externalThreadId: id })];
+  await cli("sync-now");
+  observed.commands = [];
+  const request = lastRequest();
+  failTurn(id, request);
+  await harness.behavior.emitThreadEvent("thread.failed", { thread: setThread("error", { environmentId: "env_shared" }), error: "Failed." });
+  retryTurn(host, request, "retry");
+  await emit("thread.active", "active");
+  finishTurn(id, "retry", "The follow-up is done.");
+  await emit("thread.idle", "idle", "The follow-up is done.");
+  startTurn("later", "system");
+  finishTurn(id, "later", "One more note.");
+  await emit("thread.idle", "idle", "One more note.");
+  assert.deepEqual(observed.reports.slice(-2).map(row => [row.status, row.summary]), [["idle", "The follow-up is done."], ["idle", "One more note."]]);
+  assert.doesNotMatch(JSON.stringify(observed.attempts), /pull\/99/);
+});
+
+test("a question on a thread that BB lists as idle still recovers the failed task", async t => {
+  const { observed, cli, harness, startTurn, setThread, id } = await failedStart(t);
+  startTurn("recovery", "system");
+  harness.sdk.stub("threads.interactions.list", () => [{ ...question(id), turnId: "recovery" }]);
+  const thread = setThread("idle");
+  harness.sdk.stub("threads.list", ({ archived }: { archived?: boolean } = {}) => archived ? [] : [{ ...thread, hasPendingInteraction: true,
+    activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 0, activeGoalCount: 0, activePlanModeCount: 0, activeWorkflowCount: 0 } }]);
+  await cli("sync-now");
+  const report = observed.reports.find(row => row.recoveredFromFailed);
+  assert.equal(report?.status, "waiting_for_input");
+});
+
+test("a recovered turn that crashes without a turn record fails again and can recover again", async t => {
+  const { observed, cli, harness, records, startTurn, finishTurn, emit, setThread, id } = await failedStart(t);
+  startTurn("recovery", "system");
+  await emit("thread.active", "active");
+  records.push({ id: "exit", seq: records.length + 1, threadId: id, createdAt: 60, scope: { kind: "thread" },
+    type: "system/error", data: { code: "provider_process_exited", message: "Exited." } });
+  await harness.behavior.emitThreadEvent("thread.failed", { thread: setThread("error"), error: "Exited." });
+  await cli("sync-now");
+  assert.equal(observed.reports.at(-1)?.status, "failed");
+  startTurn("next", "system");
+  finishTurn(id, "next", "Finished at last.");
+  await emit("thread.idle", "idle", "Finished at last.");
+  assert.deepEqual([observed.reports.at(-1)?.summary, observed.reports.at(-1)?.recoveredFromFailed], ["Finished at last.", true]);
+});
+
+test("a rejected Context follow-up ignores a retry of an older Context request", async t => {
+  const host = await failedStart(t);
+  const { observed, cli, harness, records, requestTurn, rejectTurn, finishTurn, setThread, id } = host;
+  const older = records.find(row => row.type === "client/turn/requested")!.data.requestId;
+  let request = "";
+  harness.sdk.stub("threads.send", ({ input }: Parameters<Sdk["threads"]["send"]>[0]) => {
+    request = requestTurn(id, input);
+    return { ok: true, delivery: "sent" };
+  });
+  observed.commands = [operation("message", "follow-up", { externalThreadId: id })];
+  await cli("sync-now");
+  observed.commands = [];
+  rejectTurn(id, request, "rate_limited");
+  await harness.behavior.emitThreadEvent("thread.failed", { thread: setThread("error"), error: "Failed." });
+  const before = observed.attempts.length;
+  retryTurn(host, older, "older");
+  finishTurn(id, "older", "The older request.");
+  setThread("idle");
+  await cli("sync-now");
+  assert.equal(observed.attempts.length, before);
+});
+
+test("a private message that BB has not accepted yet pauses recovery without ending it", async t => {
+  const { observed, cli, requestTurn, rejectTurn, startTurn, finishTurn, setThread, before, id } = await failedStart(t);
+  const request = requestTurn(id, plain("PRIVATE"));
+  setThread("active");
+  await cli("sync-now");
+  assert.equal(observed.attempts.length, before);
+  rejectTurn(id, request, "busy");
+  startTurn("recovery", "system");
+  finishTurn(id, "recovery", "The recovered result.");
+  setThread("idle");
+  await cli("sync-now");
+  assert.deepEqual([observed.reports.at(-1)?.summary, observed.reports.at(-1)?.recoveredFromFailed], ["The recovered result.", true]);
 });
