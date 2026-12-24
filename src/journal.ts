@@ -42,6 +42,13 @@ const noOptionsSignature = fingerprint(undefined, undefined, undefined, undefine
 // Pre-upgrade reports can still contain webhook URLs. Preserve opaque IDs on every retry.
 const reportTextFields = new Set(["summary", "fullReport", "question", "header", "prompt", "label", "description"]);
 
+// Each acknowledgement belongs to one outbox entry, even when a command is
+// redelivered under another ID. Hash the key to stay within the protocol limit.
+function withRecoveryId(key: string, report: Report): Report {
+  return report.recoveredFromFailed && !report.reportId && key.startsWith("ack:")
+    ? { ...report, reportId: fingerprint(key) } : report;
+}
+
 function parseQueuedReport(payload: string): Report {
   let fullReportChanged = false;
   const report: Report = JSON.parse(payload, (key, value) => {
@@ -629,7 +636,7 @@ export class Journal {
   ): boolean {
     return Boolean(this.db.prepare(
       "INSERT OR IGNORE INTO reports (scope, key, payload, projectId, legacyCommand, legacyStatus, trackingTurn, trackingIdleSeq) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-    ).run(scope, key, JSON.stringify(report), projectId ?? null, Number(legacyCommand), legacyStatus, trackingTurn, trackingIdleSeq).changes);
+    ).run(scope, key, JSON.stringify(withRecoveryId(key, report)), projectId ?? null, Number(legacyCommand), legacyStatus, trackingTurn, trackingIdleSeq).changes);
   }
 
   refuseLegacyReplay(scope: string, command: ClaimedCommand, baseline: number | null, report: Report) {
@@ -735,7 +742,7 @@ export class Journal {
 
   pending(scope: string, after: number) {
     const rows = this.db.prepare(`
-      SELECT id, projectId, legacyCommand, legacyStatus, trackingTurn, trackingIdleSeq, payload
+      SELECT id, key, projectId, legacyCommand, legacyStatus, trackingTurn, trackingIdleSeq, payload
       FROM reports WHERE scope = ? AND id > ? AND payload IS NOT NULL ORDER BY id LIMIT 100
     `).all(scope, after) as {
       id: number;
@@ -744,9 +751,13 @@ export class Journal {
       legacyStatus: Report["status"] | null;
       trackingTurn: number | null;
       trackingIdleSeq: number | null;
+      key: string;
       payload: string;
     }[];
-    return rows.map(({ payload, ...entry }) => ({ ...entry, report: parseQueuedReport(payload) }));
+    // Also repair acknowledgements queued before the report ID was required.
+    return rows.map(({ key, payload, ...entry }) => ({
+      ...entry, acknowledgement: key.startsWith("ack:"), report: withRecoveryId(key, parseQueuedReport(payload)),
+    }));
   }
 
   confirm(
