@@ -8575,3 +8575,104 @@ test("a stop sent while the recovery report is undelivered survives a refusal of
   await cli("sync-now");
   assert.equal(observed.attempts.length, before);
 });
+
+test("a Context message inside the failed turn keeps its recovery, and a private one ends it", async t => {
+  for (const steer of ["Context", "private"] as const) {
+    const host = await waveHost(t);
+    const { observed, threads, records, cli, harness, requestTurn, acceptTurn, failTurn, finishTurn } = host;
+    const id = "thr_new";
+    observed.commands = [waveStart];
+    await cli("sync-now");
+    observed.commands = [];
+    const start = requestTurn(id, plain("Approved brief"));
+    Object.assign(records.at(-1)!.data, { source: "spawn" });
+    acceptTurn(id, start, "failed-turn");
+    const target = { kind: "steer" as const, expectedTurnId: "failed-turn" };
+    if (steer === "Context") {
+      harness.sdk.stub("threads.send", ({ input }: Parameters<Sdk["threads"]["send"]>[0]) => {
+        acceptTurn(id, requestTurn(id, input, { target }), "failed-turn");
+        return { ok: true, delivery: "sent" };
+      });
+      observed.commands = [operation("message", "steer", { externalThreadId: id })];
+      await cli("sync-now");
+      observed.commands = [];
+    } else acceptTurn(id, requestTurn(id, plain("PRIVATE_STEER"), { target }), "failed-turn");
+    failTurn(id, "failed-turn");
+    const thread = { ...threads.get(id)!, status: "error" as const, updatedAt: 1796150000100, latestAttentionAt: 7 };
+    threads.set(id, thread);
+    await harness.behavior.emitThreadEvent("thread.failed", { thread, error: "Failed." });
+    assert.equal(observed.reports.at(-1)?.status, "failed");
+    const before = observed.attempts.length;
+    acceptTurn(id, requestTurn(id, plain("A child failed."), { initiator: "system" }), "recovery");
+    finishTurn(id, "recovery", "The recovered result.");
+    threads.set(id, { ...thread, status: "idle", updatedAt: 1796150000200 });
+    await cli("sync-now");
+    assert.deepEqual(observed.attempts.slice(before).map(row => [row.status, row.summary, row.recoveredFromFailed]),
+      steer === "Context" ? [["idle", "The recovered result.", true]] : []);
+  }
+});
+
+test("a continuation reported after private work never picks up that work's pull request or replies", async t => {
+  const { observed, cli, harness, startTurn, finishTurn, setThread, reload, id } = await failedStart(t);
+  startTurn("recovery", "system");
+  finishTurn(id, "recovery", "The recovered result.");
+  startTurn("private", "user");
+  finishTurn(id, "private", "PRIVATE_REPLY");
+  startTurn("after-private", "system");
+  finishTurn(id, "after-private", "PRIVATE_CONTINUATION");
+  setThread("idle", { environmentId: "env_shared" });
+  const linkPrivatePr = (host: typeof harness) => host.sdk.stub("plugins.callRpc", () => ({ env_shared: { outcome: "available",
+    pullRequest: { url: "https://github.com/example/test/pull/99", state: "open" } } }));
+  linkPrivatePr(harness);
+  await cli("sync-now");
+  const report = observed.reports.at(-1)!;
+  assert.deepEqual([report.status, report.summary, report.recoveredFromFailed], ["idle", "The recovered result.", true]);
+  const before = observed.attempts.length;
+  linkPrivatePr(await reload());
+  startTurn("still-private", "system");
+  finishTurn(id, "still-private", "PRIVATE_LATER");
+  setThread("idle");
+  await cli("sync-now");
+  assert.equal(observed.attempts.length, before);
+  assert.doesNotMatch(JSON.stringify(observed.attempts), /PRIVATE|pull\/99/);
+});
+
+test("a continuation counts only if the last automated turn succeeded, and older results stay unreported", async t => {
+  for (const last of ["failed", "completed"] as const) {
+    const { observed, cli, reload, failTurn, startTurn, finishTurn, setThread, id, before, tracking } = await failedStart(t);
+    startTurn("first", "system");
+    finishTurn(id, "first", "First result.");
+    startTurn("second", "system");
+    if (last === "failed") failTurn(id, "second");
+    else finishTurn(id, "second", "Second result.");
+    setThread(last === "failed" ? "error" : "idle");
+    await cli("sync-now");
+    // A fresh runner rereads every thread instead of its cached inventory.
+    setThread(last === "failed" ? "error" : "idle");
+    await reload();
+    await cli("sync-now");
+    assert.deepEqual(observed.attempts.slice(before).map(row => row.summary), last === "failed" ? [] : ["Second result."]);
+    assert.equal((tracking() as { status: string }).status, last === "failed" ? "failed" : "idle");
+  }
+});
+
+test("a failed task still recovers after a stop that BB skipped because its turn had already ended", async t => {
+  const { observed, cli, harness, startTurn, setThread, id } = await failedStart(t);
+  startTurn("recovery", "system");
+  setThread("active");
+  observed.commands = [operation("cancel", "late-stop", { externalThreadId: id, expectedTurnId: "failed-turn" })];
+  await cli("sync-now");
+  assert.equal(harness.inspection.sdk.callsTo("threads.stop").length, 0);
+  assert.deepEqual([observed.reports.at(-1)?.status, observed.reports.at(-1)?.turnId, observed.reports.at(-1)?.recoveredFromFailed],
+    ["running", "recovery", true]);
+});
+
+test("a recovery interrupted before its report was queued starts again", async t => {
+  const { observed, cli, startTurn, setThread, storage, id, tracking } = await failedStart(t);
+  startTurn("recovery", "system");
+  setThread("active");
+  storage.database().prepare("UPDATE tracking SET status = 'running', recovering = 1 WHERE threadId = ?").run(id);
+  await cli("sync-now");
+  assert.deepEqual([observed.reports.at(-1)?.turnId, observed.reports.at(-1)?.recoveredFromFailed], ["recovery", true]);
+  assert.deepEqual(tracking(), { status: "running", recovering: 0, turnId: "recovery" });
+});

@@ -1146,7 +1146,6 @@ export class Runner {
       ...(!completed && tracked?.taskId === command.taskId && tracked.status === "failed" && status === "running" &&
         command.kind !== "cancel" && (!control || control.applied) ? { recoveredFromFailed: true } : {}),
     } as const;
-    if (!completed && command.kind === "cancel") this.journal.closeRecovery(scope, externalThreadId, command.taskId);
     if (completed) this.journal.enqueue(scope, `ack:${command.outboxId}`,
       { ...report, ...this.journal.receiptDetails(claim.id) }, target.id);
     else if ((control && (!nativeAnswer || !control.applied)) || command.kind === "cancel") {
@@ -1223,8 +1222,8 @@ export class Runner {
               sent: deliveryReport.status === "done",
             }
             : undefined;
-          this.journal.confirm(id, legacyDone);
           if (report.recoveredFromFailed) this.journal.settleRecovery(scope, report.externalThreadId!, report.taskId!, true);
+          this.journal.confirm(id, legacyDone);
         } catch (error) {
           if (error instanceof RunnerError && error.definitive) {
             this.journal.confirm(id);
@@ -1494,9 +1493,9 @@ export class Runner {
         : exited?.type === "system/error" && exited.scope.kind === "turn" ? exited.data.message : undefined;
       const diagnostic = this.failureSummary(detail, summary);
       const described = knownReason && diagnostic !== summary ? `${summary} ${diagnostic}` : diagnostic;
-      // A turn that mixed in private BB input never vouches for what follows it.
       const failedSeq = (completion ?? rejected ?? exited ?? recordedError)?.seq;
-      const failure = failedSeq === undefined || mixedInput ? undefined : { seq: failedSeq, turnId };
+      const failure = failedSeq === undefined ? undefined
+        : await this.failurePoint(thread.id, tracked, signal, { seq: failedSeq, turnId, requestId });
       await this.observe(thread, { status: "failed", summary: described, turnId: reportedTurn }, observation,
         undefined, undefined, undefined, undefined, failure);
       return false;
@@ -2512,41 +2511,66 @@ export class Runner {
       undefined, undefined, undefined, undefined, await this.failurePoint(thread.id, tracked, signal));
   }
 
-  // Find the event that ended Context's own turn. Without it, a later turn
-  // cannot be told apart from private BB work, so the failure stays final.
-  private async failurePoint(threadId: string, tracked: Tracking, signal: AbortSignal): Promise<FailurePoint | undefined> {
-    const records = await this.bb.sdk.threads.events.list({
-      threadId, types: ["turn/completed", "system/error", "provider/error", "client/turn/rejected"],
-      limit: "1", order: "desc", signal,
-    });
-    const [ended] = records;
-    if (!ended || (ended.type === "turn/completed" && ended.data.status === "completed")) return;
-    const turnId = ended.scope.kind === "turn" ? ended.scope.turnId : undefined;
-    const point = { seq: ended.seq, turnId };
-    if (turnId && turnId === tracked.turnId) return point;
-    let requestId = ended.type === "client/turn/rejected" ? ended.data.requestId : undefined;
-    if (turnId) {
+  // Find the event that ended a turn made only of Context's own input. Anything
+  // else, such as a private steer, makes what follows impossible to attribute.
+  private async failurePoint(
+    threadId: string, tracked: Tracking, signal: AbortSignal, known?: FailurePoint & { requestId: string },
+  ): Promise<FailurePoint | undefined> {
+    let point: FailurePoint;
+    const requestIds = new Set<string>();
+    if (known) {
+      point = { seq: known.seq, turnId: known.turnId };
+      requestIds.add(known.requestId);
+    } else {
+      const [ended] = await this.bb.sdk.threads.events.list({
+        threadId, types: ["turn/completed", "system/error", "provider/error", "client/turn/rejected"],
+        limit: "1", order: "desc", signal,
+      });
+      if (!ended || (ended.type === "turn/completed" && ended.data.status === "completed")) return;
+      point = { seq: ended.seq, turnId: ended.scope.kind === "turn" ? ended.scope.turnId : undefined };
+      if (ended.type === "client/turn/rejected") requestIds.add(ended.data.requestId);
+    }
+    if (point.turnId) {
       for await (const page of this.eventPages({
-        threadId, types: ["turn/input/accepted"], beforeSeq: String(ended.seq), signal,
+        threadId, types: ["turn/input/accepted"], beforeSeq: String(point.seq), signal,
       }, "desc")) {
-        // Later acceptances in the same turn are steers. The first one started it.
         for (const record of page) {
-          if (record.type === "turn/input/accepted" && record.scope.kind === "turn" && record.scope.turnId === turnId) {
-            requestId = record.data.clientRequestId ?? undefined;
-          }
+          if (record.type !== "turn/input/accepted" || record.scope.kind !== "turn" || record.scope.turnId !== point.turnId) continue;
+          if (!record.data.clientRequestId) return;
+          requestIds.add(record.data.clientRequestId);
         }
-        if (page.some(record => record.scope.kind === "turn" && record.scope.turnId !== turnId)) break;
+        if (page.some(record => record.scope.kind === "turn" && record.scope.turnId !== point.turnId)) break;
       }
     }
-    for await (const page of this.eventPages({
-      threadId, types: ["client/turn/requested"], beforeSeq: String(ended.seq), signal,
-    }, "desc")) {
-      const request = page.find(record => record.type === "client/turn/requested" && (!requestId || record.data.requestId === requestId));
-      if (request?.type !== "client/turn/requested") continue;
-      // A plugin start is the thread's only spawn request.
-      if (request.data.source === "spawn" && !request.data.retryOfRequestId) return point;
-      return await this.resolveAutomatedRequests(threadId, new Set([request.data.requestId]), undefined, signal) ? point : undefined;
+    if (!requestIds.size) {
+      // The turn failed before BB accepted any input. Its request is the latest one.
+      const [latest] = await this.bb.sdk.threads.events.list({
+        threadId, types: ["client/turn/requested"], beforeSeq: String(point.seq), limit: "1", order: "desc", signal,
+      });
+      if (latest?.type !== "client/turn/requested") return;
+      requestIds.add(latest.data.requestId);
     }
+    return await this.contextOwnsRequests(threadId, tracked.taskId, requestIds, signal) ? point : undefined;
+  }
+
+  private async contextOwnsRequests(threadId: string, taskId: string, requestIds: Set<string>, signal: AbortSignal): Promise<boolean> {
+    const scope = this.connection?.scope;
+    if (!scope) return false;
+    const approved = new Map(this.journal.approvedFollowUps(scope, threadId, Number.MAX_SAFE_INTEGER)
+      .map(({ id, followUpTextHash }) => [followUpReference(id, taskId), followUpTextHash]));
+    for await (const page of this.eventPages({ threadId, types: ["client/turn/requested"], signal }, "desc")) {
+      for (const record of page) {
+        if (record.type !== "client/turn/requested" || !requestIds.delete(record.data.requestId)) continue;
+        const { initiator, inputGroups, input, retryOfRequestId, source } = record.data;
+        // A retry repeats an earlier request, so that request decides.
+        if (retryOfRequestId) requestIds.add(retryOfRequestId);
+        else if (!isAutomatedContinuationInitiator(initiator) &&
+            !(source === "spawn" && this.journal.startedThread(scope, threadId)) &&
+            !(inputGroups ?? [input]).every(group => approvedFollowUpText(group, approved))) return false;
+      }
+      if (!requestIds.size) return true;
+    }
+    return false;
   }
 
   /**
@@ -2592,14 +2616,15 @@ export class Runner {
       } else if (event.type === "turn/started" && turnId) startedAt.set(turnId, event.createdAt);
       else if (event.type === "turn/completed" && turnId) {
         if (live === turnId) live = undefined;
-        if (event.data.status === "completed" && accepted.has(turnId)) completion = event;
+        // Only the last turn counts. If it failed too, the task is still failed.
+        if (accepted.has(turnId)) completion = event.data.status === "completed" ? event : undefined;
       }
       if (isPrivate) break;
     }
     const resume = async (turnId: string, observation: string, report: (row: Tracking) => Promise<boolean>) => {
       // Context already answered this update. Wait for the next one.
       if (this.journal.hasReport(scope, fingerprint(thread.id, tracked.taskId, observation)) ||
-          !this.journal.beginRecovery(scope, tracked, turnId, startedAt.get(turnId))) return;
+          !this.journal.beginRecovery(scope, tracked, turnId, startedAt.get(turnId), completion?.seq, isPrivate)) return;
       let reported = false;
       try {
         const row = this.journal.tracked(scope, thread.id, tracked.taskId);
@@ -2612,6 +2637,8 @@ export class Runner {
     const settled = thread.status === "idle" || thread.status === "error";
     if (live && !isPrivate && !settled) {
       const turnId = live;
+      // Leave an earlier result for ordinary tracking, which reports each one in order.
+      completion = undefined;
       const interactions = hasQuestion ? await this.bb.sdk.threads.interactions.list({ threadId: thread.id, signal }) : [];
       const question = interactions.find(row => row.status === "pending" && row.turnId === turnId);
       if (question) await resume(turnId, `interaction:${question.id}`, () => this.interaction(thread, question));
@@ -2630,6 +2657,7 @@ export class Runner {
   }
 
   private async reconcileFailures(scope: string, targets: ReadonlyMap<string, Target>, signal: AbortSignal) {
+    this.journal.dropUnreportedRecoveries(scope);
     const candidates: Tracking[] = [];
     for (const row of this.journal.failedRecoveryCandidates(scope)) {
       // Turning a project off withdraws the task for good. A host that is only offline does not.

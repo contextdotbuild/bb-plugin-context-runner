@@ -422,6 +422,11 @@ export class Journal {
     `).all(scope, threadId, lastClaimId) as { id: number; followUpTextHash: string }[];
   }
 
+  /** Only start commands record a title, even an empty one. */
+  startedThread(scope: string, threadId: string): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM claims WHERE scope = ? AND threadId = ? AND startTitle IS NOT NULL").get(scope, threadId));
+  }
+
   countThreads(scope: string): number {
     const row = this.db.prepare("SELECT count(DISTINCT threadId) AS count FROM tracking WHERE scope = ?").get(scope) as { count: number };
     return row.count;
@@ -462,35 +467,43 @@ export class Journal {
     `).all(scope, now - FAILED_RECOVERY_WINDOW_MS) as Tracking[]).filter(row => canRecoverFailure(row, now));
   }
 
-  closeRecovery(scope: string, threadId: string, taskId?: string) {
-    this.db.prepare(`UPDATE tracking SET failedAt = NULL
-      WHERE scope = ? AND threadId = ? AND (? IS NULL OR taskId = ?) AND status = 'failed'`)
-      .run(scope, threadId, taskId ?? null, taskId ?? null);
+  closeRecovery(scope: string, threadId: string) {
+    this.db.prepare("UPDATE tracking SET failedAt = NULL WHERE scope = ? AND threadId = ? AND status = 'failed'").run(scope, threadId);
   }
 
   // Resume as a turn that starts after the failure. The cursors keep the failed
-  // turn and everything before it out of later reports, and a failed follow-up's
-  // reference can no longer identify the turn that is running now.
-  beginRecovery(scope: string, row: Tracking, turnId: string, startedAt?: number) {
+  // turn, and any result older than the one reported now, out of later reports.
+  // A failed follow-up's reference cannot identify the new turn, so drop it.
+  // Keep a command reference when private BB work came next: the task then
+  // settles like a finished follow-up, and later turns and PRs stay in BB.
+  beginRecovery(scope: string, row: Tracking, turnId: string, startedAt?: number, completedSeq?: number, settles = false) {
     return Boolean(this.db.prepare(`
-      UPDATE tracking SET status = 'running', recovering = 1, followUpClaimId = NULL, turnId = ?, turnStartedAt = ?,
-        awaitingTurnStart = 0, waitingBackground = 0, idleSeq = max(idleSeq, failedSeq), reconcileSeq = max(reconcileSeq, failedSeq)
+      UPDATE tracking SET status = 'running', recovering = 1, turnId = ?, turnStartedAt = ?,
+        followUpClaimId = CASE WHEN ? THEN coalesce(followUpClaimId, (SELECT claimId FROM claim_keys
+          WHERE claim_keys.scope = tracking.scope AND key = 'outbox:' || coalesce(tracking.commandId, tracking.answerId))) END,
+        awaitingTurnStart = 0, waitingBackground = 0, idleSeq = max(idleSeq, failedSeq), reconcileSeq = max(reconcileSeq, failedSeq, ?)
       WHERE scope = ? AND threadId = ? AND taskId = ? AND turn = ? AND status = 'failed' AND failedAt IS NOT NULL
-    `).run(turnId, startedAt ?? null, scope, row.threadId, row.taskId, row.turn).changes);
+    `).run(turnId, startedAt ?? null, Number(settles), completedSeq ?? 0, scope, row.threadId, row.taskId, row.turn).changes);
   }
 
   // Context decides whether the recovery stands. A refused recovery leaves the
   // task failed, unless a later recovery report is still waiting for its answer.
   // A stop from Context stays a stop either way.
   settleRecovery(scope: string, threadId: string, taskId: string, accepted: boolean) {
+    if (!accepted) return this.dropUnreportedRecoveries(scope, threadId, taskId);
+    this.db.prepare("UPDATE tracking SET recovering = 0 WHERE scope = ? AND threadId = ? AND taskId = ?").run(scope, threadId, taskId);
+  }
+
+  // Also covers a runner that stopped between resuming a task and queueing its report.
+  dropUnreportedRecoveries(scope: string, threadId?: string, taskId?: string) {
     this.db.prepare(`
-      UPDATE tracking SET recovering = 0, status = CASE WHEN ? OR status = 'cancelled' THEN status ELSE 'failed' END
-      WHERE scope = ? AND threadId = ? AND taskId = ? AND recovering = 1 AND (? OR NOT EXISTS (
+      UPDATE tracking SET recovering = 0, status = CASE WHEN status = 'cancelled' THEN status ELSE 'failed' END
+      WHERE scope = ? AND recovering = 1 AND (? IS NULL OR threadId = ?) AND (? IS NULL OR taskId = ?) AND NOT EXISTS (
         SELECT 1 FROM reports WHERE reports.scope = tracking.scope AND payload IS NOT NULL
           AND json_extract(payload, '$.externalThreadId') = tracking.threadId AND json_extract(payload, '$.taskId') = tracking.taskId
           AND json_extract(payload, '$.recoveredFromFailed') = 1
-      ))
-    `).run(Number(accepted), scope, threadId, taskId, Number(accepted));
+      )
+    `).run(scope, threadId ?? null, threadId ?? null, taskId ?? null, taskId ?? null);
   }
 
   doneContinuationCandidates(scope: string): Tracking[] {
