@@ -460,14 +460,18 @@ export class Journal {
     return this.db.prepare(`
       SELECT tracking.*, claims.baseline AS followUpBaseline, claims.followUpTextHash FROM tracking
       LEFT JOIN claims ON claims.id = tracking.followUpClaimId
-      WHERE tracking.scope = ? AND commandSeq IS NULL AND (? IS NULL OR tracking.threadId = ?)
-    `).all(scope, threadId ?? null, threadId ?? null) as Tracking[];
+      WHERE tracking.scope = ? AND (? IS NULL OR tracking.threadId = ?) AND
+        (commandSeq IS NULL OR (tracking.threadId, tracking.taskId) IN (
+          SELECT json_extract(payload, '$.externalThreadId'), json_extract(payload, '$.taskId') FROM reports
+          WHERE scope = ? AND ownershipChecked = 0 AND payload IS NOT NULL AND key NOT LIKE 'ack:%'
+        ))
+    `).all(scope, threadId ?? null, threadId ?? null, scope) as Tracking[];
   }
 
   uncheckedReports(scope: string, row: Tracking) {
     const pending = this.db.prepare(`SELECT id, key, trackingTurn, trackingIdleSeq, payload FROM reports
       WHERE scope = ? AND ownershipChecked = 0 AND payload IS NOT NULL AND key NOT LIKE 'ack:%'
-        AND json_extract(payload, '$.externalThreadId') = ? AND json_extract(payload, '$.taskId') = ?`)
+        AND json_extract(payload, '$.externalThreadId') = ? AND json_extract(payload, '$.taskId') = ? ORDER BY id`)
       .all(scope, row.threadId, row.taskId) as {
         id: number; key: string; trackingTurn: number | null; trackingIdleSeq: number | null; payload: string;
       }[];
@@ -484,10 +488,14 @@ export class Journal {
 
   legacyExecution(scope: string, row: Tracking, outboxId: string) {
     const claim = this.db.prepare(`SELECT c.id FROM claim_keys k JOIN claims c ON c.id = k.claimId
-      WHERE k.scope = ? AND k.key = ? AND c.threadId = ? AND c.taskId = ? AND c.status = 'running'
+      WHERE k.scope = ? AND k.key = ? AND c.threadId = ? AND (c.taskId IS NULL OR c.taskId = ?) AND c.status = 'running'
         AND c.followUpTextHash IS NULL AND c.startTitle IS NULL`)
       .pluck().get(scope, `outbox:${outboxId}`, row.threadId, row.taskId) as number | undefined;
     return claim && this.receiptDetails(claim).turnId;
+  }
+
+  observationId(scope: string, key: string) {
+    return this.db.prepare("SELECT id FROM reports WHERE scope = ? AND key = ?").pluck().get(scope, key) as number | undefined;
   }
 
   // Commit the check and the outbox decision together. Keep deduplication

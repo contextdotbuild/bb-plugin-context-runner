@@ -8783,6 +8783,8 @@ test("a failure that names only the thread still checks every message in its tur
     const thread = { ...threads.get(id)!, status: "error" as const, updatedAt: 1796150000100, latestAttentionAt: 7 };
     threads.set(id, thread);
     await harness.behavior.emitThreadEvent("thread.failed", { thread, error: "Failed." });
+    assert.equal(observed.reports.at(-1)?.status, "failed");
+    if (mixed) assert.equal(observed.reports.at(-1)?.summary, undefined);
     const before = observed.attempts.length;
     acceptTurn(id, requestTurn(id, plain("Go on"), { initiator: "system" }), "recovery");
     finishTurn(id, "recovery", "The recovered result.");
@@ -10377,15 +10379,15 @@ test("mixed journal settles a still-running start without replaying its queued p
   const { host, id } = await acceptedStart(t);
   const { observed, cli, requestTurn, acceptTurn, finishTurn, records, threads, harness, reload } = host;
   acceptTurn(id, requestTurn(id, plain("PRIVATE_STEER")), "original");
-  const manual = records.pop()!;
+  const manual = records.at(-1)!;
   finishTurn(id, "original", "PRIVATE_REPLY");
+  records.splice(records.indexOf(manual), 1);
   const idle = { ...threads.get(id)!, status: "idle" as const };
   threads.set(id, idle);
   observed.reportHttpStatus = 503;
   await harness.behavior.emitThreadEvent("thread.idle", { thread: idle, lastAssistantText: "PRIVATE_REPLY" });
   assert.equal(observed.attempts.at(-1)?.summary, "PRIVATE_REPLY");
   records.splice(manual.seq - 1, 0, manual);
-  records.forEach((event, index) => { event.seq = index + 1; });
   asLegacyJournal(host);
   const before = observed.attempts.length;
   await reload();
@@ -10424,5 +10426,44 @@ test("mixed journal preserves an answered turn after another message takes over"
   await reload();
   await cli("sync-now");
   assert.deepEqual(observed.reports.filter(row => row.reportId === pending.reportId), [pending]);
+  assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE/);
+});
+
+test("mixed journal strips a private failure diagnostic and still settles the failed start", async t => {
+  const { host, id } = await acceptedStart(t);
+  const { observed, cli, requestTurn, acceptTurn, failTurn, records, threads, harness, reload } = host;
+  acceptTurn(id, requestTurn(id, plain("PRIVATE_STEER")), "original");
+  const manual = records.at(-1)!;
+  failTurn(id, "original");
+  records.splice(records.indexOf(manual), 1);
+  observed.reportHttpStatus = 503;
+  await harness.behavior.emitThreadEvent("thread.failed", { thread: { ...threads.get(id)!, status: "error" }, error: "Permission denied" });
+  assert.ok(observed.attempts.at(-1)?.summary);
+  records.splice(manual.seq - 1, 0, manual);
+  asLegacyJournal(host);
+  await reload();
+  await cli("sync-now");
+  assert.equal(observed.reports.at(-1)?.status, "failed");
+  assert.equal(observed.reports.at(-1)?.summary, undefined);
+});
+
+test("mixed journal validates queued linked PR revisions even after a prior upgrade", async t => {
+  const { host, id } = await acceptedStart(t);
+  const { observed, cli, requestTurn, acceptTurn, finishTurn, threads, harness, reload } = host;
+  const thread = { ...threads.get(id)!, status: "idle" as const, environmentId: "env_shared" };
+  threads.set(id, thread);
+  finishTurn(id, "original", "Ready for review.");
+  const url = "https://github.com/example/test/pull/123";
+  for (const state of ["open", "merged"]) {
+    harness.sdk.stub("plugins.callRpc", () => ({ env_shared: { outcome: "available", pullRequest: { url, state } } }));
+    observed.reportHttpStatus = 503;
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Ready for review." });
+  }
+  acceptTurn(id, requestTurn(id, plain("PRIVATE_WORK")), "manual");
+  finishTurn(id, "manual", "PRIVATE_REPLY");
+  host.storage.database().exec("UPDATE reports SET ownershipChecked = 0");
+  await reload();
+  await cli("sync-now");
+  assert.deepEqual(observed.reports.filter(row => row.prUrl === url).map(row => row.prState), ["open", "merged"]);
   assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE/);
 });
