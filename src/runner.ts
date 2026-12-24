@@ -1795,8 +1795,10 @@ export class Runner {
     seq: number | undefined,
     completed: boolean,
     tag: "bg-cleared" | "private-cleared",
+    // Persist a proven privacy boundary in the same transaction as
+    // settlement. If a host read fails, retry both together.
+    keepLaterTurnsInBb = tracked.failedSeq !== null,
   ) {
-    if (tracked.failedSeq !== null) this.keepLaterTurnsInBb(tracked);
     if (tracked.prUrl) {
       const linked = await this.linkedPullRequest(thread.environmentId);
       const prState = resolvePullRequestState({
@@ -1806,26 +1808,25 @@ export class Runner {
       const status: Report["status"] = terminalPr ? "done" : "pr_opened";
       const changed = tracked.prState !== prState || Boolean(tracked.prUnsent);
       const revision = changed ? `pr:${tracked.prRevision + 1}` : undefined;
-      await this.observe(
+      return this.observe(
         thread,
         { status, prUrl: changed ? tracked.prUrl : undefined, prState },
         `${status}:${seq ?? tracked.turn}:${tag}`,
         revision,
         tracked.taskId,
-        { waitingBackground: false },
+        { waitingBackground: false, keepLaterTurnsInBb },
       );
-      return;
     }
     const status = "idle";
     const legacyStatus: Report["status"] | undefined =
       completed || tracked.idleSeq > 0 ? "done" : undefined;
-    await this.observe(
+    return this.observe(
       thread,
       { status },
       `${status}:${seq ?? tracked.turn}:${tag}`,
       undefined,
       tracked.taskId,
-      { ...(completed ? { idleSeq: seq } : {}), waitingBackground: false },
+      { ...(completed ? { idleSeq: seq } : {}), waitingBackground: false, keepLaterTurnsInBb },
       legacyStatus,
     );
   }
@@ -2840,11 +2841,14 @@ export class Runner {
     const rejected = new Set(events.flatMap(event => event.type === "client/turn/rejected" ? [event.data.requestId] : []));
     const automated = new Map<string, boolean>();
     const accepted = new Set<string>();
-    const isAutomated = async (requestId: string | null | undefined) => {
+    const isAutomated = async (requestId: string | null | undefined, turnId?: string) => {
       if (!requestId) return false;
-      // If the failed request never became a turn, a retry of it has to run before anything else counts.
+      // A scoped retry permits automated input on its own turn. Every
+      // subsequent turn must independently retry the same original request.
+      const allowAutomation = tracked.failedRequestId === null ||
+        (tracked.recoveredFollowUp ? !!turnId && accepted.has(turnId) : accepted.size > 0);
       const known = automated.get(requestId) ??
-        (((tracked.failedRequestId === null || accepted.size > 0) && await this.resolveAutomatedRequests(thread.id, new Set([requestId]), undefined, signal)) ||
+        ((allowAutomation && await this.resolveAutomatedRequests(thread.id, new Set([requestId]), undefined, signal)) ||
           await this.isContextRetry(thread.id, tracked.taskId, requestId, signal, tracked.failedRequestId));
       automated.set(requestId, known);
       return known;
@@ -2860,7 +2864,7 @@ export class Runner {
       if (turnId && turnId === tracked.failedTurnId) continue;
       if (event.type === "client/turn/start") isPrivate = !isAutomatedContinuationInitiator(event.data.initiator);
       else if (event.type === "turn/input/accepted") {
-        isPrivate = !await isAutomated(event.data.clientRequestId);
+        isPrivate = !await isAutomated(event.data.clientRequestId, turnId);
         if (turnId && !isPrivate) {
           accepted.add(turnId);
           live = turnId;
@@ -2975,8 +2979,7 @@ export class Runner {
     if (!end) return false;
     const { seq, completion } = end;
     if (isPrivate) {
-      this.keepLaterTurnsInBb(tracked);
-      await this.clearWithoutPrivateText({ ...thread, environmentId: null }, tracked, seq, true, "private-cleared");
+      await this.clearWithoutPrivateText({ ...thread, environmentId: null }, tracked, seq, true, "private-cleared", true);
       return true;
     }
     if (!completion || completion.data.status === "failed") {
@@ -3238,9 +3241,8 @@ export class Runner {
       if (!current || current.followUpClaimId !== null) return;
       if (current.status === "running" || current.status === "waiting_for_input" || (!current.idleSeq && current.status === "idle")) {
         dto ??= await this.bb.sdk.threads.get({ threadId: thread.id, signal });
-        await this.clearWithoutPrivateText({ ...dto, environmentId: null }, current, privateSeq, true, "private-cleared");
-      }
-      this.keepLaterTurnsInBb(current);
+        if (!await this.clearWithoutPrivateText({ ...dto, environmentId: null }, current, privateSeq, true, "private-cleared", true)) return;
+      } else this.keepLaterTurnsInBb(current);
     }
     this.journal.advanceReconcileCursor(scope, thread.id, tracked.taskId, highestSeq, thread.updatedAt);
     this.pendingDoneThreads.delete(tracked.threadId);

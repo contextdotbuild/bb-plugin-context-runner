@@ -9813,3 +9813,51 @@ for (const delivery of ["sent", "queued"] as const) {
     assert.equal(observed.reports.at(-1)?.summary, "Recovered follow-up.");
   });
 }
+
+for (const scenario of ["failed attempts", "interrupted settlement"] as const) {
+  test(`a scheduled retry preserves the privacy boundary across ${scenario}`, async t => {
+    const host = await failedStart(t);
+    const { observed, harness, cli, id, lastRequest, startTurn, finishTurn, failTurn, emit, setThread, reload, fixtureState } = host;
+    const original = lastRequest();
+    const sendAt = Date.now() + 60_000;
+    harness.sdk.stub("threads.retry", () => ({
+      ok: true, delivery: "queued", turnRequestId: original, attempt: 2, queuedMessageId: "scheduled", sendAt, waitingOn: { kind: "time" },
+    }));
+    observed.commands = [operation("control", "scheduled", { externalThreadId: id, action: "retry", controlParams: { sendAt } })];
+    await cli("sync-now");
+    observed.commands = [];
+    if (scenario === "failed attempts") {
+      startTurn("private", "user");
+      finishTurn(id, "private", "PRIVATE_RESULT");
+    }
+    retryTurn(host, original, "scheduled");
+    await emit("thread.active", "active");
+    assert.equal(observed.reports.at(-1)?.status, "running");
+    if (scenario === "failed attempts") {
+      failTurn(id, "scheduled");
+      await harness.behavior.emitThreadEvent("thread.failed", { thread: setThread("error"), error: "Provider failed." });
+      assert.equal(observed.reports.at(-1)?.status, "failed");
+      retryTurn(host, original, "automatic");
+      failTurn(id, "automatic");
+    } else {
+      host.acceptTurn(id, host.requestTurn(id, plain("PRIVATE_STEER")), "scheduled");
+      finishTurn(id, "scheduled", "PRIVATE_RESULT");
+      fixtureState.unavailableProjects = true;
+      await emit("thread.idle", "idle", "PRIVATE_RESULT");
+      fixtureState.unavailableProjects = false;
+      assert.deepEqual(host.storage.database().prepare("SELECT status, followUpClaimId FROM tracking WHERE threadId = ?").get(id),
+        { status: "running", followUpClaimId: null });
+      await reload();
+      await cli("sync-now");
+      assert.equal(observed.reports.at(-1)?.status, "idle");
+    }
+    const count = observed.attempts.length;
+    startTurn("later", "agent");
+    finishTurn(id, "later", "PRIVATE_LATER");
+    setThread("idle");
+    await reload();
+    await cli("sync-now");
+    assert.equal(observed.attempts.length, count);
+    assert.doesNotMatch(JSON.stringify(observed.attempts), /PRIVATE_/);
+  });
+}

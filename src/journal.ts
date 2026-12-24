@@ -33,7 +33,7 @@ type Tracking = {
 };
 
 export type ObservationCursor = {
-  idleSeq?: number; prSeq?: number; waitingBackground?: boolean;
+  idleSeq?: number; prSeq?: number; waitingBackground?: boolean; keepLaterTurnsInBb?: boolean;
   retry?: { baseline: number; privateBefore: boolean };
 };
 
@@ -751,7 +751,8 @@ export class Journal {
       }
       // A follow-up covers one turn, also when that turn recovered it.
       const finished = this.tracked(scope, report.externalThreadId, report.taskId);
-      if (finished?.recoveredFollowUp && !finished.waitingBackground && ["idle", "pr_opened", "done"].includes(report.status)) {
+      if (cursor?.keepLaterTurnsInBb ||
+          (finished?.recoveredFollowUp && !finished.waitingBackground && ["idle", "pr_opened", "done"].includes(report.status))) {
         this.keepLaterTurnsInBb(scope, report.externalThreadId, report.taskId);
       }
       if (report.status === "failed") {
