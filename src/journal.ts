@@ -168,6 +168,9 @@ export class Journal {
           this.db.prepare(`ALTER TABLE tracking ADD COLUMN ${name} INTEGER NOT NULL DEFAULT 0`).run();
         }
       }
+      if (!(this.db.prepare("PRAGMA table_info(claims)").all() as { name: string }[]).some(col => col.name === "taskId")) {
+        this.db.prepare("ALTER TABLE claims ADD COLUMN taskId TEXT").run();
+      }
       // Failures recorded before these columns existed have no window, so they stay settled.
       if (!columns.has("failedAt")) this.db.prepare("ALTER TABLE tracking ADD COLUMN failedAt INTEGER").run();
       if (!columns.has("failedSeq")) this.db.prepare("ALTER TABLE tracking ADD COLUMN failedSeq INTEGER").run();
@@ -201,14 +204,14 @@ export class Journal {
     this.db.prepare("INSERT OR IGNORE INTO runner_receipts (claimId, forkId) VALUES (?, ?)").run(claimId, forkId);
   }
 
-  private saveReceipt(claimId: number, { archived, turnId, turnStartedAt, summary }: Report) {
-    const details = JSON.stringify({ archived, turnId, turnStartedAt, summary });
+  private saveReceipt(claimId: number, { archived, turnId, turnStartedAt, summary, recoveredFromFailed }: Report) {
+    const details = JSON.stringify({ archived, turnId, turnStartedAt, summary, recoveredFromFailed });
     if (details === "{}") return;
     this.db.prepare(`INSERT INTO runner_receipts (claimId, details) VALUES (?, ?)
       ON CONFLICT(claimId) DO UPDATE SET details = excluded.details`).run(claimId, details);
   }
 
-  receiptDetails(claimId: number): Pick<Report, "archived" | "turnId" | "turnStartedAt" | "summary"> {
+  receiptDetails(claimId: number): Pick<Report, "archived" | "turnId" | "turnStartedAt" | "summary" | "recoveredFromFailed"> {
     const json = this.db.prepare("SELECT details FROM runner_receipts WHERE claimId = ?").pluck().get(claimId) as string | null;
     return json ? JSON.parse(json) : {};
   }
@@ -319,8 +322,8 @@ export class Journal {
     } = {}) {
     const { taskId, outboxId, externalThreadId: threadId, status } = report;
     this.db.transaction(() => {
-      this.db.prepare("UPDATE claims SET threadId = ?, status = ?, followUpTextHash = ? WHERE id = ?")
-        .run(threadId, status, followUpTextHash, claim.id);
+      this.db.prepare("UPDATE claims SET threadId = ?, taskId = ?, status = ?, followUpTextHash = ? WHERE id = ?")
+        .run(threadId, taskId, status, followUpTextHash, claim.id);
       if (turn.queuedMessageId) {
         // A queued follow-up temporarily takes over tracking from the turn ahead of it.
         const prior = this.tracked(claim.scope, threadId, taskId);
@@ -339,7 +342,7 @@ export class Journal {
           turnId = excluded.turnId, turnStartedAt = excluded.turnStartedAt, awaitingTurnStart = excluded.awaitingTurnStart,
           legacyCommand = excluded.legacyCommand, reconcileSeq = 0, reconcileUpdatedAt = 0, idleSeq = 0, prSeq = 0, waitingBackground = 0, legacyDoneSent = 0,
           failedAt = NULL, failedSeq = NULL, failedTurnId = NULL, failedRequestId = NULL,
-          recovering = excluded.recovering, prUnsent = 0,
+          recovering = excluded.recovering,
           recoveredFollowUp = CASE WHEN excluded.followUpClaimId IS NULL THEN max(tracking.recoveredFollowUp, tracking.followUpClaimId IS NOT NULL) ELSE 0 END
       `).run(claim.scope, threadId, taskId, projectId, status, followUpTextHash === null ? null : claim.id,
         turn.nativeAnswer ? null : outboxId, turn.nativeAnswer ? outboxId : null, claim.scope, threadId, Number(legacyCommand), report.turnId ?? turn.precedingId ?? null, turn.startedAt ?? null, Number(!!turn.awaitingStart), Number(!!report.recoveredFromFailed));
@@ -427,8 +430,12 @@ export class Journal {
   }
 
   /** Only start commands record a title, even an empty one. */
-  startedThread(scope: string, threadId: string): boolean {
-    return Boolean(this.db.prepare("SELECT 1 FROM claims WHERE scope = ? AND threadId = ? AND startTitle IS NOT NULL").get(scope, threadId));
+  // Starts recorded before claims kept their task count only on a thread that has one task.
+  startedThread(scope: string, threadId: string, taskId: string): boolean {
+    return Boolean(this.db.prepare(`
+      SELECT 1 FROM claims WHERE scope = @scope AND threadId = @threadId AND startTitle IS NOT NULL AND (taskId = @taskId OR
+        (taskId IS NULL AND NOT EXISTS (SELECT 1 FROM tracking WHERE scope = @scope AND threadId = @threadId AND taskId <> @taskId)))
+    `).get({ scope, threadId, taskId }));
   }
 
   countThreads(scope: string): number {

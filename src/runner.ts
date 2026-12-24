@@ -2619,7 +2619,7 @@ export class Runner {
         // A retry repeats an earlier request, so that request decides.
         if (retryOfRequestId) requestIds.add(retryOfRequestId);
         else if (!(allowAutomated && isAutomatedContinuationInitiator(initiator)) &&
-            !(source === "spawn" && this.journal.startedThread(scope, threadId)) &&
+            !(source === "spawn" && this.journal.startedThread(scope, threadId, taskId)) &&
             !(inputGroups ?? [input]).every(group => approvedFollowUpText(group, approved))) return false;
       }
       if (!requestIds.size) return true;
@@ -2661,17 +2661,11 @@ export class Runner {
     let live: string | undefined;
     let completion: (ThreadEvents[number] & { type: "turn/completed" }) | undefined;
     let isPrivate = false;
-    let isUndecided = false;
+    // A message joins the conversation when BB accepts it, not when it is requested.
     for (const event of events) {
       const turnId = event.scope.kind === "turn" ? event.scope.turnId : undefined;
       if (turnId && turnId === tracked.failedTurnId) continue;
       if (event.type === "client/turn/start") isPrivate = !isAutomatedContinuationInitiator(event.data.initiator);
-      else if (event.type === "client/turn/requested") {
-        const { requestId } = event.data;
-        isPrivate = !rejected.has(requestId) && !await isAutomated(requestId);
-        // BB can still reject it. Report nothing and keep the window until BB accepts it.
-        isUndecided = isPrivate && !events.some(row => row.type === "turn/input/accepted" && row.data.clientRequestId === requestId);
-      }
       else if (event.type === "turn/input/accepted") {
         isPrivate = !await isAutomated(event.data.clientRequestId);
         if (turnId && !isPrivate) {
@@ -2686,7 +2680,12 @@ export class Runner {
       }
       if (isPrivate) break;
     }
-    if (isUndecided) return { undecided: true };
+    // BB can still accept or reject a waiting private message. Report nothing and keep the window until it does.
+    const answered = new Set(events.flatMap(event => event.type === "turn/input/accepted" ? [event.data.clientRequestId] : []));
+    for (const event of isPrivate ? [] : events) {
+      if (event.type === "client/turn/requested" && !rejected.has(event.data.requestId) &&
+          !answered.has(event.data.requestId) && !await isAutomated(event.data.requestId)) return { undecided: true };
+    }
     const resume = async (turnId: string, observation: string, report: (row: Tracking) => Promise<boolean>) => {
       // Context already answered this update. Wait for the next one.
       if (this.journal.hasReport(scope, fingerprint(thread.id, tracked.taskId, observation)) ||
