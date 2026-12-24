@@ -465,11 +465,14 @@ export class Journal {
   }
 
   uncheckedReports(scope: string, row: Tracking) {
-    const pending = this.db.prepare(`SELECT id, key, trackingTurn, trackingIdleSeq, payload FROM reports
-      WHERE scope = ? AND ownershipChecked = 0 AND payload IS NOT NULL AND key NOT LIKE 'ack:%'
+    const pending = this.db.prepare(`SELECT r.id, r.key, trackingTurn, trackingIdleSeq, payload, c.id AS claimId, c.followUpTextHash
+      FROM reports r LEFT JOIN claim_keys k ON k.scope = r.scope AND k.key = 'outbox:' || json_extract(payload, '$.outboxId')
+      LEFT JOIN claims c ON c.id = k.claimId AND c.threadId = ? AND (c.taskId IS NULL OR c.taskId = ?)
+      WHERE r.scope = ? AND ownershipChecked = 0 AND payload IS NOT NULL AND r.key NOT LIKE 'ack:%'
         AND json_extract(payload, '$.externalThreadId') = ? AND json_extract(payload, '$.taskId') = ?`)
-      .all(scope, row.threadId, row.taskId) as {
+      .all(row.threadId, row.taskId, scope, row.threadId, row.taskId) as {
         id: number; key: string; trackingTurn: number | null; trackingIdleSeq: number | null; payload: string;
+        claimId: number | null; followUpTextHash: string | null;
       }[];
     return pending.map(({ payload, ...entry }) => ({ ...entry, report: parseQueuedReport(payload) }));
   }

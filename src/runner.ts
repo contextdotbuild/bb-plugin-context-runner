@@ -2041,7 +2041,7 @@ export class Runner {
         const privateBefore = firstPrivate !== undefined && firstPrivate <= commandSeq;
         const privateSeq = privateBefore ? await this.privateInputSeq(row, signal, commandSeq) : firstPrivate;
         const decisions = firstPrivate === undefined || !pending.length ? pending :
-          await this.verifyMixedReports(row, pending, commandSeq, firstPrivate, privateSeq, followUp, signal);
+          await this.verifyMixedReports(scope, row, pending, commandSeq, firstPrivate, privateSeq, followUp, signal);
         const scoped = attached && (privateBefore || Boolean(!row.commandId && row.answerId));
         this.journal.validateOwnership(scope, row, commandSeq, privateSeq, scoped, decisions);
       } catch (error) {
@@ -2062,7 +2062,7 @@ export class Runner {
   // A report can inherit another turn's idle cursor (questions, PR refreshes
   // and addenda). Rebuild the actual observation keys for the shared interval.
   private async verifyMixedReports(
-    row: Tracking, pending: ReturnType<Journal["uncheckedReports"]>, commandSeq: number,
+    scope: string, row: Tracking, pending: ReturnType<Journal["uncheckedReports"]>, commandSeq: number,
     firstPrivate: number, privateSeq: number | undefined, followUp: ReturnType<typeof matchFollowUp>, signal: AbortSignal,
   ) {
     const { threadId, taskId } = row;
@@ -2071,6 +2071,24 @@ export class Runner {
     const sharedPrs = new Set<string>();
     const boundTurn = followUp?.turnId ?? row.turnId;
     const scoped = firstPrivate <= commandSeq;
+    // A later command replaces the tracking row, but each approved message
+    // retains its own claim and BB request. Only accept that exact pair.
+    const followUpKeys = new Set<string>();
+    if (pending.some(entry => entry.followUpTextHash)) {
+      const events = await this.followUpEvents(threadId, 0, signal);
+      for (const { claimId, followUpTextHash, key, report } of pending) {
+        if (!claimId || !followUpTextHash) continue;
+        const match = matchFollowUp(events, followUpReference(claimId, taskId), followUpTextHash);
+        if (!match) continue;
+        const observation = `follow-up:${claimId}:${match.request.data.requestId}`;
+        // The follow-up observer already removes mixed-turn text and
+        // diagnostics, including when the turn failed without a recovery ID.
+        if (!["", ":running", ":active"].some(suffix => key === keyFor(observation + suffix))) continue;
+        followUpKeys.add(key);
+        const pr = parsePrReference(report.fullReport ?? report.summary ?? "");
+        if (pr) sharedPrs.add(pr.prUrl);
+      }
+    }
     for await (const page of this.eventPages({
       threadId, types: ["turn/completed"], beforeSeq: privateSeq ? String(privateSeq) : undefined, signal,
     }, "asc")) {
@@ -2082,26 +2100,29 @@ export class Runner {
         const pr = parsePrReference(text ?? "");
         if (pr) sharedPrs.add(pr.prUrl);
         for (const status of ["idle", "done", "running"]) replies.add(keyFor(`${status}:${end.seq}:${fingerprint(text)}`));
-        if (bound && followUp?.acceptance) {
-          const observation = `follow-up:${row.followUpClaimId}:${followUp.request.data.requestId}`;
-          replies.add(keyFor(observation));
-          replies.add(keyFor(`${observation}:running`));
-        }
       }
     }
     return pending.map(({ id, key, report, trackingTurn, trackingIdleSeq: seq }) => {
       const current = trackingTurn === row.turn;
-      if (key === keyFor("thread-removed") ||
+      const metadataOnly = !report.summary && !report.fullReport && !report.question && !report.pendingInteraction && !report.turnId;
+      if ((report.archived && metadataOnly && !report.prUrl && !report.prState && ["idle", "pr_opened"].includes(report.status)) ||
+          key === keyFor("thread-removed") ||
           (report.status === "failed" && current && row.failedSeq !== null && (privateSeq === undefined || row.failedSeq < privateSeq)) ||
           (report.status === "idle" && seq && key === keyFor(`idle:${seq}:private-cleared`))) return { id, report };
       if (report.status === "waiting_for_input" && current && scoped && !privateSeq &&
           report.turnId && report.turnId === boundTurn && (!row.followUpClaimId || followUp?.acceptance)) return { id, report };
-      if (report.prUrl && sharedPrs.has(report.prUrl) && !report.summary && !report.fullReport) {
+      if (report.prUrl && metadataOnly) {
+        // A refresh can also refer to an environment-linked PR announced
+        // before private work. A pending first announcement is not proof.
+        const announced = report.prUrl === row.prUrl && row.prSeq > 0 && row.prSeq < firstPrivate &&
+          !pending.some(entry => entry.id < id && entry.report.prUrl === report.prUrl);
         for (let revision = 1; revision <= row.prRevision; revision++) {
-          if (key === keyFor(`pr:${revision}`)) return { id, report };
+          if (key !== keyFor(`pr:${revision}`)) continue;
+          if (sharedPrs.has(report.prUrl) || (announced && revision > 1 &&
+              this.journal.hasReport(scope, keyFor(`pr:${revision - 1}`)))) return { id, report };
         }
       }
-      if (!replies.has(key)) return { id };
+      if (!replies.has(key) && !followUpKeys.has(key)) return { id };
       // An ambient PR can belong to a different, private turn.
       return { id, report: report.prUrl && !sharedPrs.has(report.prUrl)
         ? { ...report, prUrl: undefined, prState: undefined, status: report.status === "running" ? "running" as const : "idle" as const }
