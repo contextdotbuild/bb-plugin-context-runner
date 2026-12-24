@@ -330,15 +330,15 @@ export class Journal {
             live?.turnStartedAt ?? null, live?.legacyCommand ?? null);
       }
       this.db.prepare(`
-        INSERT INTO tracking (scope, threadId, taskId, projectId, status, followUpClaimId, commandId, answerId, turn, legacyCommand, turnId, turnStartedAt, awaitingTurnStart)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, (SELECT coalesce(max(turn), 0) + 1 FROM tracking WHERE scope = ? AND threadId = ?), ?, ?, ?, ?)
+        INSERT INTO tracking (scope, threadId, taskId, projectId, status, followUpClaimId, commandId, answerId, turn, legacyCommand, turnId, turnStartedAt, awaitingTurnStart, recovering)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, (SELECT coalesce(max(turn), 0) + 1 FROM tracking WHERE scope = ? AND threadId = ?), ?, ?, ?, ?, ?)
         ON CONFLICT (scope, threadId, taskId) DO UPDATE SET status = excluded.status, projectId = excluded.projectId,
           followUpClaimId = excluded.followUpClaimId, commandId = excluded.commandId, answerId = excluded.answerId, turn = excluded.turn,
           turnId = excluded.turnId, turnStartedAt = excluded.turnStartedAt, awaitingTurnStart = excluded.awaitingTurnStart,
           legacyCommand = excluded.legacyCommand, reconcileSeq = 0, reconcileUpdatedAt = 0, idleSeq = 0, prSeq = 0, waitingBackground = 0, legacyDoneSent = 0,
-          failedAt = NULL, failedSeq = NULL, failedTurnId = NULL, recovering = 0
+          failedAt = NULL, failedSeq = NULL, failedTurnId = NULL, recovering = excluded.recovering
       `).run(claim.scope, threadId, taskId, projectId, status, followUpTextHash === null ? null : claim.id,
-        turn.nativeAnswer ? null : outboxId, turn.nativeAnswer ? outboxId : null, claim.scope, threadId, Number(legacyCommand), report.turnId ?? turn.precedingId ?? null, turn.startedAt ?? null, Number(!!turn.awaitingStart));
+        turn.nativeAnswer ? null : outboxId, turn.nativeAnswer ? outboxId : null, claim.scope, threadId, Number(legacyCommand), report.turnId ?? turn.precedingId ?? null, turn.startedAt ?? null, Number(!!turn.awaitingStart), Number(!!report.recoveredFromFailed));
       this.saveReceipt(claim.id, report);
       this.enqueue(claim.scope, `ack:${outboxId}`, report, projectId);
     })();
@@ -372,9 +372,9 @@ export class Journal {
       // v1 routes progress after an answer to its receipt. Keep that separate
       // from the execution ID, and never redirect the queued turn behind it.
       if (updateStatus) this.db.prepare(`
-        UPDATE tracking SET status = ?, answerId = CASE WHEN awaitingTurnStart THEN answerId ELSE ? END
+        UPDATE tracking SET status = ?, answerId = CASE WHEN awaitingTurnStart THEN answerId ELSE ? END, recovering = ?
         WHERE scope = ? AND threadId = ? AND taskId = ?
-      `).run(report.status, report.status === "running" ? report.outboxId : null, claim.scope, report.externalThreadId, report.taskId);
+      `).run(report.status, report.status === "running" ? report.outboxId : null, Number(!!report.recoveredFromFailed), claim.scope, report.externalThreadId, report.taskId);
       if (deleted) {
         const prior = report.status === "running" ? this.queuedFollowUp(deleted.claimId) : undefined;
         this.db.prepare(`UPDATE tracking SET status = ?, awaitingTurnStart = 0, waitingBackground = 0,

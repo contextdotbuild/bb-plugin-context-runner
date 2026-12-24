@@ -1353,6 +1353,8 @@ export class Runner {
       taskId: tracked.taskId, externalThreadId: thread.id, externalThreadUrl: threadUrl(base, thread.id),
       outboxId: tracked.answerId ?? tracked.commandId ?? undefined, ...progress,
       ...(tracked.recovering && progress.status !== "failed" ? { recoveredFromFailed: true } : {}),
+      // Context may have refused the earlier recovery report that first named this PR.
+      ...(tracked.recovering && progress.prState && !progress.prUrl && tracked.prUrl ? { prUrl: tracked.prUrl } : {}),
     }, Boolean(tracked.legacyCommand), extraKey, progress.status, cursor, effectiveLegacyStatus, failure);
     await this.flush(active, active.scope, targets, signal);
     return true;
@@ -1613,6 +1615,33 @@ export class Runner {
     return true;
   }
 
+  // BB retries a failed turn as a system request that points at the original
+  // one. Accept a retry of Context's own request on the turn already tracked.
+  private async turnInputAllowed(
+    threadId: string, turnId: string, requestIds: ReadonlySet<string>, beforeSeq: string | undefined, signal: AbortSignal,
+  ): Promise<boolean> {
+    if (await this.resolveAutomatedRequests(threadId, requestIds, beforeSeq, signal)) return true;
+    const scope = this.connection?.scope;
+    const tracked = scope ? this.journal.tracked(scope, threadId) : undefined;
+    if (!tracked || tracked.turnId !== turnId) return false;
+    for (const requestId of requestIds) {
+      if (!await this.resolveAutomatedRequests(threadId, new Set([requestId]), beforeSeq, signal) &&
+          !await this.isContextRetry(threadId, tracked.taskId, requestId, signal)) return false;
+    }
+    return true;
+  }
+
+  private async isContextRetry(threadId: string, taskId: string, requestId: string, signal: AbortSignal): Promise<boolean> {
+    for await (const page of this.eventPages({ threadId, types: ["client/turn/requested"], signal }, "desc")) {
+      const request = page.find(record => record.type === "client/turn/requested" && record.data.requestId === requestId);
+      if (request?.type !== "client/turn/requested") continue;
+      const { initiator, retryOfRequestId } = request.data;
+      return isAutomatedContinuationInitiator(initiator) && !!retryOfRequestId &&
+        await this.contextOwnsRequests(threadId, taskId, new Set([retryOfRequestId]), signal, false);
+    }
+    return false;
+  }
+
   private async automatedContinuation(
     threadId: string,
     completion: { seq: number; scope: { kind: string; turnId?: string } } | undefined,
@@ -1636,7 +1665,7 @@ export class Runner {
         if (accepted.some(record => record.type === "turn/input/accepted" && !record.data.clientRequestId)) return false;
         const requestIds = new Set(accepted.flatMap(record =>
           record.type === "turn/input/accepted" && record.data.clientRequestId ? [record.data.clientRequestId] : []));
-        return this.resolveAutomatedRequests(threadId, requestIds, beforeSeq, signal);
+        return this.turnInputAllowed(threadId, turnId, requestIds, beforeSeq, signal);
       }
     }
     const [latest] = await this.bb.sdk.threads.events.list({
@@ -1838,7 +1867,7 @@ export class Runner {
       if (accepted.some(record => record.type === "turn/input/accepted" && !record.data.clientRequestId)) return false;
       const requestIds = new Set(accepted.flatMap(record =>
         record.type === "turn/input/accepted" && record.data.clientRequestId ? [record.data.clientRequestId] : []));
-      return this.resolveAutomatedRequests(threadId, requestIds, undefined, signal);
+      return this.turnInputAllowed(threadId, turnId, requestIds, undefined, signal);
     }
     const [latest] = await this.bb.sdk.threads.events.list({
       threadId,
@@ -2529,6 +2558,14 @@ export class Runner {
       if (!ended || (ended.type === "turn/completed" && ended.data.status === "completed")) return;
       point = { seq: ended.seq, turnId: ended.scope.kind === "turn" ? ended.scope.turnId : undefined };
       if (ended.type === "client/turn/rejected") requestIds.add(ended.data.requestId);
+      else if (!point.turnId) {
+        // An error can name only the thread. It ended the latest turn, or a request that never became one.
+        const [latest] = await this.bb.sdk.threads.events.list({
+          threadId, types: ["client/turn/requested", "turn/started", "turn/input/accepted"],
+          beforeSeq: String(ended.seq), limit: "1", order: "desc", signal,
+        });
+        if (latest?.scope.kind === "turn") point.turnId = latest.scope.turnId;
+      }
     }
     if (point.turnId) {
       for await (const page of this.eventPages({
@@ -2553,7 +2590,7 @@ export class Runner {
     return await this.contextOwnsRequests(threadId, tracked.taskId, requestIds, signal) ? point : undefined;
   }
 
-  private async contextOwnsRequests(threadId: string, taskId: string, requestIds: Set<string>, signal: AbortSignal): Promise<boolean> {
+  private async contextOwnsRequests(threadId: string, taskId: string, requestIds: Set<string>, signal: AbortSignal, allowAutomated = true): Promise<boolean> {
     const scope = this.connection?.scope;
     if (!scope) return false;
     const approved = new Map(this.journal.approvedFollowUps(scope, threadId, Number.MAX_SAFE_INTEGER)
@@ -2564,7 +2601,7 @@ export class Runner {
         const { initiator, inputGroups, input, retryOfRequestId, source } = record.data;
         // A retry repeats an earlier request, so that request decides.
         if (retryOfRequestId) requestIds.add(retryOfRequestId);
-        else if (!isAutomatedContinuationInitiator(initiator) &&
+        else if (!(allowAutomated && isAutomatedContinuationInitiator(initiator)) &&
             !(source === "spawn" && this.journal.startedThread(scope, threadId)) &&
             !(inputGroups ?? [input]).every(group => approvedFollowUpText(group, approved))) return false;
       }
@@ -2587,13 +2624,17 @@ export class Runner {
     const events: ThreadEvents = [];
     for await (const page of this.eventPages({
       threadId: thread.id, afterSeq: String(tracked.failedSeq), signal,
-      types: ["client/turn/requested", "client/turn/start", "turn/started", "turn/input/accepted", "turn/completed"],
+      types: ["client/turn/requested", "client/turn/rejected", "client/turn/start", "turn/started", "turn/input/accepted", "turn/completed"],
     }, "asc")) events.push(...page);
+    // BB never ran a rejected request, so it says nothing about the thread.
+    const rejected = new Set(events.flatMap(event => event.type === "client/turn/rejected" ? [event.data.requestId] : []));
     const automated = new Map<string, boolean>();
     const isAutomated = async (requestId: string | null | undefined) => {
       if (!requestId) return false;
+      // If the failed request never became a turn, only a retry of it continues Context's work.
       const known = automated.get(requestId) ??
-        await this.resolveAutomatedRequests(thread.id, new Set([requestId]), undefined, signal);
+        ((tracked.failedTurnId !== null && await this.resolveAutomatedRequests(thread.id, new Set([requestId]), undefined, signal)) ||
+          await this.isContextRetry(thread.id, tracked.taskId, requestId, signal));
       automated.set(requestId, known);
       return known;
     };
@@ -2606,7 +2647,9 @@ export class Runner {
       const turnId = event.scope.kind === "turn" ? event.scope.turnId : undefined;
       if (turnId && turnId === tracked.failedTurnId) continue;
       if (event.type === "client/turn/start") isPrivate = !isAutomatedContinuationInitiator(event.data.initiator);
-      else if (event.type === "client/turn/requested") isPrivate = !await isAutomated(event.data.requestId);
+      else if (event.type === "client/turn/requested") {
+        isPrivate = !rejected.has(event.data.requestId) && !await isAutomated(event.data.requestId);
+      }
       else if (event.type === "turn/input/accepted") {
         isPrivate = !await isAutomated(event.data.clientRequestId);
         if (turnId && !isPrivate) {
@@ -2646,7 +2689,7 @@ export class Runner {
         await resume(turnId, `recovered:${turnId}`, () => this.observe(thread,
           { status: "running", turnId: reportedTurn(turnId), turnStartedAt: startedAt.get(turnId) }, `recovered:${turnId}`));
       }
-    } else if (completion?.scope.kind === "turn") {
+    } else if (completion?.scope.kind === "turn" && !live && (isPrivate || thread.status !== "error")) {
       const { seq, scope: { turnId } } = completion;
       const text = await this.turnAssistantText(thread.id, completion, signal);
       const stillRunning = !isPrivate && thread.status === "idle" && (thread.activeBackgroundAgentCount ?? 0) > 0;
