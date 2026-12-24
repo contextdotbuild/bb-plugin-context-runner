@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
-import { activeTurn, answerInteraction, currentTurn, waitingProgress } from "./interactions.ts";
+import { activeTurn, answerInteraction, currentTurn, privateQuestionNotice, waitingProgress } from "./interactions.ts";
 import { discover, fitCatalog, type Defaults } from "./catalog.ts";
 import { applyControl, planInput, retryAttemptKey, updateThread } from "./controls.ts";
 import { liveRead, redactPrivateLinks } from "./reads.ts";
@@ -2048,8 +2048,12 @@ export class Runner {
         signal.throwIfAborted();
         if ((error as { code?: string })?.code === "thread_not_found") {
           // Only the fixed missing-thread notification needs no BB history.
+          const missing = ["queued", "running", "waiting_for_input"].includes(row.status) || row.waitingBackground;
           this.journal.validateOwnership(scope, row, 0, 0, false,
-            pending.map(({ id, key, report }) => ({ id, report: key === removed ? report : undefined })));
+            pending.map(({ id, key, report }) => ({ id, report: key === removed ? report : undefined })),
+            missing ? { contractVersion: version, taskId: row.taskId, externalThreadId: row.threadId,
+              outboxId: row.answerId ?? row.commandId ?? undefined, reportId: removed, status: "failed",
+              summary: "The coding thread is no longer available in BB." } : undefined);
         } else if (threadId) {
           throw error;
         }
@@ -2149,7 +2153,7 @@ export class Runner {
       (await this.bb.sdk.threads.interactions.list({ threadId, signal })).filter(interaction =>
         interaction.status === "pending" && interaction.turnId && (!row.turnId || interaction.turnId === row.turnId) &&
         (interaction.expiresAt == null || interaction.expiresAt > Date.now())) : [];
-    const liveTurn = blocking.length ? await currentTurn(this.bb.sdk.threads, threadId, signal) : undefined;
+    const liveTurn = blocking.length ? (await activeTurn(this.bb.sdk.threads, threadId, signal)).turnId : undefined;
     const decisions = pending.map<{ id: number; report?: Report }>(({ id, key, report, trackingTurn, trackingIdleSeq: seq }) => {
       const current = trackingTurn === row.turn;
       const metadataOnly = !report.summary && !report.fullReport && !report.question && !report.pendingInteraction && !report.turnId;
@@ -2175,6 +2179,14 @@ export class Runner {
       if (current && report.status === "waiting_for_input" && liveTurn && report.turnId === liveTurn) {
         const question = blocking.find(interaction => interaction.turnId === liveTurn && key === keyFor(`interaction:${interaction.id}`));
         if (question) return { id, report: { ...report, ...waitingProgress(question, text => this.redact(text), true) } };
+      }
+      // A mixed follow-up can only have a BB-only notification. Keep
+      // its fixed wording and identifiers without trusting any queued text.
+      if (current && report.status === "waiting_for_input" && followUp?.acceptance && report.turnId && report.turnId === followUp.turnId &&
+          report.pendingInteraction && !report.pendingInteraction.answerableFromContext &&
+          key === keyFor(`interaction:${report.pendingInteraction.interactionId}`)) {
+        return { id, report: { contractVersion: version, taskId, externalThreadId: threadId,
+          outboxId: report.outboxId, reportId: key, ...privateQuestionNotice(report.pendingInteraction.interactionId, report.turnId) } };
       }
       if (report.status === "waiting_for_input" && current && scoped && !privateSeq &&
           report.turnId && report.turnId === boundTurn && (!row.followUpClaimId || followUp?.acceptance)) return { id, report };
@@ -3234,6 +3246,9 @@ export class Runner {
     if (!end) return false;
     const { seq, completion } = end;
     if (isPrivate) {
+      if (completion?.data.status === "failed" || (!completion && error)) {
+        return this.observe(thread, { status: "failed" }, `failed:${seq}`, undefined, tracked.taskId, { keepLaterTurnsInBb: true });
+      }
       await this.clearWithoutPrivateText({ ...thread, environmentId: null }, tracked, seq, true, "private-cleared", true);
       return true;
     }
@@ -3272,10 +3287,10 @@ export class Runner {
     this.journal.dropUnreportedRecoveries(scope);
     const candidates: Tracking[] = [];
     for (const row of this.journal.failedRecoveryCandidates(scope)) {
-      if (row.commandSeq === null) continue;
-      // Turning a project off withdraws the task for good. A host that is only offline does not.
+      // Turning a project off withdraws the task for good, even before
+      // the upgrade reads its history. A host that is only offline does not.
       if (row.projectId && this.connection?.disabledTargetIds?.includes(row.projectId)) this.journal.closeRecovery(scope, row.threadId);
-      else if (!row.projectId || targets.has(row.projectId)) candidates.push(row);
+      else if (row.commandSeq !== null && (!row.projectId || targets.has(row.projectId))) candidates.push(row);
     }
     for (let i = 0; i < candidates.length; i += 100) {
       signal.throwIfAborted();

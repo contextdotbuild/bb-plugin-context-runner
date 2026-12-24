@@ -10514,3 +10514,31 @@ for (const queued of [false, true]) {
     assert.doesNotMatch(JSON.stringify(updates), /PRIVATE/);
   });
 }
+
+test("legacy ownership closes disabled recoveries before the first history check", async t => {
+  const host = await failedStart(t);
+  const { observed, cli, reload, startTurn, finishTurn, setThread, id } = host;
+  host.storage.database().exec("UPDATE tracking SET commandSeq = NULL");
+  observed.disabledTargetIds = [project.id];
+  await reload();
+  await cli("sync-now");
+  observed.disabledTargetIds = [];
+  startTurn("later", "agent");
+  finishTurn(id, "later", "PRIVATE_LATER");
+  setThread("idle");
+  await cli("sync-now");
+  assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE/);
+});
+
+test("legacy ownership reports a missing running thread exactly once without a pending outbox", async t => {
+  const { host, id } = await acceptedStart(t);
+  const { observed, cli, reload, threads } = host;
+  asLegacyJournal(host);
+  const live = await reload();
+  threads.delete(id);
+  live.sdk.stub("threads.events.list", () => { throw Object.assign(new Error("Missing"), { code: "thread_not_found" }); });
+  await cli("sync-now");
+  await cli("sync-now");
+  assert.deepEqual(observed.reports.map(row => row.status), ["running", "failed"]);
+  assert.equal(host.storage.database().prepare("SELECT status FROM tracking").pluck().get(), "failed");
+});

@@ -507,7 +507,7 @@ export class Journal {
       const update = this.db.prepare("UPDATE reports SET ownershipChecked = 1, payload = ? WHERE id = ? AND scope = ?");
       for (const { id, report } of reports) update.run(report ? JSON.stringify(report) : null, id, scope);
       if (settlement?.reportId) this.enqueue(scope, settlement.reportId, settlement, row.projectId ?? undefined,
-        Boolean(row.legacyCommand), "done", row.turn, row.idleSeq);
+        Boolean(row.legacyCommand), settlement.status === "idle" ? "done" : null, row.turn, row.idleSeq);
       this.db.prepare(`UPDATE tracking SET commandSeq = ?, reconcileSeq = max(reconcileSeq, ?), recoveredFollowUp = max(recoveredFollowUp, ?)
         WHERE scope = ? AND threadId = ? AND taskId = ?`)
         .run(commandSeq, commandSeq, Number(scoped), scope, threadId, taskId);
@@ -520,9 +520,9 @@ export class Journal {
       if (privateSeq !== undefined && privateSeq <= Math.max(row.idleSeq, row.reconcileSeq, row.prSeq, row.failedSeq ?? 0)) {
         this.keepLaterTurnsInBb(scope, threadId, taskId);
         this.db.prepare(`UPDATE tracking SET prUrl = NULL, prState = NULL, failedAt = NULL, waitingBackground = 0,
-            status = CASE WHEN status IN ('running', 'waiting_for_input', 'pr_opened') THEN 'idle' ELSE status END,
+            status = CASE WHEN ? = 'failed' THEN 'failed' WHEN status IN ('running', 'waiting_for_input', 'pr_opened') THEN 'idle' ELSE status END,
             idleSeq = max(idleSeq, ?)
-          WHERE scope = ? AND threadId = ? AND taskId = ?`).run(privateSeq, scope, threadId, taskId);
+          WHERE scope = ? AND threadId = ? AND taskId = ?`).run(settlement?.status ?? null, privateSeq, scope, threadId, taskId);
       }
     })();
   }
