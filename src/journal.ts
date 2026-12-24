@@ -29,7 +29,7 @@ type Tracking = {
   followUpClaimId: number | null; followUpBaseline: number | null; followUpTextHash: string | null;
   reconcileSeq: number; reconcileUpdatedAt: number; idleSeq: number; prSeq: number; waitingBackground: 0 | 1; legacyDoneSent: 0 | 1; wireRevision: number;
   failedAt: number | null; failedSeq: number | null; failedTurnId: string | null; failedRequestId: string | null;
-  recovering: 0 | 1; recoveredFollowUp: 0 | 1;
+  recovering: 0 | 1; recoveredFollowUp: 0 | 1; prUnsent: 0 | 1;
 };
 
 type QueuedFollowUp = {
@@ -163,7 +163,7 @@ export class Journal {
       if (!columns.has("answerId")) this.db.prepare("ALTER TABLE tracking ADD COLUMN answerId TEXT").run();
       if (!columns.has("turnId")) this.db.prepare("ALTER TABLE tracking ADD COLUMN turnId TEXT").run();
       if (!columns.has("turnStartedAt")) this.db.prepare("ALTER TABLE tracking ADD COLUMN turnStartedAt INTEGER").run();
-      for (const name of ["reconcileSeq", "reconcileUpdatedAt", "idleSeq", "prSeq", "waitingBackground", "legacyDoneSent", "wireRevision", "awaitingTurnStart", "recovering", "recoveredFollowUp"]) {
+      for (const name of ["reconcileSeq", "reconcileUpdatedAt", "idleSeq", "prSeq", "waitingBackground", "legacyDoneSent", "wireRevision", "awaitingTurnStart", "recovering", "recoveredFollowUp", "prUnsent"]) {
         if (!columns.has(name)) {
           this.db.prepare(`ALTER TABLE tracking ADD COLUMN ${name} INTEGER NOT NULL DEFAULT 0`).run();
         }
@@ -339,7 +339,8 @@ export class Journal {
           turnId = excluded.turnId, turnStartedAt = excluded.turnStartedAt, awaitingTurnStart = excluded.awaitingTurnStart,
           legacyCommand = excluded.legacyCommand, reconcileSeq = 0, reconcileUpdatedAt = 0, idleSeq = 0, prSeq = 0, waitingBackground = 0, legacyDoneSent = 0,
           failedAt = NULL, failedSeq = NULL, failedTurnId = NULL, failedRequestId = NULL,
-          recovering = excluded.recovering, recoveredFollowUp = 0
+          recovering = excluded.recovering, prUnsent = 0,
+          recoveredFollowUp = CASE WHEN excluded.followUpClaimId IS NULL THEN max(tracking.recoveredFollowUp, tracking.followUpClaimId IS NOT NULL) ELSE 0 END
       `).run(claim.scope, threadId, taskId, projectId, status, followUpTextHash === null ? null : claim.id,
         turn.nativeAnswer ? null : outboxId, turn.nativeAnswer ? outboxId : null, claim.scope, threadId, Number(legacyCommand), report.turnId ?? turn.precedingId ?? null, turn.startedAt ?? null, Number(!!turn.awaitingStart), Number(!!report.recoveredFromFailed));
       this.saveReceipt(claim.id, report);
@@ -496,7 +497,7 @@ export class Journal {
   // Context never stored a PR that a refused report named, so name it again next time.
   settleRecovery(scope: string, threadId: string, taskId: string, accepted: boolean, namedPr = false) {
     if (!accepted) {
-      if (namedPr) this.db.prepare("UPDATE tracking SET prState = NULL WHERE scope = ? AND threadId = ? AND taskId = ?").run(scope, threadId, taskId);
+      if (namedPr) this.db.prepare("UPDATE tracking SET prUnsent = 1 WHERE scope = ? AND threadId = ? AND taskId = ?").run(scope, threadId, taskId);
       return this.dropUnreportedRecoveries(scope, threadId, taskId);
     }
     this.db.prepare("UPDATE tracking SET recovering = 0 WHERE scope = ? AND threadId = ? AND taskId = ?").run(scope, threadId, taskId);
@@ -707,7 +708,7 @@ export class Journal {
           .run(failure ? Date.now() : null, failure?.seq ?? null, failure?.turnId ?? null, failure?.requestId ?? null, scope, report.externalThreadId, report.taskId);
       }
       if (report.prUrl && report.prState) {
-        this.db.prepare("UPDATE tracking SET prUrl = ?, prState = ?, prRevision = prRevision + 1 WHERE scope = ? AND threadId = ? AND taskId = ?")
+        this.db.prepare("UPDATE tracking SET prUrl = ?, prState = ?, prRevision = prRevision + 1, prUnsent = 0 WHERE scope = ? AND threadId = ? AND taskId = ?")
           .run(report.prUrl, report.prState, scope, report.externalThreadId, report.taskId);
       }
     })();
