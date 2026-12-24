@@ -38,7 +38,7 @@ export type ObservationCursor = {
 };
 
 type QueuedFollowUp = {
-  queuedMessageId: string; retryKey: string | null; commandId: string | null; answerId: string | null; followUpClaimId: number | null;
+  queuedMessageId: string; retryKey: string | null; retryAfterSeq: number; commandId: string | null; answerId: string | null; followUpClaimId: number | null;
   turnStartedAt: number | null; legacyCommand: number | null;
 };
 
@@ -202,6 +202,9 @@ export class Journal {
     )`).run();
     if (!(this.db.prepare("PRAGMA table_info(runner_queued_followups)").all() as { name: string }[]).some(col => col.name === "retryKey")) {
       this.db.prepare("ALTER TABLE runner_queued_followups ADD COLUMN retryKey TEXT").run();
+    }
+    if (!(this.db.prepare("PRAGMA table_info(runner_queued_followups)").all() as { name: string }[]).some(col => col.name === "retryAfterSeq")) {
+      this.db.prepare("ALTER TABLE runner_queued_followups ADD COLUMN retryAfterSeq INTEGER NOT NULL DEFAULT 0").run();
     }
     const reportColumns = new Set((this.db.prepare("PRAGMA table_info(reports)").all() as { name: string }[]).map(col => col.name));
     if (reportColumns.has("legacyCommand")) {
@@ -371,8 +374,9 @@ export class Journal {
       WHERE claim_keys.scope = ? AND key = ? AND startTitle IS NOT NULL`).get(scope, `outbox:${commandId}`));
   }
 
-  rememberQueuedRetry(claimId: number, retryKey: string) {
-    this.db.prepare("UPDATE runner_queued_followups SET retryKey = ? WHERE claimId = ? AND retryKey IS NULL").run(retryKey, claimId);
+  rememberQueuedRetry(claimId: number, retryKey: string, afterSeq: number) {
+    this.db.prepare("UPDATE runner_queued_followups SET retryKey = ?, retryAfterSeq = ? WHERE claimId = ? AND retryKey IS NULL")
+      .run(retryKey, afterSeq, claimId);
   }
 
   queuedClaimId(scope: string, tracked: Tracking) {
