@@ -9707,7 +9707,7 @@ test("a failed private turn cannot hide a Context reply before the first idle", 
   assert.deepEqual([observed.reports.at(-1)?.status, observed.reports.at(-1)?.summary], ["idle", "Original result."]);
 });
 
-for (const scenario of ["private question", "private reply after failure", "legacy agent", "legacy pending"] as const) {
+for (const scenario of ["private question", "agent question", "private steer", "private reply after failure", "legacy agent", "legacy pending"] as const) {
   test(`a scheduled retry keeps its own outcome through ${scenario}`, async t => {
     const host = await failedStart(t);
     const { observed, cli, harness, lastRequest, id, startTurn, finishTurn, failTurn, setThread, reload } = host;
@@ -9738,48 +9738,78 @@ for (const scenario of ["private question", "private reply after failure", "lega
       host.storage.database().prepare("UPDATE tracking SET reconcileSeq = 0").run();
       if (scenario === "legacy pending") await cli("sync-now");
     }
+    if (scenario === "legacy agent") {
+      startTurn("private", "user");
+      finishTurn(id, "private", "PRIVATE_RESULT");
+    }
     retryTurn(host, original, "retry");
     if (scenario !== "legacy pending") Object.assign(host.records.at(-2)!.data, { retryAttempt: attempt });
-    if (scenario === "private reply after failure") {
+    if (scenario === "private steer") {
+      host.acceptTurn(id, host.requestTurn(id, plain("PRIVATE_STEER")), "retry");
+      finishTurn(id, "retry", "PRIVATE_RESULT");
+    } else if (scenario === "private reply after failure") {
       failTurn(id, "retry");
       startTurn("private", "user");
       finishTurn(id, "private", "PRIVATE_RESULT");
     } else finishTurn(id, "retry", "Scheduled result.");
-    if (scenario === "private question") startTurn("private", "user");
-    const thread = setThread(scenario === "private question" ? "active" : "idle");
+    const asks = scenario === "private question" || scenario === "agent question";
+    if (asks) startTurn("question", scenario === "private question" ? "user" : "agent");
+    const thread = setThread(asks ? "active" : "idle");
     const live = await reload();
-    if (scenario === "private question") {
+    if (asks) {
       live.sdk.stub("threads.list", ({ archived }: { archived?: boolean } = {}) => archived ? [] : [{ ...thread, hasPendingInteraction: true }]);
-      live.sdk.stub("threads.interactions.list", () => [{ ...question(id), turnId: "private" }]);
+      live.sdk.stub("threads.interactions.list", () => [{ ...question(id), turnId: "question" }]);
     }
     await cli("sync-now");
+    if (scenario === "agent question") {
+      assert.equal(observed.reports.at(-1)?.status, "waiting_for_input");
+      assert.match(JSON.stringify(observed.reports.at(-1)), /Which branch/);
+      return;
+    }
+    if (scenario === "private steer") {
+      const count = observed.attempts.length;
+      startTurn("later", "system");
+      finishTurn(id, "later", "PRIVATE_LATER");
+      setThread("idle");
+      await reload();
+      await cli("sync-now");
+      assert.equal(observed.attempts.length, count);
+      assert.doesNotMatch(JSON.stringify(observed.attempts), /PRIVATE_/);
+      return;
+    }
     assert.doesNotMatch(JSON.stringify(observed.attempts), /Which branch|PRIVATE_RESULT/);
     if (scenario === "private reply after failure") assert.equal(observed.reports.at(-1)?.status, "failed");
     else assert.equal(observed.reports.at(-1)?.summary, "Scheduled result.");
   });
 }
 
-test("a failed explicit follow-up retry can still recover through BB's own retry", async t => {
-  const host = await failedStart(t);
-  const { observed, cli, harness, lastRequest, id, failTurn, finishTurn, setThread, emit } = host;
-  observed.commands = [operation("message", "follow-up", { externalThreadId: id })];
-  await cli("sync-now");
-  const original = lastRequest();
-  failTurn(id, original);
-  await harness.behavior.emitThreadEvent("thread.failed", { thread: setThread("error"), error: "Failed." });
-  harness.sdk.stub("threads.retry", () => {
-    setThread("active");
-    retryTurn(host, original, "explicit");
-    return { ok: true, delivery: "sent", turnRequestId: original, attempt: 2, turnId: "explicit" };
+for (const delivery of ["sent", "queued"] as const) {
+  test(`a failed explicit follow-up retry can still recover through BB's own retry when ${delivery}`, async t => {
+    const host = await failedStart(t);
+    const { observed, cli, harness, lastRequest, id, failTurn, finishTurn, setThread, emit } = host;
+    observed.commands = [operation("message", "follow-up", { externalThreadId: id })];
+    await cli("sync-now");
+    const original = lastRequest();
+    failTurn(id, original);
+    await harness.behavior.emitThreadEvent("thread.failed", { thread: setThread("error"), error: "Failed." });
+    harness.sdk.stub("threads.retry", () => {
+      if (delivery === "queued") return {
+        ok: true, delivery, turnRequestId: original, attempt: 2, queuedMessageId: "scheduled", sendAt: null, waitingOn: { kind: "thread-busy" },
+      };
+      setThread("active");
+      retryTurn(host, original, "explicit");
+      return { ok: true, delivery: "sent", turnRequestId: original, attempt: 2, turnId: "explicit" };
+    });
+    observed.commands = [operation("control", "explicit", { externalThreadId: id, action: "retry" })];
+    await cli("sync-now");
+    observed.commands = [];
+    if (delivery === "queued") retryTurn(host, original, "explicit");
+    failTurn(id, "explicit");
+    await harness.behavior.emitThreadEvent("thread.failed", { thread: setThread("error"), error: "Failed again." });
+    assert.equal(observed.reports.at(-1)?.status, "failed");
+    retryTurn(host, original, "automatic");
+    finishTurn(id, "automatic", "Recovered follow-up.");
+    await emit("thread.idle", "idle", "Recovered follow-up.");
+    assert.equal(observed.reports.at(-1)?.summary, "Recovered follow-up.");
   });
-  observed.commands = [operation("control", "explicit", { externalThreadId: id, action: "retry" })];
-  await cli("sync-now");
-  observed.commands = [];
-  failTurn(id, "explicit");
-  await harness.behavior.emitThreadEvent("thread.failed", { thread: setThread("error"), error: "Failed again." });
-  assert.equal(observed.reports.at(-1)?.status, "failed");
-  retryTurn(host, original, "automatic");
-  finishTurn(id, "automatic", "Recovered follow-up.");
-  await emit("thread.idle", "idle", "Recovered follow-up.");
-  assert.equal(observed.reports.at(-1)?.summary, "Recovered follow-up.");
-});
+}
