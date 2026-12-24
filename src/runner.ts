@@ -2138,7 +2138,7 @@ export class Runner {
         }
       }
     }
-    const decisions = pending.map(({ id, key, report, trackingTurn, trackingIdleSeq: seq }) => {
+    const decisions = pending.map<{ id: number; report?: Report }>(({ id, key, report, trackingTurn, trackingIdleSeq: seq }) => {
       const current = trackingTurn === row.turn;
       const metadataOnly = !report.summary && !report.fullReport && !report.question && !report.pendingInteraction && !report.turnId;
       // Settling a shared task can be independent of any assistant reply.
