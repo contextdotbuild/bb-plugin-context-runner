@@ -257,6 +257,7 @@ export const reportInput = z.strictObject({
   (!input.turnId || !input.pendingInteraction.turnId || input.turnId === input.pendingInteraction.turnId)))
   .refine(input => Boolean(input.taskId || input.outboxId))
   .refine(input => Boolean(input.outboxId || input.reportId))
+  .refine(input => !input.recoveredFromFailed || Boolean(input.reportId), "Supply a new reportId for a task that carried on after it failed.")
   .refine(input => input.externalThreadId !== undefined ||
     ((input.status === "failed" || input.status === "done") && !!input.outboxId && !!input.summary &&
       input.turnId === undefined && input.turnStartedAt === undefined && input.archived === undefined && input.externalThreadUrl === undefined && input.prUrl === undefined && input.prState === undefined && input.question === undefined));

@@ -32,8 +32,13 @@ type Tracking = {
   recovering: 0 | 1; recoveredFollowUp: 0 | 1; prUnsent: 0 | 1;
 };
 
+export type ObservationCursor = {
+  idleSeq?: number; prSeq?: number; waitingBackground?: boolean; keepLaterTurnsInBb?: boolean;
+  retry?: { baseline: number; privateBefore: boolean };
+};
+
 type QueuedFollowUp = {
-  queuedMessageId: string; commandId: string | null; answerId: string | null; followUpClaimId: number | null;
+  queuedMessageId: string; retryKey: string | null; retryAfterSeq: number; commandId: string | null; answerId: string | null; followUpClaimId: number | null;
   turnStartedAt: number | null; legacyCommand: number | null;
 };
 
@@ -41,6 +46,13 @@ const noOptionsSignature = fingerprint(undefined, undefined, undefined, undefine
 
 // Pre-upgrade reports can still contain webhook URLs. Preserve opaque IDs on every retry.
 const reportTextFields = new Set(["summary", "fullReport", "question", "header", "prompt", "label", "description"]);
+
+// Each acknowledgement belongs to one outbox entry, even when a command is
+// redelivered under another ID. Hash the key to stay within the protocol limit.
+function withRecoveryId(key: string, report: Report): Report {
+  return report.recoveredFromFailed && !report.reportId && key.startsWith("ack:")
+    ? { ...report, reportId: fingerprint(key) } : report;
+}
 
 function parseQueuedReport(payload: string): Report {
   let fullReportChanged = false;
@@ -188,6 +200,12 @@ export class Journal {
       claimId INTEGER PRIMARY KEY REFERENCES claims(id), queuedMessageId TEXT NOT NULL,
       commandId TEXT, answerId TEXT, followUpClaimId INTEGER REFERENCES claims(id), turnStartedAt INTEGER, legacyCommand INTEGER
     )`).run();
+    if (!(this.db.prepare("PRAGMA table_info(runner_queued_followups)").all() as { name: string }[]).some(col => col.name === "retryKey")) {
+      this.db.prepare("ALTER TABLE runner_queued_followups ADD COLUMN retryKey TEXT").run();
+    }
+    if (!(this.db.prepare("PRAGMA table_info(runner_queued_followups)").all() as { name: string }[]).some(col => col.name === "retryAfterSeq")) {
+      this.db.prepare("ALTER TABLE runner_queued_followups ADD COLUMN retryAfterSeq INTEGER NOT NULL DEFAULT 0").run();
+    }
     const reportColumns = new Set((this.db.prepare("PRAGMA table_info(reports)").all() as { name: string }[]).map(col => col.name));
     if (reportColumns.has("legacyCommand")) {
       if (!reportColumns.has("legacyStatus")) this.db.prepare("ALTER TABLE reports ADD COLUMN legacyStatus TEXT").run();
@@ -318,7 +336,7 @@ export class Journal {
 
   complete(claim: Claim, projectId: string, report: ThreadReport & { taskId: string; outboxId: string },
     followUpTextHash: string | null, legacyCommand: boolean, turn: {
-      startedAt?: number; precedingId?: string; awaitingStart?: boolean; queuedMessageId?: string; nativeAnswer?: boolean;
+      startedAt?: number; precedingId?: string; awaitingStart?: boolean; queuedMessageId?: string; nativeAnswer?: boolean; executionBaseline?: number; retryKey?: string;
     } = {}) {
     const { taskId, outboxId, externalThreadId: threadId, status } = report;
     this.db.transaction(() => {
@@ -330,25 +348,35 @@ export class Journal {
         const live = prior && (prior.status === "running" || prior.status === "waiting_for_input") &&
           !prior.awaitingTurnStart && (!turn.precedingId || !prior.turnId || prior.turnId === turn.precedingId) ? prior : undefined;
         this.db.prepare(`INSERT INTO runner_queued_followups
-          (claimId, queuedMessageId, commandId, answerId, followUpClaimId, turnStartedAt, legacyCommand) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+          (claimId, queuedMessageId, commandId, answerId, followUpClaimId, turnStartedAt, legacyCommand, retryKey) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
           .run(claim.id, turn.queuedMessageId, live?.commandId ?? null, live?.answerId ?? null, live?.followUpClaimId ?? null,
-            live?.turnStartedAt ?? null, live?.legacyCommand ?? null);
+            live?.turnStartedAt ?? null, live?.legacyCommand ?? null, turn.retryKey ?? null);
       }
       this.db.prepare(`
-        INSERT INTO tracking (scope, threadId, taskId, projectId, status, followUpClaimId, commandId, answerId, turn, legacyCommand, turnId, turnStartedAt, awaitingTurnStart, recovering)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, (SELECT coalesce(max(turn), 0) + 1 FROM tracking WHERE scope = ? AND threadId = ?), ?, ?, ?, ?, ?)
+        INSERT INTO tracking (scope, threadId, taskId, projectId, status, followUpClaimId, commandId, answerId, turn, legacyCommand, turnId, turnStartedAt, awaitingTurnStart, recovering, reconcileSeq)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, (SELECT coalesce(max(turn), 0) + 1 FROM tracking WHERE scope = ? AND threadId = ?), ?, ?, ?, ?, ?, ?)
         ON CONFLICT (scope, threadId, taskId) DO UPDATE SET status = excluded.status, projectId = excluded.projectId,
           followUpClaimId = excluded.followUpClaimId, commandId = excluded.commandId, answerId = excluded.answerId, turn = excluded.turn,
           turnId = excluded.turnId, turnStartedAt = excluded.turnStartedAt, awaitingTurnStart = excluded.awaitingTurnStart,
-          legacyCommand = excluded.legacyCommand, reconcileSeq = 0, reconcileUpdatedAt = 0, idleSeq = 0, prSeq = 0, waitingBackground = 0, legacyDoneSent = 0,
+          legacyCommand = excluded.legacyCommand, reconcileSeq = excluded.reconcileSeq, reconcileUpdatedAt = 0, idleSeq = 0, prSeq = 0, waitingBackground = 0, legacyDoneSent = 0,
           failedAt = NULL, failedSeq = NULL, failedTurnId = NULL, failedRequestId = NULL,
           recovering = excluded.recovering,
           recoveredFollowUp = CASE WHEN excluded.followUpClaimId IS NULL THEN max(tracking.recoveredFollowUp, tracking.followUpClaimId IS NOT NULL) ELSE 0 END
       `).run(claim.scope, threadId, taskId, projectId, status, followUpTextHash === null ? null : claim.id,
-        turn.nativeAnswer ? null : outboxId, turn.nativeAnswer ? outboxId : null, claim.scope, threadId, Number(legacyCommand), report.turnId ?? turn.precedingId ?? null, turn.startedAt ?? null, Number(!!turn.awaitingStart), Number(!!report.recoveredFromFailed));
+        turn.nativeAnswer ? null : outboxId, turn.nativeAnswer ? outboxId : null, claim.scope, threadId, Number(legacyCommand), report.turnId ?? turn.precedingId ?? null, turn.startedAt ?? null, Number(!!turn.awaitingStart), Number(!!report.recoveredFromFailed), turn.executionBaseline ?? 0);
       this.saveReceipt(claim.id, report);
       this.enqueue(claim.scope, `ack:${outboxId}`, report, projectId);
     })();
+  }
+
+  isStartCommand(scope: string, commandId: string | null) {
+    return Boolean(commandId && this.db.prepare(`SELECT 1 FROM claims JOIN claim_keys ON claims.id = claim_keys.claimId
+      WHERE claim_keys.scope = ? AND key = ? AND startTitle IS NOT NULL`).get(scope, `outbox:${commandId}`));
+  }
+
+  rememberQueuedRetry(claimId: number, retryKey: string, afterSeq: number) {
+    this.db.prepare("UPDATE runner_queued_followups SET retryKey = ?, retryAfterSeq = ? WHERE claimId = ? AND retryKey IS NULL")
+      .run(retryKey, afterSeq, claimId);
   }
 
   queuedClaimId(scope: string, tracked: Tracking) {
@@ -629,7 +657,7 @@ export class Journal {
   ): boolean {
     return Boolean(this.db.prepare(
       "INSERT OR IGNORE INTO reports (scope, key, payload, projectId, legacyCommand, legacyStatus, trackingTurn, trackingIdleSeq) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-    ).run(scope, key, JSON.stringify(report), projectId ?? null, Number(legacyCommand), legacyStatus, trackingTurn, trackingIdleSeq).changes);
+    ).run(scope, key, JSON.stringify(withRecoveryId(key, report)), projectId ?? null, Number(legacyCommand), legacyStatus, trackingTurn, trackingIdleSeq).changes);
   }
 
   refuseLegacyReplay(scope: string, command: ClaimedCommand, baseline: number | null, report: Report) {
@@ -673,7 +701,7 @@ export class Journal {
     legacyCommand: boolean,
     extraKey?: string,
     wireStatus = report.status,
-    cursor?: { idleSeq?: number; prSeq?: number; waitingBackground?: boolean },
+    cursor?: ObservationCursor,
     legacyStatus: Report["status"] | null = null,
     failure?: { seq: number; turnId?: string; requestId?: string },
   ) {
@@ -696,7 +724,7 @@ export class Journal {
       if (extraKey) this.db.prepare("INSERT OR IGNORE INTO reports (scope, key) VALUES (?, ?)").run(scope, extraKey);
       this.db.prepare(`
         UPDATE tracking SET status = ?, turnId = coalesce(turnId, ?), turnStartedAt = coalesce(?, turnStartedAt),
-          awaitingTurnStart = CASE WHEN status = 'queued' AND ? = 'running' THEN 0 ELSE awaitingTurnStart END, idleSeq = max(idleSeq, ?), prSeq = max(prSeq, ?),
+          awaitingTurnStart = CASE WHEN status = 'queued' AND ? IN ('running', 'failed') THEN 0 ELSE awaitingTurnStart END, idleSeq = max(idleSeq, ?), prSeq = max(prSeq, ?),
           waitingBackground = coalesce(?, CASE WHEN ? IN ('queued', 'running', 'waiting_for_input') THEN waitingBackground ELSE 0 END),
           legacyDoneSent = CASE WHEN ? = 'running' OR (? = 'idle' AND ? > idleSeq) THEN 0 ELSE legacyDoneSent END
         WHERE scope = ? AND threadId = ? AND taskId = ?
@@ -716,9 +744,15 @@ export class Journal {
         report.externalThreadId,
         report.taskId,
       );
+      if (cursor?.retry) {
+        this.db.prepare(`UPDATE tracking SET turnId = ?, reconcileSeq = ?, recoveredFollowUp = max(recoveredFollowUp, ?)
+          WHERE scope = ? AND threadId = ? AND taskId = ?`)
+          .run(report.turnId, cursor.retry.baseline, Number(cursor.retry.privateBefore), scope, report.externalThreadId, report.taskId);
+      }
       // A follow-up covers one turn, also when that turn recovered it.
       const finished = this.tracked(scope, report.externalThreadId, report.taskId);
-      if (finished?.recoveredFollowUp && !finished.waitingBackground && ["idle", "pr_opened", "done"].includes(report.status)) {
+      if (cursor?.keepLaterTurnsInBb ||
+          (finished?.recoveredFollowUp && !finished.waitingBackground && ["idle", "pr_opened", "done"].includes(report.status))) {
         this.keepLaterTurnsInBb(scope, report.externalThreadId, report.taskId);
       }
       if (report.status === "failed") {
@@ -735,7 +769,7 @@ export class Journal {
 
   pending(scope: string, after: number) {
     const rows = this.db.prepare(`
-      SELECT id, projectId, legacyCommand, legacyStatus, trackingTurn, trackingIdleSeq, payload
+      SELECT id, key, projectId, legacyCommand, legacyStatus, trackingTurn, trackingIdleSeq, payload
       FROM reports WHERE scope = ? AND id > ? AND payload IS NOT NULL ORDER BY id LIMIT 100
     `).all(scope, after) as {
       id: number;
@@ -744,9 +778,13 @@ export class Journal {
       legacyStatus: Report["status"] | null;
       trackingTurn: number | null;
       trackingIdleSeq: number | null;
+      key: string;
       payload: string;
     }[];
-    return rows.map(({ payload, ...entry }) => ({ ...entry, report: parseQueuedReport(payload) }));
+    // Also repair acknowledgements queued before the report ID was required.
+    return rows.map(({ key, payload, ...entry }) => ({
+      ...entry, acknowledgement: key.startsWith("ack:"), report: withRecoveryId(key, parseQueuedReport(payload)),
+    }));
   }
 
   confirm(
