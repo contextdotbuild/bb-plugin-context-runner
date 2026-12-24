@@ -90,6 +90,16 @@ export function isObservingTaskStatus(status: Report["status"]): boolean {
   return status === "queued" || status === "running" || status === "idle" || status === "waiting_for_input" || status === "pr_opened";
 }
 
+export const FAILED_RECOVERY_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/** A failed task stays recoverable only while its failure is known, owned by Context and recent. */
+export function canRecoverFailure(
+  task: { status: Report["status"]; failedAt: number | null; failedSeq: number | null }, now = Date.now(),
+): boolean {
+  return task.status === "failed" && task.failedAt !== null && task.failedSeq !== null &&
+    now - task.failedAt < FAILED_RECOVERY_WINDOW_MS;
+}
+
 export function isAutomatedContinuationInitiator(initiator: string | undefined): boolean {
   return initiator === "agent" || initiator === "system";
 }

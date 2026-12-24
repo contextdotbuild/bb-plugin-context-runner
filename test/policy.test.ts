@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { appendReplyGuidance, bounded, boundFullReport, boundSummary, CLOSING_CHECK_GUIDANCE, CLOSING_CHECK_PROMPT, fingerprint, idleProgress, isAutomatedContinuationInitiator, isObservingTaskStatus, OPENING_REPLY_GUIDANCE, pollInterval, redactSecrets, openStatus, parsePrReference, projectTargets, repoAllowlist, resolvePullRequestState, threadUrl } from "../src/policy.ts";
+import { canRecoverFailure, FAILED_RECOVERY_WINDOW_MS, appendReplyGuidance, bounded, boundFullReport, boundSummary, CLOSING_CHECK_GUIDANCE, CLOSING_CHECK_PROMPT, fingerprint, idleProgress, isAutomatedContinuationInitiator, isObservingTaskStatus, OPENING_REPLY_GUIDANCE, pollInterval, redactSecrets, openStatus, parsePrReference, projectTargets, repoAllowlist, resolvePullRequestState, threadUrl } from "../src/policy.ts";
 import { FULL_REPORT_LIMIT, SUMMARY_LIMIT } from "../src/protocol.ts";
 
 test("observes running or idle tasks, pending input and opened pull requests", () => {
@@ -597,4 +597,18 @@ test("redacts webhook paths and signatures without hiding ordinary links or near
   const ordinary = "https://discord.com/developers/docs/resources/webhook https://hooks.slack.com/help " +
     "https://hooks.slack.com.example.org/services/a/b/c https://example.org/api/webhooks/123/public";
   assert.equal(redactSecrets(ordinary), ordinary);
+});
+
+test("a failed task is recoverable only inside its own window", () => {
+  const failed = { status: "failed" as const, failedAt: 1_000, failedSeq: 0 };
+  assert.equal(FAILED_RECOVERY_WINDOW_MS, 86_400_000);
+  assert.equal(canRecoverFailure(failed, 1_000), true);
+  assert.equal(canRecoverFailure(failed, 1_000 + FAILED_RECOVERY_WINDOW_MS - 1), true);
+  assert.equal(canRecoverFailure(failed, 1_000 + FAILED_RECOVERY_WINDOW_MS), false);
+  assert.equal(canRecoverFailure({ ...failed, failedAt: null }, 1_000), false);
+  assert.equal(canRecoverFailure({ ...failed, failedSeq: null }, 1_000), false);
+  for (const status of ["queued", "running", "idle", "waiting_for_input", "pr_opened", "done", "cancelled"] as const) {
+    assert.equal(canRecoverFailure({ ...failed, status }, 1_000), false, status);
+  }
+  assert.equal(canRecoverFailure({ ...failed, failedAt: Date.now() }), true);
 });
