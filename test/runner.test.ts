@@ -10158,3 +10158,85 @@ for (const outcome of ["PR", "failure", "removed"] as const) {
     assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE/);
   });
 }
+
+for (const reply of ["", "After dispatch."]) {
+  test(`a native answer excludes earlier text and ambient PRs with reply '${reply}'`, async t => {
+    const { observed, cli, harness, requestTurn, acceptTurn, records, finishTurn, threads } = await waveHost(t);
+    const id = "thr_existing";
+    const interaction = question(id);
+    acceptTurn(id, requestTurn(id, plain("Private request")), interaction.turnId);
+    finishTurn(id, interaction.turnId, "PRIVATE_BEFORE_ANSWER");
+    records.pop(); // The same turn pauses for a question instead of completing.
+    harness.sdk.stub("threads.interactions.list", () => [interaction]);
+    harness.sdk.stub("threads.interactions.resolve", () => ({ ...interaction, status: "resolved" }));
+    harness.sdk.stub("plugins.callRpc", () => ({ env_private: { outcome: "available",
+      pullRequest: { url: "https://github.com/example/test/pull/98", state: "open" } } }));
+    observed.commands = [{ ...fixture.v14.commands.commands[0], externalThreadId: id,
+      interactionResponse: { kind: "user_question", answers: [{ questionId: "branch", text: "release" }] } }];
+    await cli("sync-now");
+    observed.commands = [];
+    finishTurn(id, interaction.turnId, reply);
+    const thread = { ...threads.get(id)!, status: "idle" as const, environmentId: "env_private" };
+    threads.set(id, thread);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: reply || "PRIVATE_BEFORE_ANSWER" });
+    assert.equal(observed.reports.at(-1)?.status, "idle");
+    assert.equal(observed.reports.at(-1)?.summary, reply || undefined);
+    assert.doesNotMatch(JSON.stringify(observed.attempts), /PRIVATE_|pull\/98/);
+  });
+}
+
+for (const kind of ["PR refresh", "addendum", "settlement", "question"] as const) {
+  test(`mixed journal retains queued shared ${kind} through upgrade`, async t => {
+    const { host, id } = await acceptedStart(t);
+    const { observed, cli, harness, requestTurn, acceptTurn, finishTurn, threads, reload } = host;
+    const thread = { ...threads.get(id)!, status: "idle" as const, environmentId: "env_shared" };
+    threads.set(id, thread);
+    const idle = async (text: string) => harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: text });
+    const url = "https://github.com/example/test/pull/97";
+    if (kind === "settlement") {
+      acceptTurn(id, requestTurn(id, plain("PRIVATE_STEER"), { target: { kind: "steer", expectedTurnId: "original" } }), "original");
+      finishTurn(id, "original", "PRIVATE_TEXT");
+      observed.reportHttpStatus = 503;
+      await idle("PRIVATE_TEXT");
+      assert.equal(observed.attempts.at(-1)?.status, "idle");
+    } else {
+      const text = kind === "question" ? "Ready." : kind === "addendum" ? `Merged ${url}` : `Opened ${url}`;
+      finishTurn(id, "original", text);
+      await idle(text);
+      if (kind === "question") {
+        acceptTurn(id, requestTurn(id, plain("PRIVATE_WORK")), "manual");
+        finishTurn(id, "manual", "PRIVATE_TEXT");
+        harness.sdk.stub("threads.send", ({ input }: Parameters<Sdk["threads"]["send"]>[0]) => {
+          acceptTurn(id, requestTurn(id, input), "follow");
+          return { ok: true, delivery: "sent" };
+        });
+        observed.commands = [operation("message", "follow", { externalThreadId: id })];
+        await cli("sync-now");
+        observed.commands = [];
+        observed.reportHttpStatus = 503;
+        await harness.behavior.emitThreadEvent("interaction.pending", { thread, interaction: { ...question(id), turnId: "follow" } });
+        assert.equal(observed.attempts.at(-1)?.status, "waiting_for_input");
+      } else {
+        observed.reportHttpStatus = 503;
+        if (kind === "addendum") {
+          acceptTurn(id, requestTurn(id, plain("Check"), { initiator: "system" }), "check");
+          finishTurn(id, "check", "Shared verification.");
+          await idle("Shared verification.");
+          assert.equal(observed.attempts.at(-1)?.summary, "Shared verification.");
+        } else {
+          harness.sdk.stub("plugins.callRpc", () => ({ env_shared: { outcome: "available", pullRequest: { url, state: "merged" } } }));
+          await idle(text);
+          assert.equal(observed.attempts.at(-1)?.prState, "merged");
+        }
+        acceptTurn(id, requestTurn(id, plain("PRIVATE_WORK")), "manual");
+        finishTurn(id, "manual", "PRIVATE_TEXT");
+      }
+    }
+    const pending = observed.attempts.at(-1)!;
+    host.storage.database().exec("UPDATE tracking SET commandSeq = NULL; UPDATE reports SET ownershipChecked = 0");
+    await reload();
+    await cli("sync-now");
+    assert.deepEqual(observed.reports.filter(row => row.reportId === pending.reportId), [pending]);
+    assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE_/);
+  });
+}

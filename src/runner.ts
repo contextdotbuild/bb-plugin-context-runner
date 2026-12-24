@@ -1702,11 +1702,13 @@ export class Runner {
     threadId: string,
     completion: { seq: number; scope: { kind: string; turnId?: string } } | undefined,
     signal: AbortSignal,
+    afterSeq?: number,
   ): Promise<string | null> {
     if (!completion || completion.scope.kind !== "turn" || !completion.scope.turnId) return null;
     const { turnId } = completion.scope;
     for await (const items of this.eventPages({
-      threadId, types: ["item/completed", "system/manager/user_message"], beforeSeq: String(completion.seq), signal,
+      threadId, types: ["item/completed", "system/manager/user_message"], beforeSeq: String(completion.seq),
+      afterSeq: afterSeq ? String(afterSeq) : undefined, signal,
     }, "desc")) {
       const item = items.find(record =>
         (record.type === "item/completed" && record.scope.kind === "turn" && record.scope.turnId === turnId &&
@@ -1732,9 +1734,6 @@ export class Runner {
       return this.automatedContinuation(threadId, completion, signal);
     }
     const turnId = completion.scope.kind === "turn" ? completion.scope.turnId : undefined;
-    // A native answer explicitly shares the remainder of the bound turn.
-    // idle() already checked all accepted input after the answer dispatch.
-    if (!tracked.commandId && tracked.answerId && tracked.commandSeq && turnId === tracked.turnId) return true;
     if (turnId) {
       for await (const page of this.eventPages({
         threadId, types: ["turn/input/accepted"], beforeSeq: String(completion.seq), signal,
@@ -2029,46 +2028,22 @@ export class Runner {
       const pending = this.journal.uncheckedReports(scope, row);
       const removed = fingerprint(row.threadId, row.taskId, "thread-removed");
       try {
-        const attached = row.followUpClaimId === null && !this.journal.isStartCommand(scope, row.commandId);
+        const attached = !row.followUpTextHash && !this.journal.isStartCommand(scope, row.commandId);
+        const followUp = row.followUpClaimId && row.followUpTextHash
+          ? matchFollowUp(await this.followUpEvents(row.threadId, row.followUpBaseline ?? 0, signal),
+              followUpReference(row.followUpClaimId, row.taskId), row.followUpTextHash) : undefined;
         // An answer/retry cursor before its first completion is the dispatch
         // point. A native question can already contain accepted BB input.
         const dispatch = attached && !row.failedSeq && (!row.idleSeq || row.reconcileSeq < row.idleSeq) && row.reconcileSeq;
         const baseline = dispatch || (attached && row.turnId ? await this.turnBaseline(row.threadId, row.turnId, signal) : undefined);
-        const commandSeq = baseline ?? row.followUpBaseline ?? 0;
+        const commandSeq = baseline ?? followUp?.request.seq ?? row.followUpBaseline ?? 0;
         const firstPrivate = await this.privateInputSeq(row, signal, 0);
         const privateBefore = firstPrivate !== undefined && firstPrivate <= commandSeq;
         const privateSeq = privateBefore ? await this.privateInputSeq(row, signal, commandSeq) : firstPrivate;
-        const decisions: { id: number; report?: Report }[] = [];
-        for (const entry of pending) {
-          const { id, key, report, trackingIdleSeq: seq, trackingTurn } = entry;
-          // A clean history clears older commands too. On mixed threads an
-          // idle cursor alone proves nothing: questions and addenda can
-          // inherit the cursor of an earlier, unrelated completion.
-          if (firstPrivate === undefined || key === removed ||
-              (report.status === "failed" && trackingTurn === row.turn && row.failedSeq !== null &&
-                (privateSeq === undefined || row.failedSeq < privateSeq))) {
-            decisions.push({ id, report });
-            continue;
-          }
-          const decision: { id: number; report?: Report } = { id };
-          decisions.push(decision);
-          if (!seq || !["idle", "done", "pr_opened", "running"].includes(report.status) ||
-              (privateSeq !== undefined && seq >= privateSeq)) continue;
-          const [end] = await this.bb.sdk.threads.events.list({ threadId: row.threadId, types: ["turn/completed"],
-            afterSeq: String(seq - 1), limit: "1", order: "asc", signal });
-          if (end?.seq !== seq || end.scope.kind !== "turn") continue;
-          if (seq >= firstPrivate && (trackingTurn !== row.turn || seq <= commandSeq || end.scope.turnId !== row.turnId)) continue;
-          const text = await this.turnAssistantText(row.threadId, end, signal);
-          const matches = ["idle", "done", "running"].some(status =>
-            key === fingerprint(row.threadId, row.taskId, `${status}:${seq}:${fingerprint(text)}`));
-          const bound = trackingTurn === row.turn && row.turnId === end.scope.turnId;
-          if (!matches && !(bound && (row.followUpClaimId || (!row.commandId && row.answerId)))) continue;
-          // Only the shared reply can introduce a PR on a mixed thread.
-          decision.report = report.prUrl && parsePrReference(text ?? "")?.prUrl !== report.prUrl
-            ? { ...report, prUrl: undefined, prState: undefined, status: report.status === "running" ? "running" : "idle" }
-            : report;
-        }
-        this.journal.validateOwnership(scope, row, commandSeq, privateSeq, attached && privateBefore, decisions);
+        const decisions = firstPrivate === undefined || !pending.length ? pending :
+          await this.verifyMixedReports(row, pending, commandSeq, firstPrivate, privateSeq, followUp, signal);
+        const scoped = attached && (privateBefore || Boolean(!row.commandId && row.answerId));
+        this.journal.validateOwnership(scope, row, commandSeq, privateSeq, scoped, decisions);
       } catch (error) {
         signal.throwIfAborted();
         if ((error as { code?: string })?.code === "thread_not_found") {
@@ -2082,6 +2057,56 @@ export class Runner {
         // Other threads still receive their leased commands and receipts.
       }
     }
+  }
+
+  // A report can inherit another turn's idle cursor (questions, PR refreshes
+  // and addenda). Rebuild the actual observation keys for the shared interval.
+  private async verifyMixedReports(
+    row: Tracking, pending: ReturnType<Journal["uncheckedReports"]>, commandSeq: number,
+    firstPrivate: number, privateSeq: number | undefined, followUp: ReturnType<typeof matchFollowUp>, signal: AbortSignal,
+  ) {
+    const { threadId, taskId } = row;
+    const keyFor = (observation: string) => fingerprint(threadId, taskId, observation);
+    const replies = new Set<string>();
+    const sharedPrs = new Set<string>();
+    const boundTurn = followUp?.turnId ?? row.turnId;
+    const scoped = firstPrivate <= commandSeq;
+    for await (const page of this.eventPages({
+      threadId, types: ["turn/completed"], beforeSeq: privateSeq ? String(privateSeq) : undefined, signal,
+    }, "asc")) {
+      for (const end of page) {
+        if (end.type !== "turn/completed" || end.data.status !== "completed" || end.scope.kind !== "turn") continue;
+        const bound = end.seq > commandSeq && end.scope.turnId === boundTurn;
+        if (end.seq >= firstPrivate && !bound) continue;
+        const text = await this.turnAssistantText(threadId, end, signal, bound ? commandSeq : undefined);
+        const pr = parsePrReference(text ?? "");
+        if (pr) sharedPrs.add(pr.prUrl);
+        for (const status of ["idle", "done", "running"]) replies.add(keyFor(`${status}:${end.seq}:${fingerprint(text)}`));
+        if (bound && followUp?.acceptance) {
+          const observation = `follow-up:${row.followUpClaimId}:${followUp.request.data.requestId}`;
+          replies.add(keyFor(observation));
+          replies.add(keyFor(`${observation}:running`));
+        }
+      }
+    }
+    return pending.map(({ id, key, report, trackingTurn, trackingIdleSeq: seq }) => {
+      const current = trackingTurn === row.turn;
+      if (key === keyFor("thread-removed") ||
+          (report.status === "failed" && current && row.failedSeq !== null && (privateSeq === undefined || row.failedSeq < privateSeq)) ||
+          (report.status === "idle" && seq && key === keyFor(`idle:${seq}:private-cleared`))) return { id, report };
+      if (report.status === "waiting_for_input" && current && scoped && !privateSeq &&
+          report.turnId && report.turnId === boundTurn && (!row.followUpClaimId || followUp?.acceptance)) return { id, report };
+      if (report.prUrl && sharedPrs.has(report.prUrl) && !report.summary && !report.fullReport) {
+        for (let revision = 1; revision <= row.prRevision; revision++) {
+          if (key === keyFor(`pr:${revision}`)) return { id, report };
+        }
+      }
+      if (!replies.has(key)) return { id };
+      // An ambient PR can belong to a different, private turn.
+      return { id, report: report.prUrl && !sharedPrs.has(report.prUrl)
+        ? { ...report, prUrl: undefined, prState: undefined, status: report.status === "running" ? "running" as const : "idle" as const }
+        : report };
+    });
   }
 
   // Check the whole interval since the last shared turn. A system or agent
@@ -3102,7 +3127,7 @@ export class Runner {
     }
     const stillRunning = (thread.activeBackgroundAgentCount ?? 0) > 0;
     if (isWaiting && stillRunning) return true;
-    const text = await this.turnAssistantText(thread.id, completion, signal);
+    const text = await this.turnAssistantText(thread.id, completion, signal, tracked.commandSeq ?? undefined);
     return this.reportIdle(thread, tracked, text, `${stillRunning ? "running" : "idle"}:${seq}:${fingerprint(text)}`,
       !stillRunning, seq, stillRunning, this.connection?.liveReads ? turnId : undefined);
   }

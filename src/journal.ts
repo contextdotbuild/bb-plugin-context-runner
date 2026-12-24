@@ -370,7 +370,7 @@ export class Journal {
       `).run(claim.scope, threadId, taskId, projectId, status, followUpTextHash === null ? null : claim.id,
         turn.nativeAnswer ? null : outboxId, turn.nativeAnswer ? outboxId : null, claim.scope, threadId, Number(legacyCommand),
         report.turnId ?? turn.precedingId ?? null, turn.startedAt ?? null, Number(!!turn.awaitingStart), Number(!!report.recoveredFromFailed),
-        turn.executionBaseline ?? 0, turn.executionBaseline ?? claim.baseline ?? 0, Number(!!turn.privateBeforeRetry));
+        turn.executionBaseline ?? 0, turn.executionBaseline ?? claim.baseline ?? 0, Number(!!turn.privateBeforeRetry || !!turn.nativeAnswer));
       this.saveReceipt(claim.id, report);
       this.enqueue(claim.scope, `ack:${outboxId}`, report, projectId);
     })();
@@ -477,15 +477,15 @@ export class Journal {
   // Commit the check and the outbox decision together. Keep deduplication
   // keys even for discarded reports, so a reload cannot replay them.
   validateOwnership(scope: string, row: Tracking, commandSeq: number, privateSeq: number | undefined,
-    privateBeforeRetry: boolean, reports: { id: number; report?: Report }[]) {
+    scoped: boolean, reports: { id: number; report?: Report }[]) {
     const { threadId, taskId } = row;
     this.db.transaction(() => {
       const update = this.db.prepare("UPDATE reports SET ownershipChecked = 1, payload = ? WHERE id = ? AND scope = ?");
       for (const { id, report } of reports) update.run(report ? JSON.stringify(report) : null, id, scope);
       this.db.prepare(`UPDATE tracking SET commandSeq = ?, reconcileSeq = max(reconcileSeq, ?), recoveredFollowUp = max(recoveredFollowUp, ?)
         WHERE scope = ? AND threadId = ? AND taskId = ?`)
-        .run(commandSeq, commandSeq, Number(privateBeforeRetry), scope, threadId, taskId);
-      if (privateBeforeRetry && !row.waitingBackground && (row.status === "idle" || row.status === "done" || row.status === "pr_opened")) {
+        .run(commandSeq, commandSeq, Number(scoped), scope, threadId, taskId);
+      if (scoped && !row.waitingBackground && (row.status === "idle" || row.status === "done" || row.status === "pr_opened")) {
         this.keepLaterTurnsInBb(scope, threadId, taskId);
       }
       // If the old cursor crossed private input, neither its PR nor its
