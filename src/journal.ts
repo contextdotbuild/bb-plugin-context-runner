@@ -325,7 +325,7 @@ export class Journal {
 
   complete(claim: Claim, projectId: string, report: ThreadReport & { taskId: string; outboxId: string },
     followUpTextHash: string | null, legacyCommand: boolean, turn: {
-      startedAt?: number; precedingId?: string; awaitingStart?: boolean; queuedMessageId?: string; nativeAnswer?: boolean; retryBaseline?: number;
+      startedAt?: number; precedingId?: string; awaitingStart?: boolean; queuedMessageId?: string; nativeAnswer?: boolean; executionBaseline?: number;
     } = {}) {
     const { taskId, outboxId, externalThreadId: threadId, status } = report;
     this.db.transaction(() => {
@@ -352,7 +352,7 @@ export class Journal {
           recovering = excluded.recovering,
           recoveredFollowUp = CASE WHEN excluded.followUpClaimId IS NULL THEN max(tracking.recoveredFollowUp, tracking.followUpClaimId IS NOT NULL) ELSE 0 END
       `).run(claim.scope, threadId, taskId, projectId, status, followUpTextHash === null ? null : claim.id,
-        turn.nativeAnswer ? null : outboxId, turn.nativeAnswer ? outboxId : null, claim.scope, threadId, Number(legacyCommand), report.turnId ?? turn.precedingId ?? null, turn.startedAt ?? null, Number(!!turn.awaitingStart), Number(!!report.recoveredFromFailed), turn.retryBaseline ?? 0);
+        turn.nativeAnswer ? null : outboxId, turn.nativeAnswer ? outboxId : null, claim.scope, threadId, Number(legacyCommand), report.turnId ?? turn.precedingId ?? null, turn.startedAt ?? null, Number(!!turn.awaitingStart), Number(!!report.recoveredFromFailed), turn.executionBaseline ?? 0);
       this.saveReceipt(claim.id, report);
       this.enqueue(claim.scope, `ack:${outboxId}`, report, projectId);
     })();

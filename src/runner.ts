@@ -1005,7 +1005,7 @@ export class Runner {
     let queuedMessageId: string | undefined;
     let deleted: Awaited<ReturnType<Runner["pendingDeletion"]>>;
     let awaitingStart = false;
-    let retryBaseline: number | undefined;
+    let executionBaseline: number | undefined;
     let dispatchedAt: number | undefined;
     if (!completed) {
       try {
@@ -1034,17 +1034,17 @@ export class Runner {
           }
         } else if (existing) {
           externalThreadId = existing.id;
+          // Native answers and retries attach to an existing thread. Never
+          // replay its earlier history as a result of this command.
+          if (nativeAnswer || (command.kind === "control" && command.action === "retry")) {
+            const [last] = await this.bb.sdk.threads.events.list({ threadId: existing.id, order: "desc", limit: "1", signal });
+            executionBaseline = last?.seq;
+          }
           if (command.kind === "control") {
             if (command.action === "queue_delete" && tracked?.taskId === command.taskId && tracked.awaitingTurnStart) {
               const claimId = this.journal.queuedClaimId(scope, tracked);
               if (claimId !== undefined) deleted = await this.pendingDeletion(existing, tracked, claimId,
                 command.controlParams!.queuedMessageId!, signal);
-            }
-            // An explicit retry starts a new observation window on an existing
-            // thread. Earlier private turns do not belong to that window.
-            if (command.action === "retry") {
-              const [last] = await this.bb.sdk.threads.events.list({ threadId: existing.id, order: "desc", limit: "1", signal });
-              retryBaseline = last?.seq;
             }
             const { skipped, queuedMessageId: retryId, ...progress } = await applyControl(this.bb.sdk.threads, existing, command, signal);
             if (skipped) deleted = undefined;
@@ -1159,7 +1159,7 @@ export class Runner {
       this.journal.acknowledgeControl(claim, target.id, report, control?.applied || status === "cancelled", deleted);
     } else this.journal.complete(claim, target.id, report, command.kind === "message" ? fingerprint(command.text) : null,
       !active.extendedSync, { startedAt: turnStartedAt,
-        precedingId, awaitingStart, queuedMessageId, nativeAnswer, retryBaseline });
+        precedingId, awaitingStart, queuedMessageId, nativeAnswer, executionBaseline });
     await this.flush(active, scope, targets, signal);
     return externalThreadId;
   }
@@ -1995,22 +1995,27 @@ export class Runner {
   // request can be continuing an earlier private turn, even if its own input
   // looks automated. Unaccepted requests (including rejections) do not count.
   private async privateInputSeq(tracked: Tracking, signal: AbortSignal): Promise<number | undefined> {
-    const automated = new Set<string>();
-    for await (const page of this.eventPages({
+    const accepted = new Map<string, number>();
+    let boundary: number | undefined;
+    scan: for await (const page of this.eventPages({
       threadId: tracked.threadId, afterSeq: String(tracked.idleSeq || tracked.reconcileSeq),
-      types: ["client/turn/start", "client/turn/requested", "turn/input/accepted"], signal,
+      types: ["client/turn/start", "turn/input/accepted"], signal,
     }, "asc")) {
       for (const event of page) {
-        if (event.type === "client/turn/requested" && !event.data.retryOfRequestId &&
-            isAutomatedContinuationInitiator(event.data.initiator)) automated.add(event.data.requestId);
-        if (event.type === "client/turn/start" && !isAutomatedContinuationInitiator(event.data.initiator)) return event.seq;
-        if (event.type !== "turn/input/accepted") continue;
-        const id = event.data.clientRequestId;
-        if (id && automated.delete(id)) continue;
-        // Retries and requests queued before the window need their original input.
-        if (!id || !await this.contextOwnsRequests(tracked.threadId, tracked.taskId, new Set([id]), signal)) return event.seq;
+        if (event.type === "turn/input/accepted" && event.data.clientRequestId) {
+          if (!accepted.has(event.data.clientRequestId)) accepted.set(event.data.clientRequestId, event.seq);
+        } else if (event.type === "turn/input/accepted" ||
+            (event.type === "client/turn/start" && !isAutomatedContinuationInitiator(event.data.initiator))) {
+          boundary = event.seq;
+          break scan;
+        }
       }
     }
+    if (accepted.size) {
+      const owned = await this.contextOwnedRequests(tracked.threadId, tracked.taskId, new Set(accepted.keys()), signal);
+      for (const [id, seq] of accepted) if (!owned.has(id)) return seq;
+    }
+    return boundary;
   }
 
   private keepLaterTurnsInBb(tracked: Tracking) {
@@ -2033,9 +2038,30 @@ export class Runner {
 
   private async idle(thread: Thread, tracked: Tracking, text: string | null, skipPrRefresh = false) {
     const signal = AbortSignal.any([this.stop.signal, this.connectionStop.signal]);
+    // Older runners did not record a dispatch cursor for native answers
+    // or retries of follow-ups. Recover it from the bound turn, never from
+    // unrelated earlier completions on the same thread.
+    if (!tracked.idleSeq && !tracked.reconcileSeq && tracked.followUpClaimId === null &&
+        (tracked.recoveredFollowUp || tracked.answerId && !tracked.commandId) && tracked.turnId) {
+      let found = false;
+      for await (const page of this.eventPages({
+        threadId: thread.id, types: ["turn/started", "turn/input/accepted", "turn/completed"], signal,
+      }, "asc")) {
+        const first = page.find(event => event.scope.kind === "turn" && event.scope.turnId === tracked.turnId);
+        if (!first) continue;
+        found = true;
+        tracked = { ...tracked, reconcileSeq: first.seq - 1 };
+        const scope = this.connection?.scope;
+        if (scope) this.journal.advanceReconcileCursor(scope, thread.id, tracked.taskId, tracked.reconcileSeq, 0);
+        break;
+      }
+      if (!found) return;
+    }
     const [record] = tracked.followUpClaimId !== null ? [] : await this.bb.sdk.threads.events.list({
       threadId: thread.id, types: ["turn/completed"], limit: "1", order: "desc", signal,
+      afterSeq: !tracked.idleSeq && tracked.reconcileSeq ? String(tracked.reconcileSeq) : undefined,
     });
+    if (!record && !tracked.idleSeq && tracked.reconcileSeq && !tracked.waitingBackground) return;
     const privateSeq = tracked.followUpClaimId === null ? await this.privateInputSeq(tracked, signal) : undefined;
     if (privateSeq !== undefined) {
       const scope = this.connection?.scope;
@@ -2043,7 +2069,11 @@ export class Runner {
       const settled = tracked.status === "done" || tracked.status === "pr_opened" || (tracked.status === "idle" && tracked.idleSeq > 0);
       const completed = record?.type === "turn/completed" && record.data.status === "completed";
       const waiting = tracked.waitingBackground || tracked.idleSeq > 0;
-      if (!settled && (thread.activeBackgroundAgentCount || (!waiting && !completed))) return;
+      if (!settled && thread.activeBackgroundAgentCount) {
+        this.journal.setWaitingBackground(scope, thread.id, tracked.taskId, true, tracked.idleSeq);
+        return;
+      }
+      if (!settled && !waiting && !completed) return;
       await this.reconcileAutomatedContinuations(scope, thread, tracked, signal, privateSeq);
       const after = this.journal.tracked(scope, thread.id, tracked.taskId);
       if (thread.archivedAt !== null && after && after.status !== "done") await this.reportArchived(thread, after);
@@ -2661,24 +2691,35 @@ export class Runner {
   }
 
   private async contextOwnsRequests(threadId: string, taskId: string, requestIds: Set<string>, signal: AbortSignal, allowAutomated = true): Promise<boolean> {
+    const owned = await this.contextOwnedRequests(threadId, taskId, requestIds, signal, allowAutomated);
+    return requestIds.size > 0 && [...requestIds].every(id => owned.has(id));
+  }
+
+  // Resolve all accepted inputs, including retries and queued requests, in one
+  // reverse pass. A retry inherits ownership from its original request.
+  private async contextOwnedRequests(threadId: string, taskId: string, requestIds: Set<string>, signal: AbortSignal, allowAutomated = true) {
+    const owned = new Set<string>();
     const scope = this.connection?.scope;
-    if (!scope) return false;
-    requestIds = new Set(requestIds);
+    if (!scope) return owned;
+    const needed = new Set(requestIds);
+    const retries: [string, string][] = [];
     const approved = new Map(this.journal.approvedFollowUps(scope, threadId, Number.MAX_SAFE_INTEGER)
       .map(({ id, followUpTextHash }) => [followUpReference(id, taskId), followUpTextHash]));
     for await (const page of this.eventPages({ threadId, types: ["client/turn/requested"], signal }, "desc")) {
       for (const record of page) {
-        if (record.type !== "client/turn/requested" || !requestIds.delete(record.data.requestId)) continue;
-        const { initiator, inputGroups, input, retryOfRequestId, source } = record.data;
-        // A retry repeats an earlier request, so that request decides.
-        if (retryOfRequestId) requestIds.add(retryOfRequestId);
-        else if (!(allowAutomated && isAutomatedContinuationInitiator(initiator)) &&
-            !(source === "spawn" && this.journal.startedThread(scope, threadId, taskId)) &&
-            !(inputGroups ?? [input]).every(group => approvedFollowUpText(group, approved))) return false;
+        if (record.type !== "client/turn/requested" || !needed.delete(record.data.requestId)) continue;
+        const { requestId, initiator, inputGroups, input, retryOfRequestId, source } = record.data;
+        if (retryOfRequestId) {
+          needed.add(retryOfRequestId);
+          retries.push([requestId, retryOfRequestId]);
+        } else if ((allowAutomated && isAutomatedContinuationInitiator(initiator)) ||
+            (source === "spawn" && this.journal.startedThread(scope, threadId, taskId)) ||
+            (inputGroups ?? [input]).every(group => approvedFollowUpText(group, approved))) owned.add(requestId);
       }
-      if (!requestIds.size) return true;
+      if (!needed.size) break;
     }
-    return false;
+    for (const [request, original] of retries.reverse()) if (owned.has(original)) owned.add(request);
+    return owned;
   }
 
   /**
