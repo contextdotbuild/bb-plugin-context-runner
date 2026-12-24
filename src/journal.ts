@@ -1,5 +1,5 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { boundSummary, fingerprint, redactWebhookUrls } from "./policy.ts";
+import { boundSummary, canRecoverFailure, FAILED_RECOVERY_WINDOW_MS, fingerprint, redactWebhookUrls } from "./policy.ts";
 import type { ClaimedCommand, Report, ThreadReport } from "./protocol.ts";
 import { RunnerError } from "./oauth.ts";
 
@@ -28,6 +28,8 @@ type Tracking = {
   legacyCommand: 0 | 1;
   followUpClaimId: number | null; followUpBaseline: number | null; followUpTextHash: string | null;
   reconcileSeq: number; reconcileUpdatedAt: number; idleSeq: number; prSeq: number; waitingBackground: 0 | 1; legacyDoneSent: 0 | 1; wireRevision: number;
+  failedAt: number | null; failedSeq: number | null; failedTurnId: string | null; failedRequestId: string | null;
+  recovering: 0 | 1; recoveredFollowUp: 0 | 1; prUnsent: 0 | 1;
 };
 
 type QueuedFollowUp = {
@@ -161,11 +163,19 @@ export class Journal {
       if (!columns.has("answerId")) this.db.prepare("ALTER TABLE tracking ADD COLUMN answerId TEXT").run();
       if (!columns.has("turnId")) this.db.prepare("ALTER TABLE tracking ADD COLUMN turnId TEXT").run();
       if (!columns.has("turnStartedAt")) this.db.prepare("ALTER TABLE tracking ADD COLUMN turnStartedAt INTEGER").run();
-      for (const name of ["reconcileSeq", "reconcileUpdatedAt", "idleSeq", "prSeq", "waitingBackground", "legacyDoneSent", "wireRevision", "awaitingTurnStart"]) {
+      for (const name of ["reconcileSeq", "reconcileUpdatedAt", "idleSeq", "prSeq", "waitingBackground", "legacyDoneSent", "wireRevision", "awaitingTurnStart", "recovering", "recoveredFollowUp", "prUnsent"]) {
         if (!columns.has(name)) {
           this.db.prepare(`ALTER TABLE tracking ADD COLUMN ${name} INTEGER NOT NULL DEFAULT 0`).run();
         }
       }
+      if (!(this.db.prepare("PRAGMA table_info(claims)").all() as { name: string }[]).some(col => col.name === "taskId")) {
+        this.db.prepare("ALTER TABLE claims ADD COLUMN taskId TEXT").run();
+      }
+      // Failures recorded before these columns existed have no window, so they stay settled.
+      if (!columns.has("failedAt")) this.db.prepare("ALTER TABLE tracking ADD COLUMN failedAt INTEGER").run();
+      if (!columns.has("failedSeq")) this.db.prepare("ALTER TABLE tracking ADD COLUMN failedSeq INTEGER").run();
+      if (!columns.has("failedTurnId")) this.db.prepare("ALTER TABLE tracking ADD COLUMN failedTurnId TEXT").run();
+      if (!columns.has("failedRequestId")) this.db.prepare("ALTER TABLE tracking ADD COLUMN failedRequestId TEXT").run();
       this.db.prepare("CREATE INDEX IF NOT EXISTS tracking_scope_status_thread ON tracking (scope, status, threadId)").run();
     }
     this.db.prepare(`CREATE TABLE IF NOT EXISTS runner_controls (
@@ -194,14 +204,14 @@ export class Journal {
     this.db.prepare("INSERT OR IGNORE INTO runner_receipts (claimId, forkId) VALUES (?, ?)").run(claimId, forkId);
   }
 
-  private saveReceipt(claimId: number, { archived, turnId, turnStartedAt, summary }: Report) {
-    const details = JSON.stringify({ archived, turnId, turnStartedAt, summary });
+  private saveReceipt(claimId: number, { archived, turnId, turnStartedAt, summary, recoveredFromFailed }: Report) {
+    const details = JSON.stringify({ archived, turnId, turnStartedAt, summary, recoveredFromFailed });
     if (details === "{}") return;
     this.db.prepare(`INSERT INTO runner_receipts (claimId, details) VALUES (?, ?)
       ON CONFLICT(claimId) DO UPDATE SET details = excluded.details`).run(claimId, details);
   }
 
-  receiptDetails(claimId: number): Pick<Report, "archived" | "turnId" | "turnStartedAt" | "summary"> {
+  receiptDetails(claimId: number): Pick<Report, "archived" | "turnId" | "turnStartedAt" | "summary" | "recoveredFromFailed"> {
     const json = this.db.prepare("SELECT details FROM runner_receipts WHERE claimId = ?").pluck().get(claimId) as string | null;
     return json ? JSON.parse(json) : {};
   }
@@ -312,8 +322,8 @@ export class Journal {
     } = {}) {
     const { taskId, outboxId, externalThreadId: threadId, status } = report;
     this.db.transaction(() => {
-      this.db.prepare("UPDATE claims SET threadId = ?, status = ?, followUpTextHash = ? WHERE id = ?")
-        .run(threadId, status, followUpTextHash, claim.id);
+      this.db.prepare("UPDATE claims SET threadId = ?, taskId = ?, status = ?, followUpTextHash = ? WHERE id = ?")
+        .run(threadId, taskId, status, followUpTextHash, claim.id);
       if (turn.queuedMessageId) {
         // A queued follow-up temporarily takes over tracking from the turn ahead of it.
         const prior = this.tracked(claim.scope, threadId, taskId);
@@ -325,14 +335,17 @@ export class Journal {
             live?.turnStartedAt ?? null, live?.legacyCommand ?? null);
       }
       this.db.prepare(`
-        INSERT INTO tracking (scope, threadId, taskId, projectId, status, followUpClaimId, commandId, answerId, turn, legacyCommand, turnId, turnStartedAt, awaitingTurnStart)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, (SELECT coalesce(max(turn), 0) + 1 FROM tracking WHERE scope = ? AND threadId = ?), ?, ?, ?, ?)
+        INSERT INTO tracking (scope, threadId, taskId, projectId, status, followUpClaimId, commandId, answerId, turn, legacyCommand, turnId, turnStartedAt, awaitingTurnStart, recovering)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, (SELECT coalesce(max(turn), 0) + 1 FROM tracking WHERE scope = ? AND threadId = ?), ?, ?, ?, ?, ?)
         ON CONFLICT (scope, threadId, taskId) DO UPDATE SET status = excluded.status, projectId = excluded.projectId,
           followUpClaimId = excluded.followUpClaimId, commandId = excluded.commandId, answerId = excluded.answerId, turn = excluded.turn,
           turnId = excluded.turnId, turnStartedAt = excluded.turnStartedAt, awaitingTurnStart = excluded.awaitingTurnStart,
-          legacyCommand = excluded.legacyCommand, reconcileSeq = 0, reconcileUpdatedAt = 0, idleSeq = 0, prSeq = 0, waitingBackground = 0, legacyDoneSent = 0
+          legacyCommand = excluded.legacyCommand, reconcileSeq = 0, reconcileUpdatedAt = 0, idleSeq = 0, prSeq = 0, waitingBackground = 0, legacyDoneSent = 0,
+          failedAt = NULL, failedSeq = NULL, failedTurnId = NULL, failedRequestId = NULL,
+          recovering = excluded.recovering,
+          recoveredFollowUp = CASE WHEN excluded.followUpClaimId IS NULL THEN max(tracking.recoveredFollowUp, tracking.followUpClaimId IS NOT NULL) ELSE 0 END
       `).run(claim.scope, threadId, taskId, projectId, status, followUpTextHash === null ? null : claim.id,
-        turn.nativeAnswer ? null : outboxId, turn.nativeAnswer ? outboxId : null, claim.scope, threadId, Number(legacyCommand), report.turnId ?? turn.precedingId ?? null, turn.startedAt ?? null, Number(!!turn.awaitingStart));
+        turn.nativeAnswer ? null : outboxId, turn.nativeAnswer ? outboxId : null, claim.scope, threadId, Number(legacyCommand), report.turnId ?? turn.precedingId ?? null, turn.startedAt ?? null, Number(!!turn.awaitingStart), Number(!!report.recoveredFromFailed));
       this.saveReceipt(claim.id, report);
       this.enqueue(claim.scope, `ack:${outboxId}`, report, projectId);
     })();
@@ -366,9 +379,9 @@ export class Journal {
       // v1 routes progress after an answer to its receipt. Keep that separate
       // from the execution ID, and never redirect the queued turn behind it.
       if (updateStatus) this.db.prepare(`
-        UPDATE tracking SET status = ?, answerId = CASE WHEN awaitingTurnStart THEN answerId ELSE ? END
+        UPDATE tracking SET status = ?, answerId = CASE WHEN awaitingTurnStart THEN answerId ELSE ? END, recovering = ?
         WHERE scope = ? AND threadId = ? AND taskId = ?
-      `).run(report.status, report.status === "running" ? report.outboxId : null, claim.scope, report.externalThreadId, report.taskId);
+      `).run(report.status, report.status === "running" ? report.outboxId : null, Number(!!report.recoveredFromFailed), claim.scope, report.externalThreadId, report.taskId);
       if (deleted) {
         const prior = report.status === "running" ? this.queuedFollowUp(deleted.claimId) : undefined;
         this.db.prepare(`UPDATE tracking SET status = ?, awaitingTurnStart = 0, waitingBackground = 0,
@@ -416,6 +429,15 @@ export class Journal {
     `).all(scope, threadId, lastClaimId) as { id: number; followUpTextHash: string }[];
   }
 
+  /** Only start commands record a title, even an empty one. */
+  // Starts recorded before claims kept their task count only on a thread that has one task.
+  startedThread(scope: string, threadId: string, taskId: string): boolean {
+    return Boolean(this.db.prepare(`
+      SELECT 1 FROM claims WHERE scope = @scope AND threadId = @threadId AND startTitle IS NOT NULL AND (taskId = @taskId OR
+        (taskId IS NULL AND NOT EXISTS (SELECT 1 FROM tracking WHERE scope = @scope AND threadId = @threadId AND taskId <> @taskId)))
+    `).get({ scope, threadId, taskId }));
+  }
+
   countThreads(scope: string): number {
     const row = this.db.prepare("SELECT count(DISTINCT threadId) AS count FROM tracking WHERE scope = ?").get(scope) as { count: number };
     return row.count;
@@ -446,6 +468,65 @@ export class Journal {
         ) AND tracking.turn = (SELECT max(latest.turn) FROM tracking AS latest WHERE latest.scope = tracking.scope AND latest.threadId = tracking.threadId))
       )
     `).all(scope, Number(onlyPullRequests)) as Tracking[];
+  }
+
+  failedRecoveryCandidates(scope: string, now = Date.now()): Tracking[] {
+    return (this.db.prepare(`
+      SELECT tracking.*, NULL AS followUpBaseline, NULL AS followUpTextHash FROM tracking
+      WHERE tracking.scope = ? AND tracking.status = 'failed' AND tracking.failedAt > ?
+        AND tracking.turn = (SELECT max(latest.turn) FROM tracking AS latest WHERE latest.scope = tracking.scope AND latest.threadId = tracking.threadId)
+    `).all(scope, now - FAILED_RECOVERY_WINDOW_MS) as Tracking[]).filter(row => canRecoverFailure(row, now));
+  }
+
+  closeRecovery(scope: string, threadId: string) {
+    this.db.prepare("UPDATE tracking SET failedAt = NULL WHERE scope = ? AND threadId = ? AND status = 'failed'").run(scope, threadId);
+  }
+
+  // Resume as a turn that starts after the failure. The cursors keep the failed
+  // turn, and any result older than the one reported now, out of later reports.
+  // A failed follow-up's reference cannot identify the new turn, so drop it, but
+  // remember that the environment can hold a PR from other work.
+  // Keep a command reference when private BB work came next: the task then
+  // settles like a finished follow-up, and later turns and PRs stay in BB.
+  beginRecovery(scope: string, row: Tracking, turnId: string, startedAt?: number, completedSeq?: number, settles = false) {
+    return Boolean(this.db.prepare(`
+      UPDATE tracking SET status = 'running', recovering = 1, turnId = ?, turnStartedAt = ?,
+        recoveredFollowUp = max(recoveredFollowUp, followUpClaimId IS NOT NULL),
+        followUpClaimId = CASE WHEN ? THEN coalesce(followUpClaimId, (SELECT claimId FROM claim_keys
+          WHERE claim_keys.scope = tracking.scope AND key = 'outbox:' || coalesce(tracking.commandId, tracking.answerId))) END,
+        awaitingTurnStart = 0, waitingBackground = 0, idleSeq = max(idleSeq, failedSeq), reconcileSeq = max(reconcileSeq, failedSeq, ?)
+      WHERE scope = ? AND threadId = ? AND taskId = ? AND turn = ? AND status = 'failed' AND failedAt IS NOT NULL
+    `).run(turnId, startedAt ?? null, Number(settles), completedSeq ?? 0, scope, row.threadId, row.taskId, row.turn).changes);
+  }
+
+  // Settle like a finished follow-up: later turns and PRs stay in BB.
+  keepLaterTurnsInBb(scope: string, threadId: string, taskId: string) {
+    this.db.prepare(`UPDATE tracking SET followUpClaimId = coalesce(followUpClaimId, (SELECT claimId FROM claim_keys
+      WHERE claim_keys.scope = tracking.scope AND key = 'outbox:' || coalesce(tracking.commandId, tracking.answerId)))
+      WHERE scope = ? AND threadId = ? AND taskId = ?`).run(scope, threadId, taskId);
+  }
+
+  // Context decides whether the recovery stands. A refused recovery leaves the
+  // task failed, unless a later recovery report is still waiting for its answer.
+  // Context never stored a PR that a refused report named, so name it again next time.
+  settleRecovery(scope: string, threadId: string, taskId: string, accepted: boolean, namedPr = false) {
+    if (!accepted) {
+      if (namedPr) this.db.prepare("UPDATE tracking SET prUnsent = 1 WHERE scope = ? AND threadId = ? AND taskId = ?").run(scope, threadId, taskId);
+      return this.dropUnreportedRecoveries(scope, threadId, taskId);
+    }
+    this.db.prepare("UPDATE tracking SET recovering = 0 WHERE scope = ? AND threadId = ? AND taskId = ?").run(scope, threadId, taskId);
+  }
+
+  // Also covers a runner that stopped between resuming a task and queueing its report.
+  dropUnreportedRecoveries(scope: string, threadId?: string, taskId?: string) {
+    this.db.prepare(`
+      UPDATE tracking SET recovering = 0, status = 'failed'
+      WHERE scope = ? AND recovering = 1 AND (? IS NULL OR threadId = ?) AND (? IS NULL OR taskId = ?) AND NOT EXISTS (
+        SELECT 1 FROM reports WHERE reports.scope = tracking.scope AND payload IS NOT NULL
+          AND json_extract(payload, '$.externalThreadId') = tracking.threadId AND json_extract(payload, '$.taskId') = tracking.taskId
+          AND json_extract(payload, '$.recoveredFromFailed') = 1
+      )
+    `).run(scope, threadId ?? null, threadId ?? null, taskId ?? null, taskId ?? null);
   }
 
   doneContinuationCandidates(scope: string): Tracking[] {
@@ -594,6 +675,7 @@ export class Journal {
     wireStatus = report.status,
     cursor?: { idleSeq?: number; prSeq?: number; waitingBackground?: boolean },
     legacyStatus: Report["status"] | null = null,
+    failure?: { seq: number; turnId?: string; requestId?: string },
   ) {
     this.db.transaction(() => {
       const current = this.db.prepare(
@@ -634,8 +716,18 @@ export class Journal {
         report.externalThreadId,
         report.taskId,
       );
+      // A follow-up covers one turn, also when that turn recovered it.
+      const finished = this.tracked(scope, report.externalThreadId, report.taskId);
+      if (finished?.recoveredFollowUp && !finished.waitingBackground && ["idle", "pr_opened", "done"].includes(report.status)) {
+        this.keepLaterTurnsInBb(scope, report.externalThreadId, report.taskId);
+      }
+      if (report.status === "failed") {
+        this.db.prepare(`UPDATE tracking SET failedAt = ?, failedSeq = ?, failedTurnId = ?, failedRequestId = ?, recovering = 0
+          WHERE scope = ? AND threadId = ? AND taskId = ?`)
+          .run(failure ? Date.now() : null, failure?.seq ?? null, failure?.turnId ?? null, failure?.requestId ?? null, scope, report.externalThreadId, report.taskId);
+      }
       if (report.prUrl && report.prState) {
-        this.db.prepare("UPDATE tracking SET prUrl = ?, prState = ?, prRevision = prRevision + 1 WHERE scope = ? AND threadId = ? AND taskId = ?")
+        this.db.prepare("UPDATE tracking SET prUrl = ?, prState = ?, prRevision = prRevision + 1, prUnsent = 0 WHERE scope = ? AND threadId = ? AND taskId = ?")
           .run(report.prUrl, report.prState, scope, report.externalThreadId, report.taskId);
       }
     })();

@@ -12,7 +12,7 @@ import {
   beginAuthorization, exchange, isTimeout, loadBrowserAttempt, loadConnection, loopbackCallback, matchesBrowserState, revoke, runnerEndpoint,
   RunnerError, type Authorization, type Connection, type Fetch,
 } from "./oauth.ts";
-import { appendReplyGuidance, bounded, boundFullReport, boundSummary, fingerprint, idleProgress, isAutomatedContinuationInitiator, isObservingTaskStatus, isPrivateLink, openStatus, pollInterval, redactSecrets, parsePrReference, projectTargets, repoAllowlist, resolvePullRequestState, threadLinkBase, threadUrl, type Progress, type Thread } from "./policy.ts";
+import { appendReplyGuidance, bounded, boundFullReport, boundSummary, canRecoverFailure, fingerprint, idleProgress, isAutomatedContinuationInitiator, isObservingTaskStatus, isPrivateLink, openStatus, pollInterval, redactSecrets, parsePrReference, projectTargets, repoAllowlist, resolvePullRequestState, threadLinkBase, threadUrl, type Progress, type Thread } from "./policy.ts";
 import {
   CODING_AGENT_CONTRACT_VERSION as version, extendedThreadLimit, httpsUrl, LEGACY_SUMMARY_LIMIT, legacyThreadLimit,
   settings, type Settings, SUMMARY_LIMIT,
@@ -89,6 +89,8 @@ type Target = ReturnType<typeof projectTargets>[number];
 type Interaction = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["interactions"]["get"]>>;
 type Tracking = NonNullable<ReturnType<Journal["tracked"]>>;
 type ThreadEvents = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["events"]["list"]>>;
+const recoveryRefusals = new Set(["runner_report_unavailable", "runner_command_required"]);
+type FailurePoint = { seq: number; turnId?: string; requestId?: string };
 type EventQuery = Parameters<BbPluginApi["sdk"]["threads"]["events"]["list"]>[0];
 type PullRequestLookup = z.infer<typeof hostContract.pullRequestState.output>;
 type TurnInput = Parameters<BbPluginApi["sdk"]["threads"]["send"]>[0]["input"];
@@ -1140,6 +1142,9 @@ export class Runner {
     const report = {
       contractVersion: version, outboxId: command.outboxId, taskId: command.taskId, status, turnId, turnStartedAt, ...control?.progress,
       externalThreadId, externalThreadUrl: threadUrl(base, externalThreadId),
+      // A retry, message or answer from Context restarts a failed task explicitly.
+      ...(!completed && tracked?.taskId === command.taskId && tracked.status === "failed" && status === "running" &&
+        command.kind !== "cancel" && (!control || control.applied) ? { recoveredFromFailed: true } : {}),
     } as const;
     if (completed) this.journal.enqueue(scope, `ack:${command.outboxId}`,
       { ...report, ...this.journal.receiptDetails(claim.id) }, target.id);
@@ -1217,11 +1222,16 @@ export class Runner {
               sent: deliveryReport.status === "done",
             }
             : undefined;
+          if (report.recoveredFromFailed) this.journal.settleRecovery(scope, report.externalThreadId!, report.taskId!, true);
           this.journal.confirm(id, legacyDone);
         } catch (error) {
           if (error instanceof RunnerError && error.definitive) {
             this.journal.confirm(id);
-            this.reportRefusal = error.message;
+            if (report.recoveredFromFailed) this.journal.settleRecovery(scope, report.externalThreadId!, report.taskId!, false, !!report.prUrl);
+            // Older Context servers keep failed tasks closed. Nothing was lost, so the sync stays healthy.
+            if (!report.recoveredFromFailed || !report.reportId || !recoveryRefusals.has(error.code ?? "")) {
+              this.reportRefusal = error.message;
+            }
           } else {
             blockedThreads.add(deliveryKey);
             lastError = this.errorMessage(error, "A BB thread update failed. BB will retry it.");
@@ -1294,6 +1304,7 @@ export class Runner {
     taskId?: string,
     cursor?: { idleSeq?: number; prSeq?: number; waitingBackground?: boolean },
     legacyStatus?: Report["status"],
+    failure?: FailurePoint,
   ): Promise<boolean> {
     await this.restoreConnection();
     const active = this.connection;
@@ -1341,7 +1352,8 @@ export class Runner {
       contractVersion: version,
       taskId: tracked.taskId, externalThreadId: thread.id, externalThreadUrl: threadUrl(base, thread.id),
       outboxId: tracked.answerId ?? tracked.commandId ?? undefined, ...progress,
-    }, Boolean(tracked.legacyCommand), extraKey, progress.status, cursor, effectiveLegacyStatus);
+      ...(tracked.recovering && progress.status !== "failed" ? { recoveredFromFailed: true } : {}),
+    }, Boolean(tracked.legacyCommand), extraKey, progress.status, cursor, effectiveLegacyStatus, failure);
     await this.flush(active, active.scope, targets, signal);
     return true;
   }
@@ -1481,7 +1493,11 @@ export class Runner {
         : exited?.type === "system/error" && exited.scope.kind === "turn" ? exited.data.message : undefined;
       const diagnostic = this.failureSummary(detail, summary);
       const described = knownReason && diagnostic !== summary ? `${summary} ${diagnostic}` : diagnostic;
-      await this.observe(thread, { status: "failed", summary: described, turnId: reportedTurn }, observation);
+      const failedSeq = (completion ?? rejected ?? exited ?? recordedError)?.seq;
+      const failure = failedSeq === undefined ? undefined
+        : await this.failurePoint(thread.id, tracked, signal, { seq: failedSeq, turnId, requestId });
+      await this.observe(thread, { status: "failed", summary: described, turnId: reportedTurn }, observation,
+        undefined, undefined, undefined, undefined, failure);
       return false;
     }
     if (!acceptance || !turnId) return thread.status !== "error";
@@ -1597,6 +1613,30 @@ export class Runner {
     return true;
   }
 
+  // BB retries a failed turn as a system request that points at the original
+  // one. Accept a retry of Context's own request on the turn already tracked.
+  private async turnInputAllowed(
+    threadId: string, turnId: string, requestIds: ReadonlySet<string>, beforeSeq: string | undefined, signal: AbortSignal,
+  ): Promise<boolean> {
+    if (await this.resolveAutomatedRequests(threadId, requestIds, beforeSeq, signal)) return true;
+    const scope = this.connection?.scope;
+    const tracked = scope ? this.journal.tracked(scope, threadId) : undefined;
+    if (!tracked || tracked.turnId !== turnId) return false;
+    for (const requestId of requestIds) {
+      if (!await this.resolveAutomatedRequests(threadId, new Set([requestId]), beforeSeq, signal) &&
+          !await this.isContextRetry(threadId, tracked.taskId, requestId, signal)) return false;
+    }
+    return true;
+  }
+
+  private async isContextRetry(threadId: string, taskId: string, requestId: string, signal: AbortSignal, original?: string | null): Promise<boolean> {
+    const request = await this.findRequest(threadId, requestId, signal);
+    return isAutomatedContinuationInitiator(request?.initiator) && !!request?.retryOfRequestId &&
+      // The original was already checked when it failed.
+      (original ? request.retryOfRequestId === original
+        : await this.contextOwnsRequests(threadId, taskId, new Set([request.retryOfRequestId]), signal, false));
+  }
+
   private async automatedContinuation(
     threadId: string,
     completion: { seq: number; scope: { kind: string; turnId?: string } } | undefined,
@@ -1620,7 +1660,7 @@ export class Runner {
         if (accepted.some(record => record.type === "turn/input/accepted" && !record.data.clientRequestId)) return false;
         const requestIds = new Set(accepted.flatMap(record =>
           record.type === "turn/input/accepted" && record.data.clientRequestId ? [record.data.clientRequestId] : []));
-        return this.resolveAutomatedRequests(threadId, requestIds, beforeSeq, signal);
+        return this.turnInputAllowed(threadId, turnId, requestIds, beforeSeq, signal);
       }
     }
     const [latest] = await this.bb.sdk.threads.events.list({
@@ -1745,6 +1785,9 @@ export class Runner {
     completed: boolean,
     tag: "bg-cleared" | "private-cleared",
   ) {
+    const scope = this.connection?.scope;
+    // Private input joined a recovered task, so later automated turns may be continuing it.
+    if (scope && tracked.failedSeq !== null) this.journal.keepLaterTurnsInBb(scope, thread.id, tracked.taskId);
     if (tracked.prUrl) {
       const linked = await this.linkedPullRequest(thread.environmentId);
       const prState = resolvePullRequestState({
@@ -1752,7 +1795,7 @@ export class Runner {
       });
       const terminalPr = prState === "merged" || prState === "closed";
       const status: Report["status"] = terminalPr ? "done" : "pr_opened";
-      const changed = tracked.prState !== prState;
+      const changed = tracked.prState !== prState || Boolean(tracked.prUnsent);
       const revision = changed ? `pr:${tracked.prRevision + 1}` : undefined;
       await this.observe(
         thread,
@@ -1822,7 +1865,7 @@ export class Runner {
       if (accepted.some(record => record.type === "turn/input/accepted" && !record.data.clientRequestId)) return false;
       const requestIds = new Set(accepted.flatMap(record =>
         record.type === "turn/input/accepted" && record.data.clientRequestId ? [record.data.clientRequestId] : []));
-      return this.resolveAutomatedRequests(threadId, requestIds, undefined, signal);
+      return this.turnInputAllowed(threadId, turnId, requestIds, undefined, signal);
     }
     const [latest] = await this.bb.sdk.threads.events.list({
       threadId,
@@ -2272,10 +2315,11 @@ export class Runner {
     const legacyObservation = `idle:${seq ?? tracked.turn}:${fingerprint(text)}`;
     if (this.journal.hasReport(scope, fingerprint(thread.id, tracked.taskId, observation)) ||
       this.journal.hasReport(scope, fingerprint(thread.id, tracked.taskId, legacyObservation))) return true;
-    const linked = await this.linkedPullRequest(thread.environmentId);
-    const knownPrUrls = [tracked.prUrl, linked?.url];
+    const candidate = await this.linkedPullRequest(thread.environmentId);
+    const knownPrUrls = [tracked.prUrl, candidate?.url];
     const progress = idleProgress(redacted, "done", knownPrUrls);
     const parsedPr = parsePrReference(redacted, knownPrUrls);
+    const linked = !tracked.recoveredFollowUp || candidate?.url === (parsedPr?.prUrl ?? tracked.prUrl) ? candidate : undefined;
     const stalePrTurn = Boolean(seq !== undefined && tracked.prSeq > 0 && seq < tracked.prSeq);
     if (stalePrTurn && parsedPr?.explicit && (parsedPr.prUrl !== tracked.prUrl || parsedPr.prState !== tracked.prState)) return true;
     const prUrl = stalePrTurn && tracked.prUrl ? tracked.prUrl : progress.prUrl ?? linked?.url ?? tracked.prUrl;
@@ -2287,7 +2331,7 @@ export class Runner {
           trackedUrl: tracked.prUrl, trackedState: tracked.prState,
         }))
       : undefined;
-    const changed = Boolean(prUrl && (tracked.prUrl !== prUrl || tracked.prState !== prState));
+    const changed = Boolean(prUrl && (tracked.prUrl !== prUrl || tracked.prState !== prState || tracked.prUnsent));
     const summary = progress.summary ?? (changed ? undefined : boundSummary(redacted, SUMMARY_LIMIT));
     if (!summary && !changed) return true;
     const fullReport = summary ? boundFullReport(redacted) : undefined;
@@ -2319,7 +2363,8 @@ export class Runner {
     const targetStatus = stillRunning ? "running" : "idle";
     // Only the scoped reply or the task's journal can associate a PR with
     // a follow-up. The environment can already be in use by a later turn.
-    const shouldCheckLinked = tracked.followUpClaimId === null || Boolean(tracked.prUrl || trimmed.includes("https://github.com/"));
+    const ownsEnvironment = tracked.followUpClaimId === null && !tracked.recoveredFollowUp;
+    const shouldCheckLinked = ownsEnvironment || Boolean(tracked.prUrl || trimmed.includes("https://github.com/"));
     const candidate = shouldCheckLinked ? await this.linkedPullRequest(thread.environmentId) : undefined;
     const knownPrUrls = [tracked.prUrl, candidate?.url];
     const parsedPr = redacted === null ? undefined : parsePrReference(trimmed, knownPrUrls);
@@ -2327,7 +2372,7 @@ export class Runner {
     const fullReport = summary ? boundFullReport(trimmed) : undefined;
     const reply = summary ? { summary, ...(fullReport ? { fullReport } : {}) } : {};
     const knownPr = parsedPr?.prUrl ?? tracked.prUrl;
-    const linked = tracked.followUpClaimId === null || candidate?.url === knownPr ? candidate : undefined;
+    const linked = ownsEnvironment || candidate?.url === knownPr ? candidate : undefined;
     const stalePrTurn = Boolean(eventSeq !== undefined && tracked.prSeq > 0 && eventSeq < tracked.prSeq);
     if (stalePrTurn && parsedPr?.explicit && (parsedPr.prUrl !== tracked.prUrl || parsedPr.prState !== tracked.prState)) return true;
     const prUrl = stalePrTurn && tracked.prUrl ? tracked.prUrl : parsedPr?.prUrl ?? linked?.url ?? tracked.prUrl;
@@ -2338,7 +2383,7 @@ export class Runner {
           prUrl, linked, inferredState: parsedPr?.prState, inferredExplicit: parsedPr?.explicit,
           trackedUrl: tracked.prUrl, trackedState: tracked.prState,
         });
-      const changed = tracked.prUrl !== prUrl || tracked.prState !== prState;
+      const changed = tracked.prUrl !== prUrl || tracked.prState !== prState || Boolean(tracked.prUnsent);
       const terminalPr = prState === "merged" || prState === "closed";
       const nextStatus: Report["status"] = stillRunning ? "running" : terminalPr ? "done" : "pr_opened";
       const advancesPrSeq = !stalePrTurn && Boolean(changed || parsedPr?.explicit || linked?.url === prUrl);
@@ -2462,7 +2507,10 @@ export class Runner {
       threadId: thread.id, types: ["system/error", "provider/error"], limit: "1", order: "desc", signal,
     });
     if (tracked.waitingBackground || tracked.idleSeq > 0) {
-      const turnId = record?.scope.kind === "turn" ? record.scope.turnId : undefined;
+      let turnId = record?.scope.kind === "turn" ? record.scope.turnId : undefined;
+      if (record && !turnId && tracked.turnId && await this.unfinishedTurn(thread.id, record.seq, signal) === tracked.turnId) {
+        turnId = tracked.turnId;
+      }
       let allowed = false;
       if (record && turnId && record.seq > tracked.idleSeq) {
         let staleError = false;
@@ -2491,7 +2539,288 @@ export class Runner {
     if (record?.type === "system/error" || record?.type === "provider/error") detail ??= record.data.message;
     const category = record?.type === "provider/error" ? record.data.errorInfo?.category : undefined;
     const summary = providerFailure(category) ?? this.failureSummary(detail);
-    return this.observe(thread, { status: "failed", summary }, `failed:${thread.latestAttentionAt}`);
+    return this.observe(thread, { status: "failed", summary }, `failed:${thread.latestAttentionAt}`,
+      undefined, undefined, undefined, undefined, await this.failurePoint(thread.id, tracked, signal));
+  }
+
+  // Find the event that ended a turn made only of Context's own input. Anything
+  // else, such as a private steer, makes what follows impossible to attribute.
+  private async failurePoint(
+    threadId: string, tracked: Tracking, signal: AbortSignal, known?: FailurePoint & { requestId: string },
+  ): Promise<FailurePoint | undefined> {
+    let point: FailurePoint;
+    const requestIds = new Set<string>();
+    if (known) {
+      point = { seq: known.seq, turnId: known.turnId };
+      requestIds.add(known.requestId);
+    } else {
+      const [ended] = await this.bb.sdk.threads.events.list({
+        threadId, types: ["turn/completed", "system/error", "provider/error", "client/turn/rejected"],
+        limit: "1", order: "desc", signal,
+      });
+      if (!ended || (ended.type === "turn/completed" && ended.data.status === "completed")) return;
+      point = { seq: ended.seq, turnId: ended.scope.kind === "turn" ? ended.scope.turnId : undefined };
+      if (ended.type === "client/turn/rejected") requestIds.add(ended.data.requestId);
+      else if (!point.turnId) {
+        point.turnId = await this.unfinishedTurn(threadId, ended.seq, signal);
+      }
+    }
+    if (point.turnId) {
+      for await (const page of this.eventPages({
+        threadId, types: ["turn/input/accepted"], beforeSeq: String(point.seq), signal,
+      }, "desc")) {
+        for (const record of page) {
+          if (record.type !== "turn/input/accepted" || record.scope.kind !== "turn" || record.scope.turnId !== point.turnId) continue;
+          if (!record.data.clientRequestId) return;
+          requestIds.add(record.data.clientRequestId);
+        }
+        if (page.some(record => record.scope.kind === "turn" && record.scope.turnId !== point.turnId)) break;
+      }
+    }
+    if (!requestIds.size) {
+      // The turn failed before BB accepted any input. Its request is the latest one.
+      const [latest] = await this.bb.sdk.threads.events.list({
+        threadId, types: ["client/turn/requested"], beforeSeq: String(point.seq), limit: "1", order: "desc", signal,
+      });
+      if (latest?.type !== "client/turn/requested") return;
+      requestIds.add(latest.data.requestId);
+    }
+    if (!await this.contextOwnsRequests(threadId, tracked.taskId, requestIds, signal)) return;
+    if (!point.turnId) {
+      const [requestId] = requestIds;
+      point.requestId = (await this.findRequest(threadId, requestId, signal))?.retryOfRequestId ?? requestId;
+    }
+    return point;
+  }
+
+  // An error can name only the thread. It ended the turn still open at that
+  // point, or a request that never became a turn.
+  private async unfinishedTurn(threadId: string, beforeSeq: number, signal: AbortSignal): Promise<string | undefined> {
+    const [latest] = await this.bb.sdk.threads.events.list({
+      threadId, types: ["turn/started", "turn/input/accepted", "turn/completed"],
+      beforeSeq: String(beforeSeq), limit: "1", order: "desc", signal,
+    });
+    return latest && latest.type !== "turn/completed" && latest.scope.kind === "turn" ? latest.scope.turnId : undefined;
+  }
+
+  private async findRequest(threadId: string, requestId: string, signal: AbortSignal) {
+    for await (const page of this.eventPages({ threadId, types: ["client/turn/requested"], signal }, "desc")) {
+      const request = page.find(record => record.type === "client/turn/requested" && record.data.requestId === requestId);
+      if (request?.type === "client/turn/requested") return request.data;
+    }
+  }
+
+  private async contextOwnsRequests(threadId: string, taskId: string, requestIds: Set<string>, signal: AbortSignal, allowAutomated = true): Promise<boolean> {
+    const scope = this.connection?.scope;
+    if (!scope) return false;
+    requestIds = new Set(requestIds);
+    const approved = new Map(this.journal.approvedFollowUps(scope, threadId, Number.MAX_SAFE_INTEGER)
+      .map(({ id, followUpTextHash }) => [followUpReference(id, taskId), followUpTextHash]));
+    for await (const page of this.eventPages({ threadId, types: ["client/turn/requested"], signal }, "desc")) {
+      for (const record of page) {
+        if (record.type !== "client/turn/requested" || !requestIds.delete(record.data.requestId)) continue;
+        const { initiator, inputGroups, input, retryOfRequestId, source } = record.data;
+        // A retry repeats an earlier request, so that request decides.
+        if (retryOfRequestId) requestIds.add(retryOfRequestId);
+        else if (!(allowAutomated && isAutomatedContinuationInitiator(initiator)) &&
+            !(source === "spawn" && this.journal.startedThread(scope, threadId, taskId)) &&
+            !(inputGroups ?? [input]).every(group => approvedFollowUpText(group, approved))) return false;
+      }
+      if (!requestIds.size) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Follow the turn BB or an agent started after a failed Context turn. Private
+   * BB input ends the window: nothing after it can be proven to belong to Context.
+   */
+  private async recoverFailure(thread: Thread, tracked: Tracking, signal: AbortSignal, hasQuestion: boolean): Promise<{ undecided: boolean }> {
+    const scope = this.connection?.scope;
+    const decided = { undecided: false };
+    if (!scope || !canRecoverFailure(tracked) || this.journal.tracked(scope, thread.id)?.taskId !== tracked.taskId) return decided;
+    if (thread.archivedAt !== null || thread.deletedAt !== null || thread.visibility !== "visible") {
+      this.journal.closeRecovery(scope, thread.id);
+      return decided;
+    }
+    const events: ThreadEvents = [];
+    for await (const page of this.eventPages({
+      threadId: thread.id, afterSeq: String(tracked.failedSeq), signal,
+      types: ["client/turn/requested", "client/turn/rejected", "client/turn/start", "turn/started", "turn/input/accepted", "turn/completed"],
+    }, "asc")) events.push(...page);
+    // BB never ran a rejected request, so it says nothing about the thread.
+    const rejected = new Set(events.flatMap(event => event.type === "client/turn/rejected" ? [event.data.requestId] : []));
+    const automated = new Map<string, boolean>();
+    const accepted = new Set<string>();
+    const isAutomated = async (requestId: string | null | undefined) => {
+      if (!requestId) return false;
+      // If the failed request never became a turn, a retry of it has to run before anything else counts.
+      const known = automated.get(requestId) ??
+        (((tracked.failedRequestId === null || accepted.size > 0) && await this.resolveAutomatedRequests(thread.id, new Set([requestId]), undefined, signal)) ||
+          await this.isContextRetry(thread.id, tracked.taskId, requestId, signal, tracked.failedRequestId));
+      automated.set(requestId, known);
+      return known;
+    };
+    const startedAt = new Map<string, number>();
+    let live: string | undefined;
+    let completion: (ThreadEvents[number] & { type: "turn/completed" }) | undefined;
+    let isPrivate = false;
+    const isFollowUp = tracked.followUpClaimId !== null || Boolean(tracked.recoveredFollowUp);
+    // A message joins the conversation when BB accepts it, not when it is requested.
+    for (const event of events) {
+      const turnId = event.scope.kind === "turn" ? event.scope.turnId : undefined;
+      if (turnId && turnId === tracked.failedTurnId) continue;
+      if (event.type === "client/turn/start") isPrivate = !isAutomatedContinuationInitiator(event.data.initiator);
+      else if (event.type === "turn/input/accepted") {
+        isPrivate = !await isAutomated(event.data.clientRequestId);
+        if (turnId && !isPrivate) {
+          accepted.add(turnId);
+          live = turnId;
+        }
+      } else if (event.type === "turn/started" && turnId) {
+        startedAt.set(turnId, event.createdAt);
+        // The turn before it crashed without a completion record.
+        if (live && live !== turnId) live = completion = undefined;
+      }
+      else if (event.type === "turn/completed" && turnId) {
+        if (live === turnId) live = undefined;
+        // Only the last turn counts. If it failed too, the task is still failed.
+        if (accepted.has(turnId)) completion = event.data.status === "completed" ? event : undefined;
+      }
+      // A follow-up covers one turn, so nothing after its result matters.
+      if (isPrivate || (isFollowUp && completion)) break;
+    }
+    // BB can still accept or reject a waiting private message. Report nothing and keep the window until it does.
+    const answered = new Set(events.flatMap(event => event.type === "turn/input/accepted" ? [event.data.clientRequestId] : []));
+    for (const event of isPrivate || (isFollowUp && completion) ? [] : events) {
+      if (event.type === "client/turn/requested" && !rejected.has(event.data.requestId) &&
+          !answered.has(event.data.requestId) && !await isAutomated(event.data.requestId)) return { undecided: true };
+    }
+    const resume = async (turnId: string, observation: string, report: (row: Tracking) => Promise<boolean>) => {
+      // Context already answered this update. Wait for the next one.
+      if (this.journal.hasReport(scope, fingerprint(thread.id, tracked.taskId, observation)) ||
+          !this.journal.beginRecovery(scope, tracked, turnId, startedAt.get(turnId), completion?.seq, isPrivate)) return;
+      let reported = false;
+      try {
+        const row = this.journal.tracked(scope, thread.id, tracked.taskId);
+        reported = Boolean(row && await report(row));
+      } finally {
+        if (!reported) this.journal.settleRecovery(scope, thread.id, tracked.taskId, false);
+      }
+    };
+    const reportedTurn = (turnId: string) => this.connection?.liveReads ? turnId : undefined;
+    const settled = thread.status === "idle" || thread.status === "error";
+    if (live && !isPrivate && (!settled || hasQuestion)) {
+      const turnId = live;
+      // Leave an earlier result for ordinary tracking, which reports each one in order.
+      completion = undefined;
+      const interactions = hasQuestion ? await this.bb.sdk.threads.interactions.list({ threadId: thread.id, signal }) : [];
+      const question = interactions.find(row => row.status === "pending" && row.turnId === turnId);
+      if (question) await resume(turnId, `interaction:${question.id}`, () => this.interaction(thread, question));
+      else if (!settled) {
+        await resume(turnId, `recovered:${turnId}`, () => this.observe(thread,
+          { status: "running", turnId: reportedTurn(turnId), turnStartedAt: startedAt.get(turnId) }, `recovered:${turnId}`));
+      }
+    } else if (completion?.scope.kind === "turn" && !live && (isPrivate || isFollowUp || thread.status !== "error")) {
+      const { seq, scope: { turnId } } = completion;
+      const text = await this.turnAssistantText(thread.id, completion, signal);
+      const stillRunning = !isPrivate && thread.status === "idle" && (thread.activeBackgroundAgentCount ?? 0) > 0;
+      const observation = `${stillRunning ? "running" : "idle"}:${seq}:${fingerprint(text)}`;
+      await resume(turnId, observation, row =>
+        this.reportIdle(thread, row, text, observation, !stillRunning, seq, stillRunning, reportedTurn(turnId)));
+    } else if (isPrivate) this.journal.closeRecovery(scope, thread.id);
+    return decided;
+  }
+
+  /**
+   * Settle the turn that recovered a failed task by its own ID. Ordinary tracking
+   * reads the latest turn, which can already be a different one.
+   */
+  private async finishRecoveredTurn(thread: Thread, tracked: Tracking, signal: AbortSignal): Promise<boolean> {
+    const { turnId, failedSeq } = tracked;
+    // A follow-up keeps to its own turn while that turn's background agents finish.
+    const isWaiting = Boolean(tracked.waitingBackground);
+    if (!turnId || failedSeq === null || tracked.followUpClaimId !== null || (isWaiting && !tracked.recoveredFollowUp) ||
+        (tracked.status !== "running" && tracked.status !== "waiting_for_input")) return false;
+    let isPrivate = false;
+    let started = false;
+    let error: (ThreadEvents[number] & { type: "provider/error" })["data"] | undefined;
+    let end: { seq: number; completion?: ThreadEvents[number] & { type: "turn/completed" } } | undefined;
+    scan: for await (const page of this.eventPages({
+      threadId: thread.id, afterSeq: String(isWaiting ? failedSeq : Math.max(failedSeq, tracked.idleSeq)), signal,
+      types: ["turn/started", "turn/input/accepted", "turn/completed", "provider/error"],
+    }, "asc")) {
+      for (const event of page) {
+        const isRecovered = event.scope.kind === "turn" && event.scope.turnId === turnId;
+        if (event.type === "provider/error") {
+          if (isRecovered) error = event.data;
+        } else if (!isRecovered) {
+          // Another turn began, so this one crashed without a completion record.
+          if (started && event.type !== "turn/completed") {
+            end = { seq: event.seq - 1 };
+            break scan;
+          }
+        } else if (event.type === "turn/completed") {
+          end = { seq: event.seq, completion: event };
+          break scan;
+        } else {
+          started = true;
+          if (event.type !== "turn/input/accepted") continue;
+          const requestId = event.data.clientRequestId;
+          isPrivate ||= !requestId || !(await this.resolveAutomatedRequests(thread.id, new Set([requestId]), undefined, signal) ||
+            await this.isContextRetry(thread.id, tracked.taskId, requestId, signal, tracked.failedRequestId));
+        }
+      }
+    }
+    if (!end) return false;
+    const { seq, completion } = end;
+    if (isPrivate) {
+      await this.clearWithoutPrivateText(thread, tracked, seq, true, "private-cleared");
+      return true;
+    }
+    if (!completion || completion.data.status === "failed") {
+      const summary = providerFailure(error?.errorInfo?.category) ?? this.failureSummary(error?.message);
+      return this.observe(thread, { status: "failed", summary }, `failed:${seq}`,
+        undefined, undefined, undefined, undefined, { seq, turnId });
+    }
+    // A start keeps following automated turns in order. A follow-up covers only this one.
+    if (!tracked.recoveredFollowUp || completion.data.status !== "completed") return false;
+    const stillRunning = (thread.activeBackgroundAgentCount ?? 0) > 0;
+    if (isWaiting && stillRunning) return true;
+    const text = await this.turnAssistantText(thread.id, completion, signal);
+    return this.reportIdle(thread, tracked, text, `${stillRunning ? "running" : "idle"}:${seq}:${fingerprint(text)}`,
+      !stillRunning, seq, stillRunning, this.connection?.liveReads ? turnId : undefined);
+  }
+
+  private async reconcileFailures(scope: string, targets: ReadonlyMap<string, Target>, signal: AbortSignal) {
+    this.journal.dropUnreportedRecoveries(scope);
+    const candidates: Tracking[] = [];
+    for (const row of this.journal.failedRecoveryCandidates(scope)) {
+      // Turning a project off withdraws the task for good. A host that is only offline does not.
+      if (row.projectId && this.connection?.disabledTargetIds?.includes(row.projectId)) this.journal.closeRecovery(scope, row.threadId);
+      else if (!row.projectId || targets.has(row.projectId)) candidates.push(row);
+    }
+    for (let i = 0; i < candidates.length; i += 100) {
+      signal.throwIfAborted();
+      const batch = candidates.slice(i, i + 100);
+      const threadIds = batch.map(row => row.threadId);
+      const open = new Map((await this.bb.sdk.threads.list({ threadIds, archived: false, signal })).map(thread => [thread.id, thread]));
+      const missing = threadIds.filter(id => !open.has(id));
+      if (missing.length) {
+        for (const thread of await this.bb.sdk.threads.list({ threadIds: missing, archived: true, signal })) {
+          this.journal.closeRecovery(scope, thread.id);
+        }
+      }
+      for (const row of batch) {
+        const summary = open.get(row.threadId);
+        if (!summary) continue;
+        const settled = summary.status === "idle" || summary.status === "error";
+        if (settled && summary.updatedAt <= row.reconcileUpdatedAt) continue;
+        const thread = await this.bb.sdk.threads.get({ threadId: row.threadId, signal });
+        const { undecided } = await this.recoverFailure(thread, row, signal, summary.hasPendingInteraction);
+        if (settled && !undecided && !summary.hasPendingInteraction) this.journal.advanceReconcileCursor(scope, row.threadId, row.taskId, 0, summary.updatedAt);
+      }
+    }
   }
 
   private async interactionAllowed(
@@ -2528,14 +2857,23 @@ export class Runner {
   }
 
   registerEvents() {
-    const run = (threadId: string, task: (tracked: Tracking) => Promise<void>, allowDone = false) => {
+    const run = (threadId: string, task: (tracked: Tracking) => Promise<void>, allowDone = false, hasQuestion = false) => {
       const scope = this.connection?.scope;
       return this.threadEvent(async () => {
         await this.restoreConnection();
         const activeScope = this.connection?.scope;
         if (!activeScope || (scope && scope !== activeScope)) return;
         const tracked = this.journal.tracked(activeScope, threadId);
+        if (tracked && canRecoverFailure(tracked)) {
+          const signal = AbortSignal.any([this.stop.signal, this.connectionStop.signal]);
+          await this.recoverFailure(await this.bb.sdk.threads.get({ threadId, signal }), tracked, signal, hasQuestion);
+          return;
+        }
         if (!tracked || (!isObservingTaskStatus(tracked.status) && !(allowDone && tracked.status === "done"))) return;
+        if (tracked.failedSeq !== null) {
+          const signal = AbortSignal.any([this.stop.signal, this.connectionStop.signal]);
+          if (await this.finishRecoveredTurn(await this.bb.sdk.threads.get({ threadId, signal }), tracked, signal)) return;
+        }
         await task(tracked);
       }).catch(error => {
         if (!this.stop.signal.aborted) {
@@ -2562,7 +2900,11 @@ export class Runner {
         await this.restoreConnection();
         const activeScope = this.connection?.scope;
         if (!activeScope || (scope && scope !== activeScope)) return;
-        const tracked = this.journal.tracked(activeScope, thread.id);
+        let tracked = this.journal.tracked(activeScope, thread.id);
+        if (tracked && await this.finishRecoveredTurn(thread, tracked, AbortSignal.any([this.stop.signal, this.connectionStop.signal]))) {
+          tracked = this.journal.tracked(activeScope, thread.id);
+        }
+        this.journal.closeRecovery(activeScope, thread.id);
         if (tracked && isObservingTaskStatus(tracked.status)) {
           await this.archived(thread, tracked);
         }
@@ -2592,7 +2934,7 @@ export class Runner {
           await this.interaction(thread, interaction);
         }
       }
-    }));
+    }, false, true));
   }
 
   private async reconcileAutomatedContinuations(scope: string, thread: Pick<Thread, "id" | "updatedAt">, tracked: Tracking, signal: AbortSignal) {
@@ -2658,6 +3000,7 @@ export class Runner {
     activeBackgroundIds: ReadonlySet<string>,
     extendedSync: boolean,
   ) {
+    await this.reconcileFailures(scope, targets, signal);
     const recoverable = this.journal.recoverableThreads(scope, onlyPullRequests);
     const eligiblePending = new Set<string>();
     for (const tracked of recoverable) {
@@ -2673,6 +3016,15 @@ export class Runner {
       const thread = (await this.bb.sdk.threads.list({ threadIds: [tracked.threadId], archived: false, signal }))[0]
         ?? (await this.bb.sdk.threads.list({ threadIds: [tracked.threadId], archived: true, signal }))[0];
       if (!thread) continue;
+      if (tracked.failedSeq !== null &&
+          await this.finishRecoveredTurn(await this.bb.sdk.threads.get({ threadId: thread.id, signal }), tracked, signal)) {
+        if (thread.archivedAt !== null) {
+          this.journal.closeRecovery(scope, thread.id);
+          const after = this.journal.tracked(scope, thread.id, tracked.taskId);
+          if (after && !after.waitingBackground && isObservingTaskStatus(after.status)) await this.reportArchived(thread, after);
+        }
+        continue;
+      }
       if (tracked.status === "queued" && tracked.followUpClaimId === null) {
         // The old failed turn can remain visible until the scheduled retry starts.
         if (thread.status === "idle" || thread.status === "error") continue;
