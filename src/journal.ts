@@ -482,6 +482,14 @@ export class Journal {
       .all(scope, row.threadId, row.taskId) as { id: number; followUpTextHash: string }[];
   }
 
+  legacyExecution(scope: string, row: Tracking, outboxId: string) {
+    const claim = this.db.prepare(`SELECT c.id FROM claim_keys k JOIN claims c ON c.id = k.claimId
+      WHERE k.scope = ? AND k.key = ? AND c.threadId = ? AND c.taskId = ? AND c.status = 'running'
+        AND c.followUpTextHash IS NULL AND c.startTitle IS NULL`)
+      .pluck().get(scope, `outbox:${outboxId}`, row.threadId, row.taskId) as number | undefined;
+    return claim && this.receiptDetails(claim).turnId;
+  }
+
   // Commit the check and the outbox decision together. Keep deduplication
   // keys even for discarded reports, so a reload cannot replay them.
   validateOwnership(scope: string, row: Tracking, commandSeq: number, privateSeq: number | undefined,

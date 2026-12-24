@@ -2091,23 +2091,46 @@ export class Runner {
         }
       }
     }
+    const earlierExecutions = new Map(pending.flatMap(({ report, trackingTurn }) => {
+      if (!report.outboxId || trackingTurn === row.turn) return [];
+      const turn = this.journal.legacyExecution(scope, row, report.outboxId);
+      return turn ? [[turn, report.outboxId] as const] : [];
+    }));
+    const earlierKeys = new Map<string, string>();
     let priorFailure = false;
+    let settled = false;
     for await (const page of this.eventPages({
-      threadId, types: ["turn/completed", "provider/error", "system/error"], beforeSeq: privateSeq ? String(privateSeq) : undefined, signal,
+      threadId, types: ["turn/completed", "provider/error", "system/error", "item/completed", "system/manager/user_message"],
+      beforeSeq: privateSeq ? String(privateSeq) : undefined, signal,
     }, "asc")) {
       for (const end of page) {
         if (end.seq < firstPrivate && (end.type === "provider/error" || end.type === "system/error" ||
             (end.type === "turn/completed" && end.data.status === "failed"))) priorFailure = true;
+        if (end.seq < firstPrivate && (end.type === "item/completed" || end.type === "system/manager/user_message")) {
+          // An idle event can precede turn/completed. Require BB to have
+          // recorded the same top-level reply before the private input.
+          const text = end.type === "system/manager/user_message" ? end.data.text :
+            end.data.item.type === "agentMessage" && !end.data.item.parentToolCallId ? end.data.item.text : undefined;
+          if (text) for (const { trackingTurn } of pending) {
+            replies.add(keyFor(`idle-pending:${trackingTurn}:${fingerprint(text)}`));
+          }
+        }
         if (end.type !== "turn/completed" || end.data.status !== "completed" || end.scope.kind !== "turn") continue;
         const bound = end.seq > commandSeq && end.scope.turnId === boundTurn;
-        if (end.seq >= firstPrivate && !bound) continue;
+        const earlier = earlierExecutions.get(end.scope.turnId);
+        if (end.seq >= firstPrivate && !bound && !(earlier && await this.automatedContinuation(threadId, end, signal))) continue;
         const text = await this.turnAssistantText(threadId, end, signal, bound ? commandSeq : undefined);
         const pr = parsePrReference(text ?? "");
         if (pr) sharedPrs.add(pr.prUrl);
-        for (const status of ["idle", "done", "running"]) replies.add(keyFor(`${status}:${end.seq}:${fingerprint(text)}`));
+        for (const status of ["idle", "done", "running"]) {
+          const key = keyFor(`${status}:${end.seq}:${fingerprint(text)}`);
+          if (end.seq >= firstPrivate && !bound && earlier) earlierKeys.set(key, earlier);
+          else replies.add(key);
+          if (end.seq > commandSeq && status !== "running" && this.journal.hasReport(scope, key)) settled = true;
+        }
       }
     }
-    return pending.map(({ id, key, report, trackingTurn, trackingIdleSeq: seq }) => {
+    const decisions = pending.map(({ id, key, report, trackingTurn, trackingIdleSeq: seq }) => {
       const current = trackingTurn === row.turn;
       const metadataOnly = !report.summary && !report.fullReport && !report.question && !report.pendingInteraction && !report.turnId;
       // Settling a shared task can be independent of any assistant reply.
@@ -2117,8 +2140,9 @@ export class Runner {
       if (metadataOnly && !report.prUrl && (!report.prState || knownPr || (row.prUrl && sharedPrs.has(row.prUrl))) &&
           (report.status === "idle" || report.status === "pr_opened" || report.status === "done")) return { id, report };
       if (key === keyFor("thread-removed")) return { id, report };
+      if (report.status === "failed" && metadataOnly && !report.prUrl) return { id, report };
       if (report.status === "failed" && ((current && row.failedSeq !== null && (privateSeq === undefined || row.failedSeq < privateSeq)) ||
-          (trackingTurn !== null && trackingTurn < row.turn && priorFailure && (!seq || seq < firstPrivate) &&
+          ((trackingTurn === null || trackingTurn <= row.turn) && priorFailure && (!seq || seq < firstPrivate) &&
             !report.fullReport && !report.prUrl && !report.turnId && !report.question &&
             (report.summary === defaultThreadFailure || [...providerFailures.values()].includes(report.summary ?? "") ||
               (report.summary && this.failureSummary(report.summary) === report.summary))))) return { id, report };
@@ -2129,18 +2153,35 @@ export class Runner {
         // before private work. A pending first announcement is not proof.
         const announced = report.prUrl === row.prUrl && row.prSeq > 0 && row.prSeq < firstPrivate &&
           !pending.some(entry => entry.id < id && entry.report.prUrl === report.prUrl);
+        if (announced && row.prRevision > 1 && this.journal.hasReport(scope, keyFor(`pr:${row.prRevision - 1}`)) &&
+            (report.status === "done" || report.status === "pr_opened")) return { id, report };
         for (let revision = 1; revision <= row.prRevision; revision++) {
           if (key !== keyFor(`pr:${revision}`)) continue;
           if (sharedPrs.has(report.prUrl) || (announced && revision > 1 &&
               this.journal.hasReport(scope, keyFor(`pr:${revision - 1}`)))) return { id, report };
         }
       }
-      if (!replies.has(key)) return { id };
+      if (!replies.has(key) && !(report.outboxId && earlierKeys.get(key) === report.outboxId)) return { id };
+      if (report.prUrl && report.prUrl === knownPr && seq === row.prSeq && seq < firstPrivate) return { id, report };
       // An ambient PR can belong to a different, private turn.
       return { id, report: report.prUrl && !sharedPrs.has(report.prUrl)
         ? { ...report, prUrl: undefined, prState: undefined, status: report.status === "running" ? "running" as const : "idle" as const }
         : report };
     });
+    // When the only queued completion is private, retire the still-running
+    // Context command with no text, PR, turn ID, or private report ID.
+    if (!settled && privateSeq && privateSeq <= Math.max(row.idleSeq, row.reconcileSeq) &&
+        !decisions.some(entry => entry.report && ["idle", "failed", "done", "pr_opened"].includes(entry.report.status))) {
+      const dropped = pending.findIndex((entry, i) => !decisions[i].report && entry.trackingTurn === row.turn &&
+        ["idle", "running", "done", "pr_opened"].includes(entry.report.status));
+      if (dropped >= 0) {
+        const reportId = keyFor(`idle:${privateSeq}:private-cleared`);
+        const report: Report = { contractVersion: version, taskId, externalThreadId: threadId, status: "idle",
+          outboxId: row.answerId ?? row.commandId ?? undefined, reportId };
+        decisions[dropped] = { id: pending[dropped].id, report };
+      }
+    }
+    return decisions;
   }
 
   // Check the whole interval since the last shared turn. A system or agent
@@ -2842,6 +2883,17 @@ export class Runner {
       if (boundary !== undefined) {
         const scope = this.connection?.scope;
         if (!scope) return false;
+        // A steer can change the diagnostic, but a failed Context turn
+        // still needs to settle as failed. Never attach a recovery window.
+        const [shared] = await this.bb.sdk.threads.events.list({
+          threadId: thread.id, types: ["turn/input/accepted", "turn/completed"], afterSeq: String(tracked.commandSeq ?? 0),
+          beforeSeq: String(boundary), limit: "1", order: "desc", signal,
+        });
+        if (shared?.type === "turn/input/accepted" && shared.scope.kind === "turn" &&
+            record?.scope.kind === "turn" && shared.scope.turnId === record.scope.turnId) {
+          return this.observe(thread, { status: "failed" }, `failed:${thread.latestAttentionAt}`,
+            undefined, tracked.taskId, { keepLaterTurnsInBb: true });
+        }
         if (thread.activeBackgroundAgentCount) {
           this.journal.setWaitingBackground(scope, thread.id, tracked.taskId, true, 0);
         } else {
