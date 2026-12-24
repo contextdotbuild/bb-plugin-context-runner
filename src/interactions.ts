@@ -61,7 +61,14 @@ export function sanitizeInteraction(row: Interaction, redact: Redact, hidden = f
 }
 
 export function waitingProgress(row: Interaction, redact: Redact, hidden = false): Progress {
-  const pendingInteraction = sanitizeInteraction(row, redact, hidden);
+  return interactionProgress(sanitizeInteraction(row, redact, hidden));
+}
+
+export function privateQuestionNotice(interactionId: string, turnId: string) {
+  return interactionProgress({ interactionId, turnId, kind: "other", answerableFromContext: false, summary: direct });
+}
+
+function interactionProgress(pendingInteraction: PendingInteraction): Progress {
   const question = pendingInteraction.questions?.map(q => q.prompt).join("\n") ||
     (pendingInteraction.answerableFromContext ? pendingInteraction.summary : undefined);
   return {

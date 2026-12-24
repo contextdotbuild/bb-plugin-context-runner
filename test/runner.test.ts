@@ -327,7 +327,7 @@ function fake(t: TestContext, fetcher: Fetch, options: {
     threadId, id: `event-${records.length + 1}`, seq: records.length + 1, createdAt: 1,
     scope: turnId ? { kind: "turn" as const, turnId } : { kind: "thread" as const },
   });
-  function requestTurn(threadId: string, input: SendInput, routing?: Partial<Pick<RequestData, "target" | "inputGroups" | "initiator" | "retryOfRequestId">>) {
+  function requestTurn(threadId: string, input: SendInput, routing?: Partial<Pick<RequestData, "target" | "inputGroups" | "initiator" | "retryOfRequestId" | "source">>) {
     const requestId = `request-${records.length + 1}`;
     records.push({ ...row(threadId), type: "client/turn/requested", data: {
       input, requestId, initiator: "user", senderThreadId: null, source: "tell", target: { kind: "new-turn" },
@@ -496,8 +496,8 @@ test("headless dynamically registers a public client, binds PKCE to the runner, 
   assert.equal(grant.get("code"), code);
   assert.equal(grant.get("resource"), runnerUrl);
   await cli("sync-now");
-  assert.deepEqual(observed.syncs[0], { ...fixture.sync, runnerVersion: "1.6.5", abilities: ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"] });
-  assert.equal(observed.clientVersion, "1.6.5");
+  assert.deepEqual(observed.syncs[0], { ...fixture.sync, runnerVersion: "1.6.6", abilities: ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"] });
+  assert.equal(observed.clientVersion, "1.6.6");
   observed.acceptedAccess = refreshedAccess;
   observed.rotatedRefresh = rotatedRefresh;
   await cli("sync-now");
@@ -6898,7 +6898,7 @@ test("Wave 1 negotiates a lightweight sync, refreshes inventory on changes and a
   await cli("sync-now");
   const first = observed.syncs.at(-1)!;
   assert.deepEqual(first.abilities, ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"]);
-  assert.equal(first.runnerVersion, "1.6.5");
+  assert.equal(first.runnerVersion, "1.6.6");
   assert.ok(first.openThreads);
   const lists = harness.inspection.sdk.callsTo("threads.list").length;
   clock.mock.mockImplementation(() => now + 59_999);
@@ -7277,10 +7277,10 @@ test("reads use the default sections and never pass arbitrary host paths to diff
 });
 
 test("BB turn becoming active after the spawn receipt reports its ID", async t => {
-  const { observed, harness, threads, cli, acceptTurn } = await waveHost(t);
+  const { observed, harness, threads, cli, requestTurn, acceptTurn } = await waveHost(t);
   observed.commands = fixture.commands.commands;
   await cli("sync-now");
-  acceptTurn("thr_new", "start", "late-turn");
+  acceptTurn("thr_new", requestTurn("thr_new", plain("Start"), { source: "spawn" }), "late-turn");
   await harness.behavior.emitThreadEvent("thread.active", { thread: threads.get("thr_new")! });
   assert.equal(observed.reports.at(-1)?.turnId, "late-turn");
   assert.equal(observed.reports.at(-1)?.status, "running");
@@ -7472,7 +7472,7 @@ for (const delivery of ["queue", "auto"] as const) {
     await cli("sync-now");
     const thread = threads.get("thr_new")!;
     const emit = harness.behavior.emitThreadEvent;
-    acceptTurn(thread.id, "start", "A");
+    acceptTurn(thread.id, requestTurn(thread.id, plain("Start"), { source: "spawn" }), "A");
     await emit("thread.active", { thread });
     assert.equal(observed.reports.at(-1)?.turnId, "A");
     let queued: SendInput = [];
@@ -8783,6 +8783,8 @@ test("a failure that names only the thread still checks every message in its tur
     const thread = { ...threads.get(id)!, status: "error" as const, updatedAt: 1796150000100, latestAttentionAt: 7 };
     threads.set(id, thread);
     await harness.behavior.emitThreadEvent("thread.failed", { thread, error: "Failed." });
+    assert.equal(observed.reports.at(-1)?.status, "failed");
+    if (mixed) assert.equal(observed.reports.at(-1)?.summary, undefined);
     const before = observed.attempts.length;
     acceptTurn(id, requestTurn(id, plain("Go on"), { initiator: "system" }), "recovery");
     finishTurn(id, "recovery", "The recovered result.");
@@ -9868,5 +9870,778 @@ for (const scenario of ["failed attempts", "interrupted settlement"] as const) {
     await cli("sync-now");
     assert.equal(observed.attempts.length, count);
     assert.doesNotMatch(JSON.stringify(observed.attempts), /PRIVATE_/);
+  });
+}
+
+async function acceptedStart(t: TestContext) {
+  const host = await waveHost(t);
+  const { observed, cli, requestTurn, acceptTurn } = host;
+  observed.commands = [waveStart];
+  await cli("sync-now");
+  observed.commands = [];
+  const id = "thr_new";
+  const request = requestTurn(id, plain("Approved brief"), { initiator: "agent", source: "spawn" });
+  acceptTurn(id, request, "original");
+  return { host, id };
+}
+
+for (const via of ["live", "reload", "missed idle"] as const) {
+  test(`a private steer before first idle keeps questions and later progress in BB via ${via}`, async t => {
+    const { host, id } = await acceptedStart(t);
+    const { observed, cli, harness, requestTurn, acceptTurn, finishTurn, threads, reload } = host;
+    const before = observed.attempts.length;
+    const target = { kind: "steer" as const, expectedTurnId: "original" };
+    acceptTurn(id, requestTurn(id, plain("PRIVATE_STEER"), { target }), "original");
+    const interaction = { ...question(id), turnId: "original" };
+    interaction.payload.questions[0].prompt = "PRIVATE_PROMPT";
+    interaction.payload.questions[0].options[0].label = "PRIVATE_OPTION";
+    const thread = threads.get(id)!;
+    if (via === "reload") {
+      const live = await reload();
+      live.sdk.stub("threads.list", ({ archived }: { archived?: boolean } = {}) => archived ? [] : [{ ...thread, hasPendingInteraction: true }]);
+      live.sdk.stub("threads.interactions.list", () => [interaction]);
+      await cli("sync-now");
+      assert.ok(live.inspection.sdk.callsTo("threads.interactions.list").length);
+    } else {
+      await harness.behavior.emitThreadEvent("interaction.pending", { thread, interaction });
+      await harness.behavior.emitThreadEvent("thread.active", { thread });
+    }
+    assert.deepEqual(observed.attempts.slice(before), []);
+    finishTurn(id, "original", "PRIVATE_REPLY");
+    const idle = () => ({ ...threads.get(id)!, status: "idle" as const, environmentId: "env_shared" });
+    threads.set(id, idle());
+    if (via === "live") await harness.behavior.emitThreadEvent("thread.idle", { thread: idle(), lastAssistantText: "PRIVATE_REPLY" });
+    acceptTurn(id, requestTurn(id, plain("Continue"), { initiator: "agent" }), "later");
+    finishTurn(id, "later", "PRIVATE_LATER");
+    const next = await reload();
+    next.sdk.stub("plugins.callRpc", () => ({ env_shared: { outcome: "available",
+      pullRequest: { url: "https://github.com/example/test/pull/99", state: "open" } } }));
+    await cli("sync-now");
+    const sent = observed.attempts.slice(before);
+    assert.deepEqual(sent.filter(row => row.status === "waiting_for_input"), []);
+    assert.doesNotMatch(JSON.stringify(sent), /PRIVATE_|pull\/99/);
+    assert.ok(host.storage.database().prepare("SELECT followUpClaimId FROM tracking WHERE threadId = ?").pluck().get(id));
+  });
+}
+
+// Reopen the SQLite layout predating the recovery and ownership columns.
+function asLegacyJournal(host: Awaited<ReturnType<typeof waveHost>>) {
+  const db = host.storage.database();
+  db.exec("DROP INDEX IF EXISTS tracking_unchecked; DROP INDEX IF EXISTS reports_unchecked");
+  for (const [table, names] of Object.entries({
+    tracking: ["commandSeq", "failedAt", "failedSeq", "failedTurnId", "failedRequestId", "recovering", "recoveredFollowUp", "prUnsent"],
+    reports: ["ownershipChecked"], claims: ["taskId"], runner_queued_followups: ["retryKey", "retryAfterSeq"],
+  })) {
+    const columns = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+    for (const name of names) if (columns.some(col => col.name === name)) db.exec(`ALTER TABLE ${table} DROP COLUMN ${name}`);
+  }
+}
+
+for (const scenario of ["queued 503", "acknowledged", "clean 503", "active"] as const) {
+  test(`legacy ownership upgrade validates progress before delivery: ${scenario}`, async t => {
+    const { host, id } = await acceptedStart(t);
+    const { observed, cli, harness, records, requestTurn, acceptTurn, finishTurn, threads, reload } = host;
+    const db = host.storage.database();
+    const privateWork = scenario === "queued 503" || scenario === "acknowledged";
+    if (scenario !== "active") {
+      finishTurn(id, "original", "Shared result.");
+      const thread = { ...threads.get(id)!, status: "idle" as const };
+      threads.set(id, thread);
+      await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Shared result." });
+      assert.equal(observed.reports.at(-1)?.summary, "Shared result.");
+      // 1.6.3 advanced both cursors across a missed manual turn. Hide its
+      // acceptance from the old observer only, then restore BB's actual log.
+      if (privateWork) {
+        acceptTurn(id, requestTurn(id, plain("PRIVATE_INPUT")), "manual");
+        finishTurn(id, "manual", "PRIVATE_MANUAL");
+      }
+      const manual = privateWork ? records.findLast(event => event.type === "turn/input/accepted") : undefined;
+      acceptTurn(id, requestTurn(id, plain("Continue"), { initiator: "system" }), "auto");
+      finishTurn(id, "auto", privateWork ? "PRIVATE_QUEUED" : "Shared continuation.");
+      if (manual) records.splice(records.indexOf(manual), 1);
+      if (scenario.endsWith("503")) observed.reportHttpStatus = 503;
+      await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(id)!, lastAssistantText: null });
+      if (manual) records.splice(manual.seq - 1, 0, manual);
+      const seq = records.at(-1)!.seq;
+      assert.equal(db.prepare("SELECT idleSeq FROM tracking").pluck().get(), seq);
+      if (scenario === "acknowledged") db.prepare("UPDATE tracking SET reconcileSeq = ?").run(seq);
+      assert.equal(db.prepare("SELECT count(*) FROM reports WHERE payload IS NOT NULL").pluck().get(), Number(scenario.endsWith("503")));
+    }
+    const before = observed.attempts.length;
+    asLegacyJournal(host);
+    if (scenario === "queued 503") {
+      // A command receipt can still be in the same outbox.
+      db.prepare("UPDATE reports SET payload = ? WHERE key = ?").run(JSON.stringify(observed.reports[0]), `ack:${waveStart.outboxId}`);
+    }
+    if (scenario !== "active") acceptTurn(id, requestTurn(id, plain("Continue"), { initiator: "agent" }), "later");
+    finishTurn(id, scenario === "active" ? "original" : "later", privateWork ? "PRIVATE_LATER" : "Shared final.");
+    threads.set(id, { ...threads.get(id)!, status: "idle", environmentId: privateWork ? "env_shared" : null });
+    const next = await reload();
+    next.sdk.stub("plugins.callRpc", () => ({ env_shared: { outcome: "available",
+      pullRequest: { url: "https://github.com/example/test/pull/99", state: "open" } } }));
+    await cli("sync-now");
+    const sent = observed.attempts.slice(before);
+    if (scenario === "queued 503") assert.deepEqual(sent.shift(), observed.reports[0]);
+    assert.deepEqual(sent.map(row => row.summary), privateWork ? [] :
+      scenario === "clean 503" ? ["Shared continuation.", "Shared final."] : ["Shared final."]);
+    assert.equal(host.storage.database().prepare("SELECT count(*) FROM reports WHERE payload IS NOT NULL").pluck().get(), 0);
+    assert.equal(Boolean(host.storage.database().prepare("SELECT followUpClaimId FROM tracking").pluck().get()), privateWork);
+    assert.equal(host.storage.database().prepare("SELECT commandSeq FROM tracking").pluck().get(), 0);
+  });
+}
+
+for (const delayed of [false, true]) {
+  test(`an immediate Context retry after private work reports only its own turn (delayed ID: ${delayed})`, async t => {
+    const host = await failedStart(t);
+    const { id, harness, observed, cli, lastRequest, startTurn, finishTurn, setThread, emit, reload } = host;
+    const original = lastRequest();
+    startTurn("manual", "user");
+    finishTurn(id, "manual", "PRIVATE_MANUAL");
+    setThread("idle", { environmentId: "env_shared" });
+    harness.sdk.stub("threads.retry", () => {
+      setThread("active");
+      if (delayed) return { ok: true, delivery: "sent", turnRequestId: original, attempt: 2 };
+      retryTurn(host, original, "retry-turn");
+      return { ok: true, delivery: "sent", turnRequestId: original, attempt: 2, turnId: "retry-turn" };
+    });
+    observed.commands = [operation("control", "retry", { externalThreadId: id, action: "retry" })];
+    await cli("sync-now");
+    observed.commands = [];
+    assert.equal(observed.reports.at(-1)?.recoveredFromFailed, true);
+    if (delayed) retryTurn(host, original, "retry-turn");
+    finishTurn(id, "retry-turn", "Shared retry.");
+    if (!delayed) {
+      await emit("thread.idle", "idle", "Shared retry.");
+      assert.equal(observed.reports.at(-1)?.summary, "Shared retry.");
+    }
+    startTurn("later", "system");
+    finishTurn(id, "later", "PRIVATE_LATER");
+    setThread("idle");
+    await reload();
+    await cli("sync-now");
+    assert.deepEqual(observed.attempts.filter(row => row.status === "idle").map(row => row.summary), ["Shared retry."]);
+    assert.doesNotMatch(JSON.stringify(observed.attempts), /PRIVATE_/);
+  });
+}
+
+for (const after of ["private input", "next command", "unavailable history"] as const) {
+  test(`legacy upgrade preserves an undelivered shared result before ${after}`, async t => {
+    const { host, id } = await acceptedStart(t);
+    const { observed, harness, requestTurn, acceptTurn, finishTurn, threads, cli, run, reload } = host;
+    finishTurn(id, "original", "Shared first.");
+    const thread = { ...threads.get(id)!, status: "idle" as const };
+    threads.set(id, thread);
+    observed.reportHttpStatus = 503;
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Shared first." });
+    const original = observed.attempts.at(-1)!;
+    assert.equal(original.summary, "Shared first.");
+    if (after === "private input") {
+      acceptTurn(id, requestTurn(id, plain("PRIVATE")), "manual");
+      finishTurn(id, "manual", "PRIVATE_REPLY");
+    } else if (after === "next command") {
+      observed.invalidReport = true;
+      observed.commands = [operation("message", "second", { externalThreadId: id })];
+      await run("sync-now");
+      observed.commands = [];
+      observed.invalidReport = false;
+      assert.equal(host.storage.database().prepare("SELECT turn FROM tracking").pluck().get(), 2);
+    }
+    asLegacyJournal(host);
+    const next = await reload();
+    if (after === "unavailable history") {
+      next.sdk.stub("threads.events.list", ({ threadId }: { threadId: string }) => {
+        if (threadId === id) throw new Error("History unavailable");
+        return [];
+      });
+      observed.commands = [operation("control", "other", { externalThreadId: "thr_existing", action: "compact" })];
+      next.sdk.stub("threads.compact", () => ({ ok: true }));
+      await cli("sync-now");
+      assert.equal(observed.reports.at(-1)?.outboxId, "other");
+      assert.equal(next.inspection.sdk.callsTo("threads.compact").length, 1);
+      assert.equal(observed.reports.some(row => row.reportId === original.reportId), false);
+      observed.commands = [];
+      await reload();
+    }
+    await cli("sync-now");
+    assert.deepEqual(observed.reports.filter(row => row.reportId === original.reportId), [original]);
+    assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE/);
+  });
+}
+
+for (const queued of [false, true]) {
+  test(`a native answer keeps its dispatch boundary through a 1.6.5 upgrade (queued: ${queued})`, async t => {
+    const host = await waveHost(t);
+    const { observed, cli, harness, requestTurn, acceptTurn, finishTurn, threads, reload } = host;
+    const id = "thr_existing";
+    const interaction = question(id);
+    acceptTurn(id, requestTurn(id, plain("BB request")), interaction.turnId);
+    harness.sdk.stub("threads.interactions.list", () => [interaction]);
+    harness.sdk.stub("threads.interactions.resolve", () => ({ ...interaction, status: "resolved" }));
+    observed.commands = [{ ...fixture.v14.commands.commands[0], externalThreadId: id,
+      interactionResponse: { kind: "user_question", answers: [{ questionId: "branch", text: "release" }] } }];
+    await cli("sync-now");
+    observed.commands = [];
+    finishTurn(id, interaction.turnId, "Shared answer.");
+    threads.set(id, { ...threads.get(id)!, status: "idle" });
+    if (queued) {
+      observed.reportHttpStatus = 503;
+      await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(id)!, lastAssistantText: "Shared answer." });
+      assert.equal(observed.attempts.at(-1)?.status, "idle");
+    }
+    host.storage.database().exec("UPDATE tracking SET commandSeq = NULL; UPDATE reports SET ownershipChecked = 0");
+    await reload();
+    await cli("sync-now");
+    if (queued) assert.deepEqual(observed.reports.at(-1), observed.attempts.at(-2));
+    assert.equal(observed.reports.at(-1)?.summary, "Shared answer.");
+  });
+}
+
+for (const queued of [false, true]) {
+  test(`a retry after private input forwards its first question with a delayed ID (queued: ${queued})`, async t => {
+    const host = await failedStart(t);
+    const { observed, cli, harness, lastRequest, startTurn, finishTurn, id, setThread, reload } = host;
+    const original = lastRequest();
+    startTurn("manual", "user");
+    finishTurn(id, "manual", "PRIVATE");
+    setThread("idle");
+    const sendAt = Date.now() + 60_000;
+    const entry = makeQueueEntry({ threadId: id, id: "queue", sendAt,
+      payload: { kind: "retry", retryOfTurnRequestId: original, attempt: 2, reason: "Retry" } });
+    harness.sdk.stub("threads.queuedMessages.list", () => [entry]);
+    harness.sdk.stub("threads.retry", () => {
+      if (!queued) setThread("active");
+      return queued ? { ok: true, delivery: "queued", turnRequestId: original, attempt: 2,
+        queuedMessageId: entry.id, sendAt, waitingOn: { kind: "time" } }
+        : { ok: true, delivery: "sent", turnRequestId: original, attempt: 2 };
+    });
+    observed.commands = [operation("control", "retry", { externalThreadId: id, action: "retry",
+      ...(queued ? { controlParams: { sendAt } } : {}) })];
+    await cli("sync-now");
+    observed.commands = [];
+    if (queued) host.storage.database().prepare("UPDATE tracking SET commandSeq = NULL, recoveredFollowUp = 0").run();
+    const live = queued ? await reload() : harness;
+    retryTurn(host, original, "retry");
+    await live.behavior.emitThreadEvent("interaction.pending", { thread: setThread("active"), interaction: { ...question(id), turnId: "retry" } });
+    assert.equal(observed.reports.at(-1)?.status, "waiting_for_input");
+    assert.equal(observed.reports.at(-1)?.turnId, "retry");
+    assert.doesNotMatch(JSON.stringify(observed.attempts), /PRIVATE/);
+  });
+}
+
+for (const outcome of ["PR", "linked PR", "failure", "early failure", "removed", "preliminary"] as const) {
+  test(`legacy upgrade keeps verified ${outcome} progress queued before private work`, async t => {
+    const { host, id } = await acceptedStart(t);
+    const { observed, harness, requestTurn, acceptTurn, finishTurn, failTurn, threads, cli, reload } = host;
+    observed.reportHttpStatus = 503;
+    if (outcome.endsWith("failure")) {
+      failTurn(id, "original");
+      await harness.behavior.emitThreadEvent("thread.failed", { thread: { ...threads.get(id)!, status: "error" }, error: "Failed." });
+    } else {
+      if (outcome === "removed") harness.sdk.stub("threads.queuedMessages.list", () => {
+        throw Object.assign(new Error("Missing"), { code: "thread_not_found" });
+      });
+      const url = "https://github.com/example/test/pull/97";
+      const text = outcome === "PR" ? `Opened ${url}` : "Prepared for review.";
+      finishTurn(id, "original", text);
+      if (outcome === "preliminary") host.records.pop();
+      if (outcome === "linked PR") harness.sdk.stub("plugins.callRpc", () => ({
+        env_shared: { outcome: "available", pullRequest: { url, state: "open" } },
+      }));
+      await harness.behavior.emitThreadEvent("thread.idle", {
+        thread: { ...threads.get(id)!, status: "idle", environmentId: "env_shared" }, lastAssistantText: text,
+      });
+    }
+    const pending = observed.attempts.at(-1)!;
+    assert.equal(pending.status, outcome.endsWith("PR") ? "pr_opened" : outcome === "preliminary" ? "idle" : "failed");
+    if (outcome.endsWith("PR")) assert.match(String(pending.prUrl), /pull\/97/);
+    acceptTurn(id, requestTurn(id, plain("PRIVATE")), "manual");
+    finishTurn(id, "manual", "PRIVATE_REPLY");
+    host.storage.database().exec("UPDATE tracking SET commandSeq = NULL; UPDATE reports SET ownershipChecked = 0");
+    if (outcome === "early failure") asLegacyJournal(host);
+    const live = await reload();
+    if (outcome === "removed") {
+      threads.delete(id);
+      live.sdk.stub("threads.events.list", () => { throw Object.assign(new Error("Missing"), { code: "thread_not_found" }); });
+    }
+    await cli("sync-now");
+    assert.deepEqual(observed.reports.filter(row => row.reportId === pending.reportId), [pending]);
+    assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE/);
+  });
+}
+
+for (const reply of ["", "After dispatch."]) {
+  test(`a native answer excludes earlier text and ambient PRs with reply '${reply}'`, async t => {
+    const { observed, cli, harness, requestTurn, acceptTurn, records, finishTurn, threads } = await waveHost(t);
+    const id = "thr_existing";
+    const interaction = question(id);
+    acceptTurn(id, requestTurn(id, plain("Private request")), interaction.turnId);
+    finishTurn(id, interaction.turnId, "PRIVATE_BEFORE_ANSWER");
+    records.pop(); // The same turn pauses for a question instead of completing.
+    harness.sdk.stub("threads.interactions.list", () => [interaction]);
+    harness.sdk.stub("threads.interactions.resolve", () => ({ ...interaction, status: "resolved" }));
+    harness.sdk.stub("plugins.callRpc", () => ({ env_private: { outcome: "available",
+      pullRequest: { url: "https://github.com/example/test/pull/98", state: "open" } } }));
+    observed.commands = [{ ...fixture.v14.commands.commands[0], externalThreadId: id,
+      interactionResponse: { kind: "user_question", answers: [{ questionId: "branch", text: "release" }] } }];
+    await cli("sync-now");
+    observed.commands = [];
+    finishTurn(id, interaction.turnId, reply);
+    const thread = { ...threads.get(id)!, status: "idle" as const, environmentId: "env_private" };
+    threads.set(id, thread);
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: reply || "PRIVATE_BEFORE_ANSWER" });
+    assert.equal(observed.reports.at(-1)?.status, "idle");
+    assert.equal(observed.reports.at(-1)?.summary, reply || undefined);
+    assert.doesNotMatch(JSON.stringify(observed.attempts), /PRIVATE_|pull\/98/);
+  });
+}
+
+for (const kind of ["PR refresh", "linked PR refresh", "addendum", "settlement", "question", "archive"] as const) {
+  test(`mixed journal retains queued shared ${kind} through upgrade`, async t => {
+    const { host, id } = await acceptedStart(t);
+    const { observed, cli, harness, requestTurn, acceptTurn, finishTurn, threads, reload } = host;
+    const thread = { ...threads.get(id)!, status: "idle" as const, environmentId: "env_shared" };
+    threads.set(id, thread);
+    const idle = async (text: string) => harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: text });
+    const url = "https://github.com/example/test/pull/97";
+    if (kind === "settlement") {
+      acceptTurn(id, requestTurn(id, plain("PRIVATE_STEER"), { target: { kind: "steer", expectedTurnId: "original" } }), "original");
+      finishTurn(id, "original", "PRIVATE_TEXT");
+      observed.reportHttpStatus = 503;
+      await idle("PRIVATE_TEXT");
+      assert.equal(observed.attempts.at(-1)?.status, "idle");
+    } else {
+      if (kind === "linked PR refresh") {
+        harness.sdk.stub("plugins.callRpc", () => ({ env_shared: { outcome: "available", pullRequest: { url, state: "open" } } }));
+      }
+      const text = kind === "addendum" ? `Merged ${url}` : kind === "PR refresh" ? `Opened ${url}` : "Ready.";
+      finishTurn(id, "original", text);
+      await idle(text);
+      if (kind === "archive") {
+        acceptTurn(id, requestTurn(id, plain("PRIVATE_WORK")), "manual");
+        finishTurn(id, "manual", "PRIVATE_TEXT");
+        observed.reportHttpStatus = 503;
+        threads.set(id, { ...thread, archivedAt: 123 });
+        await harness.behavior.emitThreadEvent("thread.archived", { thread: threads.get(id)! });
+        assert.equal(observed.attempts.at(-1)?.archived, true);
+      } else if (kind === "question") {
+        acceptTurn(id, requestTurn(id, plain("PRIVATE_WORK")), "manual");
+        finishTurn(id, "manual", "PRIVATE_TEXT");
+        harness.sdk.stub("threads.send", ({ input }: Parameters<Sdk["threads"]["send"]>[0]) => {
+          acceptTurn(id, requestTurn(id, input), "follow");
+          return { ok: true, delivery: "sent" };
+        });
+        observed.commands = [operation("message", "follow", { externalThreadId: id })];
+        await cli("sync-now");
+        observed.commands = [];
+        observed.reportHttpStatus = 503;
+        await harness.behavior.emitThreadEvent("interaction.pending", { thread, interaction: { ...question(id), turnId: "follow" } });
+        assert.equal(observed.attempts.at(-1)?.status, "waiting_for_input");
+      } else {
+        observed.reportHttpStatus = 503;
+        if (kind === "addendum") {
+          acceptTurn(id, requestTurn(id, plain("Check"), { initiator: "system" }), "check");
+          finishTurn(id, "check", "Shared verification.");
+          await idle("Shared verification.");
+          assert.equal(observed.attempts.at(-1)?.summary, "Shared verification.");
+        } else {
+          harness.sdk.stub("plugins.callRpc", () => ({ env_shared: { outcome: "available", pullRequest: { url, state: "merged" } } }));
+          await idle(text);
+          assert.equal(observed.attempts.at(-1)?.prState, "merged");
+        }
+        acceptTurn(id, requestTurn(id, plain("PRIVATE_WORK")), "manual");
+        finishTurn(id, "manual", "PRIVATE_TEXT");
+      }
+    }
+    const pending = observed.attempts.at(-1)!;
+    host.storage.database().exec("UPDATE tracking SET commandSeq = NULL; UPDATE reports SET ownershipChecked = 0");
+    await reload();
+    await cli("sync-now");
+    assert.deepEqual(observed.reports.filter(row => row.reportId === pending.reportId), [pending]);
+    assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE_/);
+  });
+}
+
+for (const kind of ["later command", "answer", "mixed completion", "mixed failure"] as const) {
+  test(`mixed journal verifies each queued follow-up by its original claim after ${kind}`, async t => {
+    const host = await waveHost(t);
+    const { cli, observed, harness, requestTurn, acceptTurn, finishTurn, failTurn, threads, reload, run } = host;
+    const id = "thr_existing";
+    const thread = { ...threads.get(id)!, status: "idle" as const };
+    threads.set(id, thread);
+    acceptTurn(id, requestTurn(id, plain("PRIVATE_WORK")), "manual");
+    finishTurn(id, "manual", "PRIVATE_TEXT");
+    harness.sdk.stub("threads.send", ({ input }: Parameters<Sdk["threads"]["send"]>[0]) => {
+      acceptTurn(id, requestTurn(id, input), "follow");
+      return { ok: true, delivery: "sent" };
+    });
+    observed.commands = [operation("message", "first", { externalThreadId: id })];
+    await cli("sync-now");
+    observed.commands = [];
+    if (kind === "answer") {
+      const interaction = { ...question(id), turnId: "follow" };
+      await harness.behavior.emitThreadEvent("interaction.pending", { thread, interaction });
+      harness.sdk.stub("threads.interactions.list", () => [interaction]);
+      harness.sdk.stub("threads.interactions.resolve", () => ({ ...interaction, status: "resolved" }));
+      observed.commands = [{ ...fixture.v14.commands.commands[0], taskId: waveStart.taskId, externalThreadId: id,
+        expectedTurnId: "follow", interactionResponse: { kind: "user_question", answers: [{ questionId: "branch", text: "release" }] } }];
+      await cli("sync-now");
+      observed.commands = [];
+    } else if (kind !== "later command") {
+      acceptTurn(id, requestTurn(id, plain("PRIVATE_STEER"), { target: { kind: "steer", expectedTurnId: "follow" } }), "follow");
+    }
+    observed.reportHttpStatus = 503;
+    if (kind === "mixed failure") {
+      failTurn(id, "follow");
+      await harness.behavior.emitThreadEvent("thread.failed", { thread: { ...thread, status: "error" }, error: "PRIVATE_ERROR" });
+    } else {
+      const text = kind === "later command" || kind === "answer" ? "Shared result." : "PRIVATE_OUTPUT";
+      finishTurn(id, "follow", text);
+      await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: text });
+    }
+    const pending = observed.attempts.at(-1)!;
+    assert.equal(pending.status, kind === "mixed failure" ? "failed" : "idle");
+    if (kind === "answer") {
+      assert.equal(pending.outboxId, fixture.v14.commands.commands[0].outboxId);
+      assert.equal(pending.summary, "Shared result.");
+    }
+    if (kind === "later command") {
+      assert.equal(pending.summary, "Shared result.");
+      observed.invalidReport = true;
+      observed.commands = [operation("message", "second", { externalThreadId: id })];
+      await run("sync-now");
+      observed.commands = [];
+      observed.invalidReport = false;
+      assert.equal(host.storage.database().prepare("SELECT turn FROM tracking").pluck().get(), 2);
+    }
+    host.storage.database().exec("UPDATE tracking SET commandSeq = NULL; UPDATE reports SET ownershipChecked = 0");
+    await reload();
+    await cli("sync-now");
+    assert.deepEqual(observed.reports.filter(row => row.reportId === pending.reportId), [pending]);
+    assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE_/);
+  });
+}
+
+test("a private steer before first idle also suppresses the failure diagnostic", async t => {
+  const { host, id } = await acceptedStart(t);
+  const { harness, threads, observed, acceptTurn, requestTurn, failTurn } = host;
+  acceptTurn(id, requestTurn(id, plain("PRIVATE_STEER")), "original");
+  failTurn(id, "original");
+  await harness.behavior.emitThreadEvent("thread.failed", { thread: { ...threads.get(id)!, status: "error" }, error: "Permission denied" });
+  assert.equal(observed.reports.at(-1)?.status, "failed");
+  assert.equal(observed.reports.at(-1)?.summary, undefined);
+});
+
+for (const kind of ["failure", "background", "open PR", "merged PR"] as const) {
+  test(`mixed journal keeps the original ${kind} settlement`, async t => {
+    const { host, id } = await acceptedStart(t);
+    const { cli, run, harness, observed, requestTurn, acceptTurn, failTurn, finishTurn, threads, reload } = host;
+    const idle = { ...threads.get(id)!, status: "idle" as const, environmentId: kind === "merged PR" ? "env_shared" : null };
+    if (kind === "failure") {
+      failTurn(id, "original");
+      observed.reportHttpStatus = 503;
+      await harness.behavior.emitThreadEvent("thread.failed", { thread: { ...idle, status: "error" }, error: "Failed." });
+    } else {
+      const text = kind.endsWith("PR") ? "Opened https://github.com/example/test/pull/86" : "Checking.";
+      finishTurn(id, "original", text);
+      await harness.behavior.emitThreadEvent("thread.idle", { thread: { ...idle, activeBackgroundAgentCount: 1 }, lastAssistantText: text });
+      assert.equal(observed.reports.at(-1)?.status, "running");
+    }
+    acceptTurn(id, requestTurn(id, plain("PRIVATE")), "manual");
+    if (kind === "background" || kind === "merged PR") failTurn(id, "manual");
+    else finishTurn(id, "manual", "PRIVATE_TEXT");
+    threads.set(id, { ...idle, status: kind === "background" || kind === "merged PR" ? "error" : "idle" });
+    if (kind === "failure") {
+      observed.invalidReport = true;
+      observed.commands = [operation("message", "next", { externalThreadId: id })];
+      await run("sync-now");
+      observed.commands = [];
+      observed.invalidReport = false;
+      assert.equal(host.storage.database().prepare("SELECT turn FROM tracking").pluck().get(), 2);
+    } else {
+      observed.reportHttpStatus = 503;
+      if (kind === "merged PR") harness.sdk.stub("plugins.callRpc", () => ({
+        env_shared: { outcome: "available", pullRequest: { url: "https://github.com/example/test/pull/86", state: "merged" } },
+      }));
+      if (kind === "background" || kind === "merged PR") await run("sync-now");
+      else await harness.behavior.emitThreadEvent("thread.idle", { thread: idle, lastAssistantText: "PRIVATE_TEXT" });
+    }
+    const pending = observed.attempts.findLast(row => row.status === (kind === "failure" ? "failed" : kind === "open PR" ? "pr_opened" : kind === "merged PR" ? "done" : "idle"))!;
+    assert.ok(pending);
+    host.storage.database().exec("UPDATE tracking SET commandSeq = NULL; UPDATE reports SET ownershipChecked = 0");
+    await reload();
+    await cli("sync-now");
+    assert.deepEqual(observed.reports.filter(row => row.reportId === pending.reportId), [pending]);
+    assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE/);
+  });
+}
+
+test("mixed journal settles a still-running start without replaying its queued private completion", async t => {
+  const { host, id } = await acceptedStart(t);
+  const { observed, cli, requestTurn, acceptTurn, finishTurn, records, threads, harness, reload } = host;
+  acceptTurn(id, requestTurn(id, plain("PRIVATE_STEER")), "original");
+  const manual = records.at(-1)!;
+  finishTurn(id, "original", "PRIVATE_REPLY");
+  records.splice(records.indexOf(manual), 1);
+  const idle = { ...threads.get(id)!, status: "idle" as const };
+  threads.set(id, idle);
+  observed.reportHttpStatus = 503;
+  await harness.behavior.emitThreadEvent("thread.idle", { thread: idle, lastAssistantText: "PRIVATE_REPLY" });
+  assert.equal(observed.attempts.at(-1)?.summary, "PRIVATE_REPLY");
+  records.splice(manual.seq - 1, 0, manual);
+  asLegacyJournal(host);
+  const before = observed.attempts.length;
+  await reload();
+  await cli("sync-now");
+  await cli("sync-now");
+  assert.deepEqual(observed.attempts.slice(before).map(row => [row.status, row.summary, row.turnId, row.prUrl]),
+    [["idle", undefined, undefined, undefined]]);
+});
+
+test("mixed journal preserves an answered turn after another message takes over", async t => {
+  const host = await waveHost(t);
+  const { observed, cli, harness, requestTurn, acceptTurn, finishTurn, threads, reload, run } = host;
+  const id = "thr_existing";
+  const interaction = question(id);
+  acceptTurn(id, requestTurn(id, plain("PRIVATE_WORK")), "manual");
+  finishTurn(id, "manual", "PRIVATE_REPLY");
+  acceptTurn(id, requestTurn(id, plain("Choose"), { initiator: "agent" }), interaction.turnId);
+  harness.sdk.stub("threads.interactions.list", () => [interaction]);
+  harness.sdk.stub("threads.interactions.resolve", () => ({ ...interaction, status: "resolved" }));
+  observed.commands = [{ ...fixture.v14.commands.commands[0], taskId: waveStart.taskId, externalThreadId: id,
+    interactionResponse: { kind: "user_question", answers: [{ questionId: "branch", text: "release" }] } }];
+  await cli("sync-now");
+  finishTurn(id, interaction.turnId, "Answered.");
+  threads.set(id, { ...threads.get(id)!, status: "idle" });
+  observed.reportHttpStatus = 503;
+  await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(id)!, lastAssistantText: "Answered." });
+  const pending = observed.attempts.at(-1)!;
+  assert.equal(pending.summary, "Answered.");
+  observed.invalidReport = true;
+  observed.commands = [operation("message", "next", { externalThreadId: id })];
+  await run("sync-now");
+  observed.commands = [];
+  observed.invalidReport = false;
+  assert.equal(host.storage.database().prepare("SELECT turn FROM tracking").pluck().get(), 2);
+  host.storage.database().exec("UPDATE tracking SET commandSeq = NULL; UPDATE reports SET ownershipChecked = 0");
+  await reload();
+  await cli("sync-now");
+  assert.deepEqual(observed.reports.filter(row => row.reportId === pending.reportId), [pending]);
+  assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE/);
+});
+
+test("mixed journal strips a private failure diagnostic and still settles the failed start", async t => {
+  const { host, id } = await acceptedStart(t);
+  const { observed, cli, requestTurn, acceptTurn, failTurn, records, threads, harness, reload } = host;
+  acceptTurn(id, requestTurn(id, plain("PRIVATE_STEER")), "original");
+  const manual = records.at(-1)!;
+  failTurn(id, "original");
+  records.splice(records.indexOf(manual), 1);
+  observed.reportHttpStatus = 503;
+  await harness.behavior.emitThreadEvent("thread.failed", { thread: { ...threads.get(id)!, status: "error" }, error: "Permission denied" });
+  assert.ok(observed.attempts.at(-1)?.summary);
+  records.splice(manual.seq - 1, 0, manual);
+  asLegacyJournal(host);
+  await reload();
+  await cli("sync-now");
+  assert.equal(observed.reports.at(-1)?.status, "failed");
+  assert.equal(observed.reports.at(-1)?.summary, undefined);
+});
+
+test("mixed journal validates queued linked PR revisions even after a prior upgrade", async t => {
+  const { host, id } = await acceptedStart(t);
+  const { observed, cli, requestTurn, acceptTurn, finishTurn, threads, harness, reload } = host;
+  const thread = { ...threads.get(id)!, status: "idle" as const, environmentId: "env_shared" };
+  threads.set(id, thread);
+  finishTurn(id, "original", "Ready for review.");
+  const url = "https://github.com/example/test/pull/123";
+  for (const state of ["open", "merged"]) {
+    harness.sdk.stub("plugins.callRpc", () => ({ env_shared: { outcome: "available", pullRequest: { url, state } } }));
+    observed.reportHttpStatus = 503;
+    await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Ready for review." });
+  }
+  acceptTurn(id, requestTurn(id, plain("PRIVATE_WORK")), "manual");
+  finishTurn(id, "manual", "PRIVATE_REPLY");
+  host.storage.database().exec("UPDATE reports SET ownershipChecked = 0");
+  await reload();
+  await cli("sync-now");
+  assert.deepEqual(observed.reports.filter(row => row.prUrl === url).map(row => row.prState), ["open", "merged"]);
+  assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE/);
+});
+
+test("a private steer before first idle preserves a failed completion without a separate error", async t => {
+  const { host, id } = await acceptedStart(t);
+  const { harness, threads, observed, acceptTurn, requestTurn, failTurn, records } = host;
+  acceptTurn(id, requestTurn(id, plain("PRIVATE_STEER")), "original");
+  failTurn(id, "original");
+  records.splice(-3, 2);
+  await harness.behavior.emitThreadEvent("thread.failed", { thread: { ...threads.get(id)!, status: "error" }, error: "Permission denied" });
+  assert.equal(observed.reports.at(-1)?.status, "failed");
+  assert.equal(observed.reports.at(-1)?.summary, undefined);
+});
+
+for (const queued of [false, true]) {
+  test(`mixed journal settles after the last shared background update (queued: ${queued})`, async t => {
+    const { host, id } = await acceptedStart(t);
+    const { observed, cli, requestTurn, acceptTurn, finishTurn, records, threads, harness, reload } = host;
+    const idle = { ...threads.get(id)!, status: "idle" as const };
+    if (queued) {
+      observed.invalidReport = true;
+      await harness.behavior.emitThreadEvent("thread.active", { thread: threads.get(id)! });
+    }
+    finishTurn(id, "original", "Shared progress.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: { ...idle, activeBackgroundAgentCount: 1 }, lastAssistantText: null });
+    host.storage.database().exec("UPDATE tracking SET reconcileSeq = idleSeq");
+    acceptTurn(id, requestTurn(id, plain("PRIVATE_INPUT")), "manual");
+    finishTurn(id, "manual", "PRIVATE_REPLY");
+    const manual = records.findLast(event => event.type === "turn/input/accepted")!;
+    acceptTurn(id, requestTurn(id, plain("Continue"), { initiator: "agent" }), "auto");
+    finishTurn(id, "auto", "PRIVATE_LATER");
+    records.splice(records.indexOf(manual), 1);
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: { ...idle, activeBackgroundAgentCount: queued ? 0 : 1 }, lastAssistantText: null,
+    });
+    records.splice(manual.seq - 1, 0, manual);
+    threads.set(id, idle);
+    observed.invalidReport = false;
+    asLegacyJournal(host);
+    const before = observed.attempts.length;
+    await reload();
+    await cli("sync-now");
+    const updates = observed.attempts.slice(before);
+    assert.equal(updates.at(-1)?.status, "idle");
+    assert.equal(updates.at(-1)?.summary, undefined);
+    assert.equal(updates.filter(row => row.summary === "Shared progress.").length, Number(queued));
+    assert.doesNotMatch(JSON.stringify(updates), /PRIVATE/);
+  });
+}
+
+test("legacy ownership closes disabled recoveries before the first history check", async t => {
+  const host = await failedStart(t);
+  const { observed, cli, reload, startTurn, finishTurn, setThread, id } = host;
+  host.storage.database().exec("UPDATE tracking SET commandSeq = NULL");
+  observed.disabledTargetIds = [project.id];
+  await reload();
+  await cli("sync-now");
+  observed.disabledTargetIds = [];
+  startTurn("later", "agent");
+  finishTurn(id, "later", "PRIVATE_LATER");
+  setThread("idle");
+  await cli("sync-now");
+  assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE/);
+});
+
+for (const queued of [true, false]) {
+  test(`legacy ownership reports a missing thread exactly once (queued: ${queued})`, async t => {
+    const { host, id } = await acceptedStart(t);
+    const { observed, cli, reload, threads } = host;
+    if (queued) {
+      host.finishTurn(id, "original", "Gone.");
+      observed.reportHttpStatus = 503;
+      await host.harness.behavior.emitThreadEvent("thread.idle", {
+        thread: { ...threads.get(id)!, status: "idle" }, lastAssistantText: "Gone.",
+      });
+      assert.equal(observed.attempts.at(-1)?.status, "idle");
+    }
+    asLegacyJournal(host);
+    const live = await reload();
+    threads.delete(id);
+    live.sdk.stub("threads.events.list", () => { throw Object.assign(new Error("Missing"), { code: "thread_not_found" }); });
+    await cli("sync-now");
+    await cli("sync-now");
+    assert.deepEqual(observed.reports.map(row => row.status), ["running", "failed"]);
+    assert.equal(host.storage.database().prepare("SELECT status FROM tracking").pluck().get(), "failed");
+  });
+}
+
+for (const steer of [false, true]) {
+  test(`a native answer failure never shares later automation (private steer: ${steer})`, async t => {
+    const { observed, cli, harness, requestTurn, acceptTurn, finishTurn, failTurn, exitTurn, threads, reload } = await waveHost(t);
+    const id = "thr_existing";
+    const interaction = question(id);
+    acceptTurn(id, requestTurn(id, plain("BB request")), interaction.turnId);
+    harness.sdk.stub("threads.interactions.list", () => [interaction]);
+    harness.sdk.stub("threads.interactions.resolve", () => ({ ...interaction, status: "resolved" }));
+    observed.commands = [{ ...fixture.v14.commands.commands[0], externalThreadId: id,
+      interactionResponse: { kind: "user_question", answers: [{ questionId: "branch", text: "release" }] } }];
+    await cli("sync-now");
+    observed.commands = [];
+    if (steer) {
+      acceptTurn(id, requestTurn(id, plain("PRIVATE_STEER")), interaction.turnId);
+      exitTurn(id, interaction.turnId);
+    } else failTurn(id, interaction.turnId);
+    const thread = { ...threads.get(id)!, status: "error" as const };
+    threads.set(id, thread);
+    await harness.behavior.emitThreadEvent("thread.failed", { thread, error: "Permission denied" });
+    assert.equal(observed.reports.at(-1)?.status, "failed");
+    if (steer) assert.equal(observed.reports.at(-1)?.summary, undefined);
+    const before = observed.attempts.length;
+    acceptTurn(id, requestTurn(id, plain("Continue"), { initiator: "agent" }), "later");
+    finishTurn(id, "later", "PRIVATE_RESULT");
+    threads.set(id, { ...thread, status: "idle" });
+    await reload();
+    await cli("sync-now");
+    assert.equal(observed.attempts.length, before);
+  });
+}
+
+test("a private steer before first idle cannot hide a preceding shared failure", async t => {
+  const { host, id } = await acceptedStart(t);
+  const { cli, observed, threads, acceptTurn, requestTurn, failTurn } = host;
+  failTurn(id, "original");
+  acceptTurn(id, requestTurn(id, plain("PRIVATE_INPUT")), "manual");
+  failTurn(id, "manual");
+  threads.set(id, { ...threads.get(id)!, status: "error" });
+  await host.reload();
+  await cli("sync-now");
+  assert.equal(observed.reports.at(-1)?.status, "failed");
+  assert.equal(observed.reports.at(-1)?.summary, undefined);
+});
+
+for (const scenario of ["waiting", "recovering"] as const) {
+  test(`legacy ownership keeps the approved follow-up ${scenario} across reload`, async t => {
+    const host = await waveHost(t);
+    const { observed, cli, harness, requestTurn, acceptTurn, finishTurn, failTurn, threads, reload } = host;
+    const id = "thr_existing";
+    const thread = { ...threads.get(id)!, status: "idle" as const };
+    threads.set(id, thread);
+    acceptTurn(id, requestTurn(id, plain("PRIVATE_WORK")), "manual");
+    finishTurn(id, "manual", "PRIVATE_TEXT");
+    harness.sdk.stub("threads.send", ({ input }: Parameters<Sdk["threads"]["send"]>[0]) => {
+      acceptTurn(id, requestTurn(id, input), "follow");
+      return { ok: true, delivery: "sent" };
+    });
+    observed.commands = [operation("message", "first", { externalThreadId: id })];
+    await cli("sync-now");
+    observed.commands = [];
+    if (scenario === "waiting") {
+      acceptTurn(id, requestTurn(id, plain("PRIVATE_STEER")), "follow");
+      finishTurn(id, "follow", "PRIVATE_MIXED");
+      const busy = { ...thread, activeBackgroundAgentCount: 1 };
+      threads.set(id, busy);
+      await harness.behavior.emitThreadEvent("thread.idle", { thread: busy, lastAssistantText: "PRIVATE_MIXED" });
+    } else {
+      failTurn(id, "follow");
+      await harness.behavior.emitThreadEvent("thread.failed", { thread: { ...thread, status: "error" }, error: "Failed." });
+      acceptTurn(id, requestTurn(id, plain("Continue"), { initiator: "agent" }), "recover");
+      const active = { ...thread, status: "active" as const };
+      threads.set(id, active);
+      observed.reportHttpStatus = 503;
+      await harness.behavior.emitThreadEvent("thread.active", { thread: active });
+      assert.equal(observed.attempts.at(-1)?.recoveredFromFailed, true);
+    }
+    const before = observed.reports.length;
+    host.storage.database().exec("UPDATE tracking SET commandSeq = NULL; UPDATE reports SET ownershipChecked = 0");
+    const next = await reload();
+    await cli("sync-now");
+    if (scenario === "waiting") {
+      assert.equal(observed.reports.length, before);
+      threads.set(id, thread);
+      await next.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: null });
+      assert.equal(observed.reports.at(-1)?.status, "idle");
+    } else {
+      assert.equal(observed.reports.at(-1)?.recoveredFromFailed, true);
+      assert.equal(observed.reports.at(-1)?.status, "running");
+    }
+    assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE/);
   });
 }
