@@ -23,6 +23,10 @@ export async function updateThread(threads: Threads, thread: Thread, values: Exe
   await threads.update({ threadId: thread.id, ...values });
 }
 
+export function retryAttemptKey(original: string, attempt?: number) {
+  return `${fingerprint(original)}:${attempt ?? ""}`;
+}
+
 export async function applyControl(threads: Threads, thread: Thread, command: Control, signal: AbortSignal): Promise<Progress & {
   skipped?: true; queuedMessageId?: string; retryKey?: string;
 }> {
@@ -44,7 +48,7 @@ export async function applyControl(threads: Threads, thread: Thread, command: Co
       const result = await threads.retry({ threadId, ...(params.sendAt != null ? { sendAt: params.sendAt } : {}) });
       if (result.delivery === "queued") return {
         status: "queued", queuedMessageId: result.queuedMessageId,
-        retryKey: fingerprint(result.turnRequestId, result.attempt), summary: "Retry queued.",
+        retryKey: retryAttemptKey(result.turnRequestId, result.attempt), summary: "Retry queued.",
       };
       const live = await activeTurn(threads, threadId, signal).catch(() => undefined);
       const reply = result as typeof result & { turnId?: string; turnStartedAt?: number };

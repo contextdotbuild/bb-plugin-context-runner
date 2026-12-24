@@ -4,7 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { activeTurn, answerInteraction, currentTurn, waitingProgress } from "./interactions.ts";
 import { discover, fitCatalog, type Defaults } from "./catalog.ts";
-import { applyControl, planInput, updateThread } from "./controls.ts";
+import { applyControl, planInput, retryAttemptKey, updateThread } from "./controls.ts";
 import { liveRead, redactPrivateLinks } from "./reads.ts";
 import { Journal, type ObservationCursor } from "./journal.ts";
 import { McpClient } from "./mcp.ts";
@@ -2051,56 +2051,56 @@ export class Runner {
       // Older journals only stored the queue ID. Recover the attempt while
       // BB can still identify it, never guess from unrelated retry history.
       if (!queued.retryKey && pending.payload.kind === "retry") {
-        this.journal.rememberQueuedRetry(claimId, fingerprint(pending.payload.retryOfTurnRequestId, pending.payload.attempt));
+        this.journal.rememberQueuedRetry(claimId, retryAttemptKey(pending.payload.retryOfTurnRequestId, pending.payload.attempt));
       }
       return;
     }
     return this.bindAcceptedRetry(scope, tracked, signal, queued.retryKey);
   }
 
-  private async lastFailedRequest(tracked: Tracking, signal: AbortSignal) {
+  private async bindAcceptedRetry(scope: string, tracked: Tracking, signal: AbortSignal, retryKey: string | null) {
     const { threadId, taskId } = tracked;
-    let failed: { seq: number; turnId: string } | undefined;
-    for await (const page of this.eventPages({
-      threadId, types: ["turn/completed", "turn/input/accepted", "client/turn/rejected", "provider/error", "system/error"], signal,
-    }, "desc")) {
+    // 1.6.4 stored neither attempt nor dispatch time for queued retries.
+    // Match the retry request directly. A later failure could belong to
+    // private work, so a legacy queued retry needs a Context-owned root.
+    let request: { id: string; seq: number } | undefined;
+    scan: for await (const page of this.eventPages({
+      threadId, afterSeq: String(tracked.reconcileSeq), types: ["client/turn/requested"], signal,
+    }, !retryKey && tracked.status === "queued" ? "desc" : "asc")) {
       for (const event of page) {
-        if (!failed && event.scope.kind === "turn" && (event.type === "provider/error" || event.type === "system/error" ||
-            event.type === "turn/completed" && event.data.status === "failed")) {
-          failed = { seq: event.seq, turnId: event.scope.turnId };
+        if (event.type !== "client/turn/requested") continue;
+        if (!retryKey && tracked.status !== "queued") {
+          if (tracked.turnStartedAt === null || event.createdAt < tracked.turnStartedAt) continue;
+          if (!event.data.retryOfRequestId) return;
         }
-        const id = !failed && event.type === "client/turn/rejected" ? event.data.requestId
-          : failed && event.type === "turn/input/accepted" && event.scope.kind === "turn" && event.scope.turnId === failed.turnId
-            ? event.data.clientRequestId : undefined;
-        if (!id) continue;
-        if (!await this.contextOwnsRequests(threadId, taskId, new Set([id]), signal)) return;
-        return { seq: failed?.seq ?? event.seq, requestId: (await this.findRequest(threadId, id, signal))?.retryOfRequestId ?? id };
+        if (!event.data.retryOfRequestId) continue;
+        const { requestId, retryOfRequestId, retryAttempt } = event.data;
+        if (retryKey) {
+          const key = retryAttemptKey(retryOfRequestId, retryAttempt);
+          if (retryAttempt === undefined ? !retryKey.startsWith(key) : key !== retryKey) continue;
+        } else if (tracked.status === "queued") {
+          if (!await this.isContextRetry(threadId, taskId, requestId, signal)) continue;
+        } else if (!await this.contextOwnsRequests(threadId, taskId, new Set([requestId]), signal)) return;
+        request = { id: requestId, seq: event.seq };
+        break scan;
       }
     }
-  }
-
-  private async bindAcceptedRetry(scope: string, tracked: Tracking, signal: AbortSignal, retryKey: string | null) {
-    const { threadId } = tracked;
-    // Before 1.6.5 queued retries had no attempt key or dispatch time.
-    // Match a retry to the failed input, never just to the next active turn.
-    const legacyFailure = !retryKey && tracked.status === "queued"
-      ? await this.lastFailedRequest(tracked, signal) : undefined;
-    if (!retryKey && tracked.status === "queued" && !legacyFailure) return;
-    const baseline = Math.max(tracked.reconcileSeq, legacyFailure?.seq ?? 0);
-    const requests = new Set<string>();
+    if (!request) return;
     for await (const page of this.eventPages({
-      threadId, afterSeq: String(baseline), types: ["client/turn/requested", "turn/input/accepted"], signal,
+      threadId, afterSeq: String(request.seq), types: ["client/turn/rejected", "turn/input/accepted"], signal,
     }, "asc")) {
       for (const event of page) {
-        if (event.type === "client/turn/requested" && event.data.retryOfRequestId) {
-          const matches = retryKey ? fingerprint(event.data.retryOfRequestId, event.data.retryAttempt) === retryKey
-            : legacyFailure ? event.data.retryOfRequestId === legacyFailure.requestId
-            : tracked.turnStartedAt !== null && event.createdAt >= tracked.turnStartedAt &&
-              await this.contextOwnsRequests(threadId, tracked.taskId, new Set([event.data.requestId]), signal);
-          if (matches) requests.add(event.data.requestId);
+        if (event.type === "client/turn/rejected" && event.data.requestId === request.id) {
+          const thread = await this.bb.sdk.threads.get({ threadId, signal });
+          const summary = providerFailure(rejectedReasons.get(event.data.reason)) ?? defaultThreadFailure;
+          const failure = !retryKey || await this.privateInputSeq(tracked, signal) !== undefined ? undefined
+            : await this.failurePoint(threadId, tracked, signal, { seq: event.seq, requestId: request.id });
+          await this.observe(thread, { status: "failed", summary }, `retry-rejected:${request.id}`,
+            undefined, taskId, undefined, undefined, failure);
+          return;
         }
         if (event.type !== "turn/input/accepted" || event.scope.kind !== "turn" ||
-            !event.data.clientRequestId || !requests.has(event.data.clientRequestId)) continue;
+            event.data.clientRequestId !== request.id) continue;
         const { turnId } = event.scope;
         const privateSeq = await this.privateInputSeq(tracked, signal);
         const retry = { baseline: event.seq - 1, privateBefore: !retryKey || (privateSeq !== undefined && privateSeq < event.seq) };
@@ -2955,7 +2955,7 @@ export class Runner {
     if (!completion || completion.data.status === "failed") {
       const summary = providerFailure(error?.errorInfo?.category) ?? this.failureSummary(error?.message);
       return this.observe(thread, { status: "failed", summary }, `failed:${seq}`,
-        undefined, undefined, undefined, undefined, { seq, turnId });
+        undefined, undefined, undefined, undefined, tracked.recoveredFollowUp && tracked.failedSeq === null ? undefined : { seq, turnId });
     }
     // A start keeps following automated turns in order. A follow-up covers only this one.
     if (!tracked.recoveredFollowUp) return false;

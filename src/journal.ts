@@ -720,7 +720,7 @@ export class Journal {
       if (extraKey) this.db.prepare("INSERT OR IGNORE INTO reports (scope, key) VALUES (?, ?)").run(scope, extraKey);
       this.db.prepare(`
         UPDATE tracking SET status = ?, turnId = coalesce(turnId, ?), turnStartedAt = coalesce(?, turnStartedAt),
-          awaitingTurnStart = CASE WHEN status = 'queued' AND ? = 'running' THEN 0 ELSE awaitingTurnStart END, idleSeq = max(idleSeq, ?), prSeq = max(prSeq, ?),
+          awaitingTurnStart = CASE WHEN status = 'queued' AND ? IN ('running', 'failed') THEN 0 ELSE awaitingTurnStart END, idleSeq = max(idleSeq, ?), prSeq = max(prSeq, ?),
           waitingBackground = coalesce(?, CASE WHEN ? IN ('queued', 'running', 'waiting_for_input') THEN waitingBackground ELSE 0 END),
           legacyDoneSent = CASE WHEN ? = 'running' OR (? = 'idle' AND ? > idleSeq) THEN 0 ELSE legacyDoneSent END
         WHERE scope = ? AND threadId = ? AND taskId = ?

@@ -9614,11 +9614,18 @@ for (const via of ["events", "sync", "upgrade after dequeue"] as const) {
     }
     pending = false;
     retryTurn(host, original, "scheduled-turn");
-    Object.assign(host.records.at(-2)!.data, { retryAttempt: 2 });
+    if (via !== "events") Object.assign(host.records.at(-2)!.data, { retryAttempt: 2 });
     finishTurn(id, "scheduled-turn", "Scheduled result.");
     setThread("idle");
     startTurn("later", "system");
     finishTurn(id, "later", "PRIVATE_LATER");
+    if (via === "upgrade after dequeue") {
+      startTurn("later-failed", "agent");
+      const unrelated = lastRequest();
+      host.failTurn(id, "later-failed");
+      retryTurn(host, unrelated, "later-retried");
+      finishTurn(id, "later-retried", "PRIVATE_RETRIED");
+    }
     const live = via !== "events" ? await reload() : harness;
     live.sdk.stub("plugins.callRpc", () => ({ env_shared: { outcome: "available",
       pullRequest: { url: "https://github.com/example/test/pull/99", state: "open" } } }));
@@ -9650,3 +9657,34 @@ test("an upgraded retry without a turn ID uses the accepted retry after dispatch
   await cli("sync-now");
   assert.equal(observed.reports.at(-1)?.summary, "Delayed result.");
 });
+
+for (const outcome of ["failed", "rejected"] as const) {
+  test(`a scheduled retry leaves the queue after BB reports it as ${outcome} before sync`, async t => {
+    const host = await failedStart(t);
+    const { observed, cli, harness, id, lastRequest, failTurn, requestTurn, rejectTurn, setThread, reload } = host;
+    const original = lastRequest();
+    const sendAt = Date.now() + 60_000;
+    harness.sdk.stub("threads.retry", () => ({
+      ok: true, delivery: "queued", turnRequestId: original, attempt: 2, queuedMessageId: "scheduled", sendAt, waitingOn: { kind: "time" },
+    }));
+    observed.commands = [operation("control", "scheduled", { externalThreadId: id, action: "retry", controlParams: { sendAt } })];
+    await cli("sync-now");
+    observed.commands = [];
+    assert.equal(observed.reports.at(-1)?.status, "queued");
+    if (outcome === "failed") {
+      host.storage.database().prepare("UPDATE runner_queued_followups SET retryKey = NULL").run();
+      host.storage.database().prepare("UPDATE tracking SET reconcileSeq = 0").run();
+      retryTurn(host, original, "failed-retry");
+      failTurn(id, "failed-retry");
+    } else {
+      const request = requestTurn(id, plain("Retry"), { initiator: "system", retryOfRequestId: original });
+      Object.assign(host.records.at(-1)!.data, { retryAttempt: 2 });
+      rejectTurn(id, request, "rate_limited");
+    }
+    setThread("error");
+    await reload();
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "failed");
+    assert.equal(host.tracking().status, "failed");
+  });
+}
