@@ -10467,3 +10467,50 @@ test("mixed journal validates queued linked PR revisions even after a prior upgr
   assert.deepEqual(observed.reports.filter(row => row.prUrl === url).map(row => row.prState), ["open", "merged"]);
   assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE/);
 });
+
+test("a private steer before first idle preserves a failed completion without a separate error", async t => {
+  const { host, id } = await acceptedStart(t);
+  const { harness, threads, observed, acceptTurn, requestTurn, failTurn, records } = host;
+  acceptTurn(id, requestTurn(id, plain("PRIVATE_STEER")), "original");
+  failTurn(id, "original");
+  records.splice(-3, 2);
+  await harness.behavior.emitThreadEvent("thread.failed", { thread: { ...threads.get(id)!, status: "error" }, error: "Permission denied" });
+  assert.equal(observed.reports.at(-1)?.status, "failed");
+  assert.equal(observed.reports.at(-1)?.summary, undefined);
+});
+
+for (const queued of [false, true]) {
+  test(`mixed journal settles after the last shared background update (queued: ${queued})`, async t => {
+    const { host, id } = await acceptedStart(t);
+    const { observed, cli, requestTurn, acceptTurn, finishTurn, records, threads, harness, reload } = host;
+    const idle = { ...threads.get(id)!, status: "idle" as const };
+    if (queued) {
+      observed.invalidReport = true;
+      await harness.behavior.emitThreadEvent("thread.active", { thread: threads.get(id)! });
+    }
+    finishTurn(id, "original", "Shared progress.");
+    await harness.behavior.emitThreadEvent("thread.idle", { thread: { ...idle, activeBackgroundAgentCount: 1 }, lastAssistantText: null });
+    host.storage.database().exec("UPDATE tracking SET reconcileSeq = idleSeq");
+    acceptTurn(id, requestTurn(id, plain("PRIVATE_INPUT")), "manual");
+    finishTurn(id, "manual", "PRIVATE_REPLY");
+    const manual = records.findLast(event => event.type === "turn/input/accepted")!;
+    acceptTurn(id, requestTurn(id, plain("Continue"), { initiator: "agent" }), "auto");
+    finishTurn(id, "auto", "PRIVATE_LATER");
+    records.splice(records.indexOf(manual), 1);
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: { ...idle, activeBackgroundAgentCount: queued ? 0 : 1 }, lastAssistantText: null,
+    });
+    records.splice(manual.seq - 1, 0, manual);
+    threads.set(id, idle);
+    observed.invalidReport = false;
+    asLegacyJournal(host);
+    const before = observed.attempts.length;
+    await reload();
+    await cli("sync-now");
+    const updates = observed.attempts.slice(before);
+    assert.equal(updates.at(-1)?.status, "idle");
+    assert.equal(updates.at(-1)?.summary, undefined);
+    assert.equal(updates.filter(row => row.summary === "Shared progress.").length, Number(queued));
+    assert.doesNotMatch(JSON.stringify(updates), /PRIVATE/);
+  });
+}

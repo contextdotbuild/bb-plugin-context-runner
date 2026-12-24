@@ -2040,10 +2040,10 @@ export class Runner {
         const firstPrivate = await this.privateInputSeq(row, signal, 0);
         const privateBefore = firstPrivate !== undefined && firstPrivate <= commandSeq;
         const privateSeq = privateBefore ? await this.privateInputSeq(row, signal, commandSeq) : firstPrivate;
-        const decisions = firstPrivate === undefined || !pending.length ? pending :
+        const { decisions, settlement } = firstPrivate === undefined ? { decisions: pending, settlement: undefined } :
           await this.verifyMixedReports(scope, row, pending, commandSeq, firstPrivate, privateSeq, followUp, signal);
         const scoped = attached && (privateBefore || Boolean(!row.commandId && row.answerId));
-        this.journal.validateOwnership(scope, row, commandSeq, privateSeq, scoped, decisions);
+        this.journal.validateOwnership(scope, row, commandSeq, privateSeq, scoped, decisions, settlement);
       } catch (error) {
         signal.throwIfAborted();
         if ((error as { code?: string })?.code === "thread_not_found") {
@@ -2073,7 +2073,7 @@ export class Runner {
     const scoped = firstPrivate <= commandSeq;
     // A later command replaces the tracking row, but each approved message
     // retains its own claim and BB request. Only accept that exact pair.
-    const claims = this.journal.legacyFollowUps(scope, row);
+    const claims = pending.length ? this.journal.legacyFollowUps(scope, row) : [];
     if (claims.length) {
       const events = await this.followUpEvents(threadId, 0, signal);
       for (const claim of claims) {
@@ -2100,11 +2100,15 @@ export class Runner {
     let priorFailure = false;
     let lastShared = 0;
     let settled = false;
-    for await (const page of this.eventPages({
-      threadId, types: ["turn/completed", "provider/error", "system/error", "item/completed", "system/manager/user_message"],
+    if (pending.length) for await (const page of this.eventPages({
+      threadId, types: ["turn/completed", "turn/input/accepted", "turn/started", "provider/error", "system/error", "item/completed", "system/manager/user_message"],
       beforeSeq: privateSeq ? String(privateSeq) : undefined, signal,
     }, "asc")) {
       for (const end of page) {
+        if ((end.type === "turn/started" || end.type === "turn/input/accepted") && end.scope.kind === "turn" &&
+            (end.seq < firstPrivate || end.scope.turnId === boundTurn)) {
+          replies.add(keyFor(`active:${end.scope.turnId}`));
+        }
         if (end.seq < firstPrivate && (end.type === "provider/error" || end.type === "system/error" ||
             (end.type === "turn/completed" && end.data.status === "failed"))) priorFailure = true;
         if (end.seq < firstPrivate && (end.type === "item/completed" || end.type === "system/manager/user_message")) {
@@ -2138,6 +2142,14 @@ export class Runner {
         }
       }
     }
+    // A live question can block the turn ahead of an unaccepted message.
+    // Recheck the question itself and use a BB-only prompt for private work.
+    const blocking = row.awaitingTurnStart && row.followUpClaimId && !followUp?.acceptance &&
+      pending.some(entry => entry.report.status === "waiting_for_input") ?
+      (await this.bb.sdk.threads.interactions.list({ threadId, signal })).filter(interaction =>
+        interaction.status === "pending" && interaction.turnId && (!row.turnId || interaction.turnId === row.turnId) &&
+        (interaction.expiresAt == null || interaction.expiresAt > Date.now())) : [];
+    const liveTurn = blocking.length ? await currentTurn(this.bb.sdk.threads, threadId, signal) : undefined;
     const decisions = pending.map<{ id: number; report?: Report }>(({ id, key, report, trackingTurn, trackingIdleSeq: seq }) => {
       const current = trackingTurn === row.turn;
       const metadataOnly = !report.summary && !report.fullReport && !report.question && !report.pendingInteraction && !report.turnId;
@@ -2159,6 +2171,10 @@ export class Runner {
         // every diagnostic and any linked recovery.
         return { id, report: { contractVersion: version, taskId, externalThreadId: threadId,
           status: "failed" as const, reportId: key, outboxId: report.outboxId } };
+      }
+      if (current && report.status === "waiting_for_input" && liveTurn && report.turnId === liveTurn) {
+        const question = blocking.find(interaction => interaction.turnId === liveTurn && key === keyFor(`interaction:${interaction.id}`));
+        if (question) return { id, report: { ...report, ...waitingProgress(question, text => this.redact(text), true) } };
       }
       if (report.status === "waiting_for_input" && current && scoped && !privateSeq &&
           report.turnId && report.turnId === boundTurn && (!row.followUpClaimId || followUp?.acceptance)) return { id, report };
@@ -2185,20 +2201,19 @@ export class Runner {
         ? { ...report, prUrl: undefined, prState: undefined, status: report.status === "running" ? "running" as const : "idle" as const }
         : report };
     });
-    // When the only queued completion is private, retire the still-running
-    // Context command with no text, PR, turn ID, or private report ID.
-    if (!settled && privateSeq && privateSeq <= Math.max(row.idleSeq, row.reconcileSeq) &&
-        !decisions.some(entry => entry.id >= lastShared && entry.report && ["idle", "failed", "done", "pr_opened"].includes(entry.report.status))) {
-      const dropped = pending.findIndex((entry, i) => !decisions[i].report && entry.trackingTurn === row.turn &&
-        ["idle", "running", "done", "pr_opened"].includes(entry.report.status));
-      if (dropped >= 0) {
-        const reportId = keyFor(`idle:${privateSeq}:private-cleared`);
-        const report: Report = { contractVersion: version, taskId, externalThreadId: threadId, status: "idle",
-          outboxId: row.answerId ?? row.commandId ?? undefined, reportId };
-        decisions[dropped] = { id: pending[dropped].id, report };
-      }
-    }
-    return decisions;
+    // Append settlement after every retained report, including a shared
+    // background result queued behind an earlier active notification.
+    const crossed = privateSeq && privateSeq <= Math.max(row.idleSeq, row.reconcileSeq, row.prSeq);
+    const needsIdle = row.status === "running" || row.status === "waiting_for_input" || row.waitingBackground ||
+      (!settled && pending.some((entry, i) => !decisions[i].report && entry.trackingTurn === row.turn &&
+        ["idle", "running", "done", "pr_opened"].includes(entry.report.status)));
+    const terminal = decisions.some(entry => entry.id >= lastShared && entry.report &&
+      ["idle", "failed", "done", "pr_opened"].includes(entry.report.status));
+    const settlement = crossed && needsIdle && !terminal ? {
+      contractVersion: version, taskId, externalThreadId: threadId, status: "idle",
+      outboxId: row.answerId ?? row.commandId ?? undefined, reportId: keyFor(`idle:${privateSeq}:private-cleared`),
+    } as const : undefined;
+    return { decisions, settlement };
   }
 
   // Check the whole interval since the last shared turn. A system or agent
@@ -2906,8 +2921,12 @@ export class Runner {
           threadId: thread.id, types: ["turn/input/accepted", "turn/completed"], afterSeq: String(tracked.commandSeq ?? 0),
           beforeSeq: String(boundary), limit: "1", order: "desc", signal,
         });
-        const failedTurn = record?.scope.kind === "turn" ? record.scope.turnId :
-          await this.unfinishedTurn(thread.id, record?.seq ?? Number.MAX_SAFE_INTEGER, signal);
+        const [last] = await this.bb.sdk.threads.events.list({
+          threadId: thread.id, types: ["turn/input/accepted", "turn/started", "turn/completed"],
+          afterSeq: String(boundary - 1), limit: "1", order: "desc", signal,
+        });
+        const failedTurn = last?.scope.kind === "turn" && (last.type !== "turn/completed" || last.data.status === "failed")
+          ? last.scope.turnId : undefined;
         if (shared?.type === "turn/input/accepted" && shared.scope.kind === "turn" && shared.scope.turnId === failedTurn) {
           return this.observe(thread, { status: "failed" }, `failed:${thread.latestAttentionAt}`,
             undefined, tracked.taskId, { keepLaterTurnsInBb: true });

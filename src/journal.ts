@@ -501,11 +501,13 @@ export class Journal {
   // Commit the check and the outbox decision together. Keep deduplication
   // keys even for discarded reports, so a reload cannot replay them.
   validateOwnership(scope: string, row: Tracking, commandSeq: number, privateSeq: number | undefined,
-    scoped: boolean, reports: { id: number; report?: Report }[]) {
+    scoped: boolean, reports: { id: number; report?: Report }[], settlement?: Report) {
     const { threadId, taskId } = row;
     this.db.transaction(() => {
       const update = this.db.prepare("UPDATE reports SET ownershipChecked = 1, payload = ? WHERE id = ? AND scope = ?");
       for (const { id, report } of reports) update.run(report ? JSON.stringify(report) : null, id, scope);
+      if (settlement?.reportId) this.enqueue(scope, settlement.reportId, settlement, row.projectId ?? undefined,
+        Boolean(row.legacyCommand), "done", row.turn, row.idleSeq);
       this.db.prepare(`UPDATE tracking SET commandSeq = ?, reconcileSeq = max(reconcileSeq, ?), recoveredFollowUp = max(recoveredFollowUp, ?)
         WHERE scope = ? AND threadId = ? AND taskId = ?`)
         .run(commandSeq, commandSeq, Number(scoped), scope, threadId, taskId);
