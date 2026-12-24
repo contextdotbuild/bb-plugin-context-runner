@@ -464,25 +464,24 @@ export class Journal {
     `).all(scope, threadId ?? null, threadId ?? null) as Tracking[];
   }
 
-  // Commit the check and the outbox decision together. A later command may
-  // already have replaced the one that produced an old pending observation.
-  validateOwnership(scope: string, row: Tracking, commandSeq: number, firstPrivate?: number, privateSeq?: number, ownCompletion?: number) {
+  uncheckedReports(scope: string, row: Tracking) {
+    const pending = this.db.prepare(`SELECT id, key, trackingTurn, trackingIdleSeq, payload FROM reports
+      WHERE scope = ? AND ownershipChecked = 0 AND payload IS NOT NULL AND key NOT LIKE 'ack:%'
+        AND json_extract(payload, '$.externalThreadId') = ? AND json_extract(payload, '$.taskId') = ?`)
+      .all(scope, row.threadId, row.taskId) as {
+        id: number; key: string; trackingTurn: number | null; trackingIdleSeq: number | null; payload: string;
+      }[];
+    return pending.map(({ payload, ...entry }) => ({ ...entry, report: parseQueuedReport(payload) }));
+  }
+
+  // Commit the check and the outbox decision together. Keep deduplication
+  // keys even for discarded reports, so a reload cannot replay them.
+  validateOwnership(scope: string, row: Tracking, commandSeq: number, privateSeq: number | undefined,
+    privateBeforeRetry: boolean, reports: { id: number; report?: Report }[]) {
     const { threadId, taskId } = row;
-    const privateBefore = firstPrivate !== undefined && firstPrivate <= commandSeq && commandSeq > 0;
-    const privateBeforeRetry = privateBefore && row.followUpClaimId === null;
     this.db.transaction(() => {
-      // A clean history also clears older commands on this thread. With a
-      // private boundary, only completed results have a usable event cursor.
-      // A pending question can carry a previous idle cursor, never trust it.
-      this.db.prepare(`UPDATE reports SET ownershipChecked = 1, payload = CASE
-          WHEN @boundary IS NULL THEN payload
-          WHEN json_extract(payload, '$.status') IN ('idle', 'done', 'pr_opened')
-            AND trackingIdleSeq > 0 AND (trackingIdleSeq < @boundary OR
-              (trackingTurn = @turn AND trackingIdleSeq = @ownCompletion))
-            AND json_extract(payload, '$.prUrl') IS NULL THEN payload END
-        WHERE scope = @scope AND ownershipChecked = 0 AND payload IS NOT NULL AND key NOT LIKE 'ack:%'
-          AND json_extract(payload, '$.externalThreadId') = @threadId AND json_extract(payload, '$.taskId') = @taskId`)
-        .run({ boundary: firstPrivate ?? null, turn: row.turn, ownCompletion: ownCompletion ?? null, scope, threadId, taskId });
+      const update = this.db.prepare("UPDATE reports SET ownershipChecked = 1, payload = ? WHERE id = ? AND scope = ?");
+      for (const { id, report } of reports) update.run(report ? JSON.stringify(report) : null, id, scope);
       this.db.prepare(`UPDATE tracking SET commandSeq = ?, reconcileSeq = max(reconcileSeq, ?), recoveredFollowUp = max(recoveredFollowUp, ?)
         WHERE scope = ? AND threadId = ? AND taskId = ?`)
         .run(commandSeq, commandSeq, Number(privateBeforeRetry), scope, threadId, taskId);

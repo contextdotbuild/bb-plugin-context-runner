@@ -10066,25 +10066,33 @@ for (const after of ["private input", "next command", "unavailable history"] as 
   });
 }
 
-test("a native answer keeps its dispatch boundary through a 1.6.5 upgrade", async t => {
-  const host = await waveHost(t);
-  const { observed, cli, harness, requestTurn, acceptTurn, finishTurn, threads, reload } = host;
-  const id = "thr_existing";
-  const interaction = question(id);
-  acceptTurn(id, requestTurn(id, plain("BB request")), interaction.turnId);
-  harness.sdk.stub("threads.interactions.list", () => [interaction]);
-  harness.sdk.stub("threads.interactions.resolve", () => ({ ...interaction, status: "resolved" }));
-  observed.commands = [{ ...fixture.v14.commands.commands[0], externalThreadId: id,
-    interactionResponse: { kind: "user_question", answers: [{ questionId: "branch", text: "release" }] } }];
-  await cli("sync-now");
-  observed.commands = [];
-  host.storage.database().prepare("UPDATE tracking SET commandSeq = NULL").run();
-  finishTurn(id, interaction.turnId, "Shared answer.");
-  threads.set(id, { ...threads.get(id)!, status: "idle" });
-  await reload();
-  await cli("sync-now");
-  assert.equal(observed.reports.at(-1)?.summary, "Shared answer.");
-});
+for (const queued of [false, true]) {
+  test(`a native answer keeps its dispatch boundary through a 1.6.5 upgrade (queued: ${queued})`, async t => {
+    const host = await waveHost(t);
+    const { observed, cli, harness, requestTurn, acceptTurn, finishTurn, threads, reload } = host;
+    const id = "thr_existing";
+    const interaction = question(id);
+    acceptTurn(id, requestTurn(id, plain("BB request")), interaction.turnId);
+    harness.sdk.stub("threads.interactions.list", () => [interaction]);
+    harness.sdk.stub("threads.interactions.resolve", () => ({ ...interaction, status: "resolved" }));
+    observed.commands = [{ ...fixture.v14.commands.commands[0], externalThreadId: id,
+      interactionResponse: { kind: "user_question", answers: [{ questionId: "branch", text: "release" }] } }];
+    await cli("sync-now");
+    observed.commands = [];
+    finishTurn(id, interaction.turnId, "Shared answer.");
+    threads.set(id, { ...threads.get(id)!, status: "idle" });
+    if (queued) {
+      observed.reportHttpStatus = 503;
+      await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(id)!, lastAssistantText: "Shared answer." });
+      assert.equal(observed.attempts.at(-1)?.status, "idle");
+    }
+    host.storage.database().exec("UPDATE tracking SET commandSeq = NULL; UPDATE reports SET ownershipChecked = 0");
+    await reload();
+    await cli("sync-now");
+    if (queued) assert.deepEqual(observed.reports.at(-1), observed.attempts.at(-2));
+    assert.equal(observed.reports.at(-1)?.summary, "Shared answer.");
+  });
+}
 
 for (const queued of [false, true]) {
   test(`a retry after private input forwards its first question with a delayed ID (queued: ${queued})`, async t => {
@@ -10115,5 +10123,38 @@ for (const queued of [false, true]) {
     assert.equal(observed.reports.at(-1)?.status, "waiting_for_input");
     assert.equal(observed.reports.at(-1)?.turnId, "retry");
     assert.doesNotMatch(JSON.stringify(observed.attempts), /PRIVATE/);
+  });
+}
+
+for (const outcome of ["PR", "failure", "removed"] as const) {
+  test(`legacy upgrade keeps verified ${outcome} progress queued before private work`, async t => {
+    const { host, id } = await acceptedStart(t);
+    const { observed, harness, requestTurn, acceptTurn, finishTurn, failTurn, threads, cli, reload } = host;
+    observed.reportHttpStatus = 503;
+    if (outcome === "failure") {
+      failTurn(id, "original");
+      await harness.behavior.emitThreadEvent("thread.failed", { thread: { ...threads.get(id)!, status: "error" }, error: "Failed." });
+    } else {
+      if (outcome === "removed") harness.sdk.stub("threads.queuedMessages.list", () => {
+        throw Object.assign(new Error("Missing"), { code: "thread_not_found" });
+      });
+      const text = "Opened https://github.com/example/test/pull/97";
+      finishTurn(id, "original", text);
+      await harness.behavior.emitThreadEvent("thread.idle", { thread: { ...threads.get(id)!, status: "idle" }, lastAssistantText: text });
+    }
+    const pending = observed.attempts.at(-1)!;
+    assert.equal(pending.status, outcome === "PR" ? "pr_opened" : "failed");
+    if (outcome === "PR") assert.match(String(pending.prUrl), /pull\/97/);
+    acceptTurn(id, requestTurn(id, plain("PRIVATE")), "manual");
+    finishTurn(id, "manual", "PRIVATE_REPLY");
+    host.storage.database().exec("UPDATE tracking SET commandSeq = NULL; UPDATE reports SET ownershipChecked = 0");
+    const live = await reload();
+    if (outcome === "removed") {
+      threads.delete(id);
+      live.sdk.stub("threads.events.list", () => { throw Object.assign(new Error("Missing"), { code: "thread_not_found" }); });
+    }
+    await cli("sync-now");
+    assert.deepEqual(observed.reports.filter(row => row.reportId === pending.reportId), [pending]);
+    assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE/);
   });
 }

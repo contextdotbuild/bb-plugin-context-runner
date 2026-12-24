@@ -1732,6 +1732,9 @@ export class Runner {
       return this.automatedContinuation(threadId, completion, signal);
     }
     const turnId = completion.scope.kind === "turn" ? completion.scope.turnId : undefined;
+    // A native answer explicitly shares the remainder of the bound turn.
+    // idle() already checked all accepted input after the answer dispatch.
+    if (!tracked.commandId && tracked.answerId && tracked.commandSeq && turnId === tracked.turnId) return true;
     if (turnId) {
       for await (const page of this.eventPages({
         threadId, types: ["turn/input/accepted"], beforeSeq: String(completion.seq), signal,
@@ -2023,28 +2026,55 @@ export class Runner {
     for (const row of this.journal.uncheckedTracking(scope, threadId)) {
       if (targets && row.projectId && !targets.has(row.projectId)) continue;
       this.reconciledInventory = undefined;
+      const pending = this.journal.uncheckedReports(scope, row);
+      const removed = fingerprint(row.threadId, row.taskId, "thread-removed");
       try {
         const attached = row.followUpClaimId === null && !this.journal.isStartCommand(scope, row.commandId);
-        // Before a first result, 1.6.5's answer/retry cursor is the dispatch
+        // An answer/retry cursor before its first completion is the dispatch
         // point. A native question can already contain accepted BB input.
-        const dispatch = attached && !row.idleSeq && !row.failedSeq && !row.waitingBackground &&
-          ["running", "queued", "waiting_for_input"].includes(row.status) && row.reconcileSeq;
+        const dispatch = attached && !row.failedSeq && (!row.idleSeq || row.reconcileSeq < row.idleSeq) && row.reconcileSeq;
         const baseline = dispatch || (attached && row.turnId ? await this.turnBaseline(row.threadId, row.turnId, signal) : undefined);
         const commandSeq = baseline ?? row.followUpBaseline ?? 0;
         const firstPrivate = await this.privateInputSeq(row, signal, 0);
         const privateBefore = firstPrivate !== undefined && firstPrivate <= commandSeq;
         const privateSeq = privateBefore ? await this.privateInputSeq(row, signal, commandSeq) : firstPrivate;
-        let ownCompletion: number | undefined;
-        if (privateBefore && row.turnId && row.idleSeq > commandSeq && (!privateSeq || row.idleSeq < privateSeq)) {
+        const decisions: { id: number; report?: Report }[] = [];
+        for (const entry of pending) {
+          const { id, key, report, trackingIdleSeq: seq, trackingTurn } = entry;
+          // A clean history clears older commands too. On mixed threads an
+          // idle cursor alone proves nothing: questions and addenda can
+          // inherit the cursor of an earlier, unrelated completion.
+          if (firstPrivate === undefined || key === removed ||
+              (report.status === "failed" && trackingTurn === row.turn && row.failedSeq !== null &&
+                (privateSeq === undefined || row.failedSeq < privateSeq))) {
+            decisions.push({ id, report });
+            continue;
+          }
+          const decision: { id: number; report?: Report } = { id };
+          decisions.push(decision);
+          if (!seq || !["idle", "done", "pr_opened", "running"].includes(report.status) ||
+              (privateSeq !== undefined && seq >= privateSeq)) continue;
           const [end] = await this.bb.sdk.threads.events.list({ threadId: row.threadId, types: ["turn/completed"],
-            afterSeq: String(row.idleSeq - 1), limit: "1", order: "asc", signal });
-          if (end?.seq === row.idleSeq && end.scope.kind === "turn" && end.scope.turnId === row.turnId) ownCompletion = end.seq;
+            afterSeq: String(seq - 1), limit: "1", order: "asc", signal });
+          if (end?.seq !== seq || end.scope.kind !== "turn") continue;
+          if (seq >= firstPrivate && (trackingTurn !== row.turn || seq <= commandSeq || end.scope.turnId !== row.turnId)) continue;
+          const text = await this.turnAssistantText(row.threadId, end, signal);
+          const matches = ["idle", "done", "running"].some(status =>
+            key === fingerprint(row.threadId, row.taskId, `${status}:${seq}:${fingerprint(text)}`));
+          const bound = trackingTurn === row.turn && row.turnId === end.scope.turnId;
+          if (!matches && !(bound && (row.followUpClaimId || (!row.commandId && row.answerId)))) continue;
+          // Only the shared reply can introduce a PR on a mixed thread.
+          decision.report = report.prUrl && parsePrReference(text ?? "")?.prUrl !== report.prUrl
+            ? { ...report, prUrl: undefined, prState: undefined, status: report.status === "running" ? "running" : "idle" }
+            : report;
         }
-        this.journal.validateOwnership(scope, row, commandSeq, firstPrivate, privateSeq, ownCompletion);
+        this.journal.validateOwnership(scope, row, commandSeq, privateSeq, attached && privateBefore, decisions);
       } catch (error) {
         signal.throwIfAborted();
         if ((error as { code?: string })?.code === "thread_not_found") {
-          this.journal.validateOwnership(scope, row, 0, 0, 0);
+          // Only the fixed missing-thread notification needs no BB history.
+          this.journal.validateOwnership(scope, row, 0, 0, false,
+            pending.map(({ id, key, report }) => ({ id, report: key === removed ? report : undefined })));
         } else if (threadId) {
           throw error;
         }
@@ -4008,6 +4038,8 @@ export class Runner {
       if (hasWork) this.activeBurstUntil = Date.now() + 60_000;
       if (claimLimit === 0 && !hasWork) return "idle";
       if (result.readRequests?.length) await this.readBatch(active, result.readRequests, targets, base, connectionSignal);
+      // Validate each accessible journal independently of the leased batch.
+      // Unchecked rows stay out of both flush and reconciliation on a read error.
       await this.validateLegacy(scope, connectionSignal, undefined, targets);
       const refused = this.refuseLegacyReplays(scope, result.commands, targets);
       // Context has already leased these commands. A caller timing out during
