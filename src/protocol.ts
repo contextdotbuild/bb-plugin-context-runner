@@ -252,6 +252,7 @@ export const reportInput = z.strictObject({
   turnId: id.optional(), pendingInteraction: pendingInteraction.optional(),
   prUrl: httpsUrl.optional(),
   prState: z.enum(["open", "draft", "merged", "closed"]).optional(),
+  recoveredFromFailed: z.boolean().optional(),
 }).refine(input => !input.pendingInteraction || (input.status === "waiting_for_input" &&
   (!input.turnId || !input.pendingInteraction.turnId || input.turnId === input.pendingInteraction.turnId)))
   .refine(input => Boolean(input.taskId || input.outboxId))

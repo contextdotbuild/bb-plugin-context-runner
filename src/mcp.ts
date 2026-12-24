@@ -318,8 +318,14 @@ export class McpClient {
   async report(input: Report, signal: AbortSignal) {
     const args = reportInput.safeParse(input);
     if (!args.success) throw new RunnerError("BB progress does not match the Context runner contract.", true);
+    const { recoveredFromFailed, ...withoutRecovery } = args.data;
     const reply = await this.tool("coding_runner_report", args.data, signal).catch(async error => {
       if (!invalidInput(error)) throw error;
+      // An older Context server rejects the unknown field before it reads the rest.
+      if (recoveredFromFailed !== undefined) {
+        await this.report(withoutRecovery, signal);
+        return;
+      }
       const { archived, turnStartedAt, ...wave1 } = args.data;
       const { turnId, pendingInteraction, ...legacy } = wave1;
       if (archived !== undefined || turnStartedAt !== undefined) {
@@ -329,6 +335,7 @@ export class McpClient {
       if (!(turnId || pendingInteraction)) throw error;
       return this.tool("coding_runner_report", legacy, signal);
     });
+    if (!reply) return;
     const receipt = reportReceipt.safeParse(toolPayload(reply));
     if (!receipt.success || (args.data.taskId && receipt.data.taskId !== args.data.taskId) ||
         (receipt.data.outboxId && receipt.data.outboxId !== args.data.outboxId)) {
