@@ -496,8 +496,8 @@ test("headless dynamically registers a public client, binds PKCE to the runner, 
   assert.equal(grant.get("code"), code);
   assert.equal(grant.get("resource"), runnerUrl);
   await cli("sync-now");
-  assert.deepEqual(observed.syncs[0], { ...fixture.sync, runnerVersion: "1.6.5", abilities: ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"] });
-  assert.equal(observed.clientVersion, "1.6.5");
+  assert.deepEqual(observed.syncs[0], { ...fixture.sync, runnerVersion: "1.6.6", abilities: ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"] });
+  assert.equal(observed.clientVersion, "1.6.6");
   observed.acceptedAccess = refreshedAccess;
   observed.rotatedRefresh = rotatedRefresh;
   await cli("sync-now");
@@ -6898,7 +6898,7 @@ test("Wave 1 negotiates a lightweight sync, refreshes inventory on changes and a
   await cli("sync-now");
   const first = observed.syncs.at(-1)!;
   assert.deepEqual(first.abilities, ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"]);
-  assert.equal(first.runnerVersion, "1.6.5");
+  assert.equal(first.runnerVersion, "1.6.6");
   assert.ok(first.openThreads);
   const lists = harness.inspection.sdk.callsTo("threads.list").length;
   clock.mock.mockImplementation(() => now + 59_999);
@@ -9867,6 +9867,157 @@ for (const scenario of ["failed attempts", "interrupted settlement"] as const) {
     await reload();
     await cli("sync-now");
     assert.equal(observed.attempts.length, count);
+    assert.doesNotMatch(JSON.stringify(observed.attempts), /PRIVATE_/);
+  });
+}
+
+async function acceptedStart(t: TestContext) {
+  const host = await waveHost(t);
+  const { observed, cli, requestTurn, acceptTurn, records } = host;
+  observed.commands = [waveStart];
+  await cli("sync-now");
+  observed.commands = [];
+  const id = "thr_new";
+  const request = requestTurn(id, plain("Approved brief"), { initiator: "agent" });
+  Object.assign(records.at(-1)!.data, { source: "spawn" });
+  acceptTurn(id, request, "original");
+  return { host, id };
+}
+
+for (const via of ["live", "reload", "missed idle"] as const) {
+  test(`a private steer before first idle keeps questions and later progress in BB via ${via}`, async t => {
+    const { host, id } = await acceptedStart(t);
+    const { observed, cli, harness, requestTurn, acceptTurn, finishTurn, threads, reload } = host;
+    const before = observed.attempts.length;
+    const target = { kind: "steer" as const, expectedTurnId: "original" };
+    acceptTurn(id, requestTurn(id, plain("PRIVATE_STEER"), { target }), "original");
+    const interaction = { ...question(id), turnId: "original" };
+    interaction.payload.questions[0].prompt = "PRIVATE_PROMPT";
+    interaction.payload.questions[0].options[0].label = "PRIVATE_OPTION";
+    const thread = threads.get(id)!;
+    if (via === "reload") {
+      const live = await reload();
+      live.sdk.stub("threads.list", ({ archived }: { archived?: boolean } = {}) => archived ? [] : [{ ...thread, hasPendingInteraction: true }]);
+      live.sdk.stub("threads.interactions.list", () => [interaction]);
+      await cli("sync-now");
+      assert.ok(live.inspection.sdk.callsTo("threads.interactions.list").length);
+    } else {
+      await harness.behavior.emitThreadEvent("interaction.pending", { thread, interaction });
+    }
+    assert.deepEqual(observed.attempts.slice(before), []);
+    finishTurn(id, "original", "PRIVATE_REPLY");
+    const idle = () => ({ ...threads.get(id)!, status: "idle" as const, environmentId: "env_shared" });
+    threads.set(id, idle());
+    if (via === "live") await harness.behavior.emitThreadEvent("thread.idle", { thread: idle(), lastAssistantText: "PRIVATE_REPLY" });
+    acceptTurn(id, requestTurn(id, plain("Continue"), { initiator: "agent" }), "later");
+    finishTurn(id, "later", "PRIVATE_LATER");
+    const next = await reload();
+    next.sdk.stub("plugins.callRpc", () => ({ env_shared: { outcome: "available",
+      pullRequest: { url: "https://github.com/example/test/pull/99", state: "open" } } }));
+    await cli("sync-now");
+    const sent = observed.attempts.slice(before);
+    assert.deepEqual(sent.filter(row => row.status === "waiting_for_input"), []);
+    assert.doesNotMatch(JSON.stringify(sent), /PRIVATE_|pull\/99/);
+    assert.ok(host.storage.database().prepare("SELECT followUpClaimId FROM tracking WHERE threadId = ?").pluck().get(id));
+  });
+}
+
+// Reopen the SQLite layout predating the recovery and ownership columns.
+function asLegacyJournal(host: Awaited<ReturnType<typeof waveHost>>) {
+  const db = host.storage.database();
+  db.exec("DROP INDEX IF EXISTS tracking_unchecked; DROP INDEX IF EXISTS reports_unchecked");
+  for (const [table, names] of Object.entries({
+    tracking: ["commandSeq", "failedAt", "failedSeq", "failedTurnId", "failedRequestId", "recovering", "recoveredFollowUp", "prUnsent"],
+    reports: ["ownershipChecked"], claims: ["taskId"], runner_queued_followups: ["retryKey", "retryAfterSeq"],
+  })) {
+    const columns = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+    for (const name of names) if (columns.some(col => col.name === name)) db.exec(`ALTER TABLE ${table} DROP COLUMN ${name}`);
+  }
+}
+
+for (const scenario of ["queued 503", "acknowledged", "clean 503", "active"] as const) {
+  test(`legacy ownership upgrade validates progress before delivery: ${scenario}`, async t => {
+    const { host, id } = await acceptedStart(t);
+    const { observed, cli, harness, records, requestTurn, acceptTurn, finishTurn, threads, reload } = host;
+    const db = host.storage.database();
+    const privateWork = scenario === "queued 503" || scenario === "acknowledged";
+    if (scenario !== "active") {
+      finishTurn(id, "original", "Shared result.");
+      const thread = { ...threads.get(id)!, status: "idle" as const };
+      threads.set(id, thread);
+      await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Shared result." });
+      assert.equal(observed.reports.at(-1)?.summary, "Shared result.");
+      // 1.6.3 advanced both cursors across a missed manual turn. Hide its
+      // acceptance from the old observer only, then restore BB's actual log.
+      if (privateWork) {
+        acceptTurn(id, requestTurn(id, plain("PRIVATE_INPUT")), "manual");
+        finishTurn(id, "manual", "PRIVATE_MANUAL");
+      }
+      const manual = privateWork ? records.findLast(event => event.type === "turn/input/accepted") : undefined;
+      acceptTurn(id, requestTurn(id, plain("Continue"), { initiator: "system" }), "auto");
+      finishTurn(id, "auto", privateWork ? "PRIVATE_QUEUED" : "Shared continuation.");
+      if (manual) records.splice(records.indexOf(manual), 1);
+      if (scenario.endsWith("503")) observed.reportHttpStatus = 503;
+      await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(id)!, lastAssistantText: null });
+      if (manual) records.splice(manual.seq - 1, 0, manual);
+      const seq = records.at(-1)!.seq;
+      assert.equal(db.prepare("SELECT idleSeq FROM tracking").pluck().get(), seq);
+      if (scenario === "acknowledged") db.prepare("UPDATE tracking SET reconcileSeq = ?").run(seq);
+      assert.equal(db.prepare("SELECT count(*) FROM reports WHERE payload IS NOT NULL").pluck().get(), Number(scenario.endsWith("503")));
+    }
+    const before = observed.attempts.length;
+    asLegacyJournal(host);
+    if (scenario === "queued 503") {
+      // A command receipt can still be in the same outbox.
+      db.prepare("UPDATE reports SET payload = ? WHERE key = ?").run(JSON.stringify(observed.reports[0]), `ack:${waveStart.outboxId}`);
+    }
+    if (scenario !== "active") acceptTurn(id, requestTurn(id, plain("Continue"), { initiator: "agent" }), "later");
+    finishTurn(id, scenario === "active" ? "original" : "later", privateWork ? "PRIVATE_LATER" : "Shared final.");
+    threads.set(id, { ...threads.get(id)!, status: "idle", environmentId: privateWork ? "env_shared" : null });
+    const next = await reload();
+    next.sdk.stub("plugins.callRpc", () => ({ env_shared: { outcome: "available",
+      pullRequest: { url: "https://github.com/example/test/pull/99", state: "open" } } }));
+    await cli("sync-now");
+    const sent = observed.attempts.slice(before);
+    if (scenario === "queued 503") assert.deepEqual(sent.shift(), observed.reports[0]);
+    assert.deepEqual(sent.map(row => row.summary), privateWork ? [] :
+      scenario === "clean 503" ? ["Shared continuation.", "Shared final."] : ["Shared final."]);
+    assert.equal(host.storage.database().prepare("SELECT count(*) FROM reports WHERE payload IS NOT NULL").pluck().get(), 0);
+    assert.equal(Boolean(host.storage.database().prepare("SELECT followUpClaimId FROM tracking").pluck().get()), privateWork);
+    assert.equal(host.storage.database().prepare("SELECT commandSeq FROM tracking").pluck().get(), 0);
+  });
+}
+
+for (const delayed of [false, true]) {
+  test(`an immediate Context retry after private work reports only its own turn (delayed ID: ${delayed})`, async t => {
+    const host = await failedStart(t);
+    const { id, harness, observed, cli, lastRequest, startTurn, finishTurn, setThread, emit, reload } = host;
+    const original = lastRequest();
+    startTurn("manual", "user");
+    finishTurn(id, "manual", "PRIVATE_MANUAL");
+    setThread("idle", { environmentId: "env_shared" });
+    harness.sdk.stub("threads.retry", () => {
+      setThread("active");
+      if (delayed) return { ok: true, delivery: "sent", turnRequestId: original, attempt: 2 };
+      retryTurn(host, original, "retry-turn");
+      return { ok: true, delivery: "sent", turnRequestId: original, attempt: 2, turnId: "retry-turn" };
+    });
+    observed.commands = [operation("control", "retry", { externalThreadId: id, action: "retry" })];
+    await cli("sync-now");
+    observed.commands = [];
+    assert.equal(observed.reports.at(-1)?.recoveredFromFailed, true);
+    if (delayed) retryTurn(host, original, "retry-turn");
+    finishTurn(id, "retry-turn", "Shared retry.");
+    if (!delayed) {
+      await emit("thread.idle", "idle", "Shared retry.");
+      assert.equal(observed.reports.at(-1)?.summary, "Shared retry.");
+    }
+    startTurn("later", "system");
+    finishTurn(id, "later", "PRIVATE_LATER");
+    setThread("idle");
+    await reload();
+    await cli("sync-now");
+    assert.deepEqual(observed.attempts.filter(row => row.status === "idle").map(row => row.summary), ["Shared retry."]);
     assert.doesNotMatch(JSON.stringify(observed.attempts), /PRIVATE_/);
   });
 }

@@ -27,7 +27,7 @@ type Tracking = {
   turnId: string | null; turnStartedAt: number | null; awaitingTurnStart: 0 | 1;
   legacyCommand: 0 | 1;
   followUpClaimId: number | null; followUpBaseline: number | null; followUpTextHash: string | null;
-  reconcileSeq: number; reconcileUpdatedAt: number; idleSeq: number; prSeq: number; waitingBackground: 0 | 1; legacyDoneSent: 0 | 1; wireRevision: number;
+  commandSeq: number | null; reconcileSeq: number; reconcileUpdatedAt: number; idleSeq: number; prSeq: number; waitingBackground: 0 | 1; legacyDoneSent: 0 | 1; wireRevision: number;
   failedAt: number | null; failedSeq: number | null; failedTurnId: string | null; failedRequestId: string | null;
   recovering: 0 | 1; recoveredFollowUp: 0 | 1; prUnsent: 0 | 1;
 };
@@ -172,6 +172,9 @@ export class Journal {
     `]);
     const columns = new Set((this.db.prepare("PRAGMA table_info(tracking)").all() as { name: string }[]).map(col => col.name));
     if (columns.has("legacyCommand")) {
+      // NULL until the history behind the old, movable idle cursor has been checked.
+      if (!columns.has("commandSeq")) this.db.prepare("ALTER TABLE tracking ADD COLUMN commandSeq INTEGER").run();
+      this.db.prepare("CREATE INDEX IF NOT EXISTS tracking_unchecked ON tracking (scope, threadId) WHERE commandSeq IS NULL").run();
       if (!columns.has("answerId")) this.db.prepare("ALTER TABLE tracking ADD COLUMN answerId TEXT").run();
       if (!columns.has("turnId")) this.db.prepare("ALTER TABLE tracking ADD COLUMN turnId TEXT").run();
       if (!columns.has("turnStartedAt")) this.db.prepare("ALTER TABLE tracking ADD COLUMN turnStartedAt INTEGER").run();
@@ -208,6 +211,8 @@ export class Journal {
     }
     const reportColumns = new Set((this.db.prepare("PRAGMA table_info(reports)").all() as { name: string }[]).map(col => col.name));
     if (reportColumns.has("legacyCommand")) {
+      if (!reportColumns.has("ownershipChecked")) this.db.prepare("ALTER TABLE reports ADD COLUMN ownershipChecked INTEGER NOT NULL DEFAULT 0").run();
+      this.db.prepare("CREATE INDEX IF NOT EXISTS reports_unchecked ON reports (scope) WHERE ownershipChecked = 0 AND payload IS NOT NULL").run();
       if (!reportColumns.has("legacyStatus")) this.db.prepare("ALTER TABLE reports ADD COLUMN legacyStatus TEXT").run();
       if (!reportColumns.has("trackingTurn")) this.db.prepare("ALTER TABLE reports ADD COLUMN trackingTurn INTEGER").run();
       if (!reportColumns.has("trackingIdleSeq")) this.db.prepare("ALTER TABLE reports ADD COLUMN trackingIdleSeq INTEGER").run();
@@ -336,7 +341,7 @@ export class Journal {
 
   complete(claim: Claim, projectId: string, report: ThreadReport & { taskId: string; outboxId: string },
     followUpTextHash: string | null, legacyCommand: boolean, turn: {
-      startedAt?: number; precedingId?: string; awaitingStart?: boolean; queuedMessageId?: string; nativeAnswer?: boolean; executionBaseline?: number; retryKey?: string;
+      startedAt?: number; precedingId?: string; awaitingStart?: boolean; queuedMessageId?: string; nativeAnswer?: boolean; executionBaseline?: number; retryKey?: string; privateBeforeRetry?: boolean;
     } = {}) {
     const { taskId, outboxId, externalThreadId: threadId, status } = report;
     this.db.transaction(() => {
@@ -353,17 +358,19 @@ export class Journal {
             live?.turnStartedAt ?? null, live?.legacyCommand ?? null, turn.retryKey ?? null);
       }
       this.db.prepare(`
-        INSERT INTO tracking (scope, threadId, taskId, projectId, status, followUpClaimId, commandId, answerId, turn, legacyCommand, turnId, turnStartedAt, awaitingTurnStart, recovering, reconcileSeq)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, (SELECT coalesce(max(turn), 0) + 1 FROM tracking WHERE scope = ? AND threadId = ?), ?, ?, ?, ?, ?, ?)
+        INSERT INTO tracking (scope, threadId, taskId, projectId, status, followUpClaimId, commandId, answerId, turn, legacyCommand, turnId, turnStartedAt, awaitingTurnStart, recovering, reconcileSeq, commandSeq, recoveredFollowUp)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, (SELECT coalesce(max(turn), 0) + 1 FROM tracking WHERE scope = ? AND threadId = ?), ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (scope, threadId, taskId) DO UPDATE SET status = excluded.status, projectId = excluded.projectId,
           followUpClaimId = excluded.followUpClaimId, commandId = excluded.commandId, answerId = excluded.answerId, turn = excluded.turn,
           turnId = excluded.turnId, turnStartedAt = excluded.turnStartedAt, awaitingTurnStart = excluded.awaitingTurnStart,
           legacyCommand = excluded.legacyCommand, reconcileSeq = excluded.reconcileSeq, reconcileUpdatedAt = 0, idleSeq = 0, prSeq = 0, waitingBackground = 0, legacyDoneSent = 0,
           failedAt = NULL, failedSeq = NULL, failedTurnId = NULL, failedRequestId = NULL,
-          recovering = excluded.recovering,
-          recoveredFollowUp = CASE WHEN excluded.followUpClaimId IS NULL THEN max(tracking.recoveredFollowUp, tracking.followUpClaimId IS NOT NULL) ELSE 0 END
+          recovering = excluded.recovering, commandSeq = excluded.commandSeq,
+          recoveredFollowUp = CASE WHEN excluded.followUpClaimId IS NULL THEN max(excluded.recoveredFollowUp, tracking.recoveredFollowUp, tracking.followUpClaimId IS NOT NULL) ELSE 0 END
       `).run(claim.scope, threadId, taskId, projectId, status, followUpTextHash === null ? null : claim.id,
-        turn.nativeAnswer ? null : outboxId, turn.nativeAnswer ? outboxId : null, claim.scope, threadId, Number(legacyCommand), report.turnId ?? turn.precedingId ?? null, turn.startedAt ?? null, Number(!!turn.awaitingStart), Number(!!report.recoveredFromFailed), turn.executionBaseline ?? 0);
+        turn.nativeAnswer ? null : outboxId, turn.nativeAnswer ? outboxId : null, claim.scope, threadId, Number(legacyCommand),
+        report.turnId ?? turn.precedingId ?? null, turn.startedAt ?? null, Number(!!turn.awaitingStart), Number(!!report.recoveredFromFailed),
+        turn.executionBaseline ?? 0, turn.executionBaseline ?? claim.baseline ?? 0, Number(!!turn.privateBeforeRetry));
       this.saveReceipt(claim.id, report);
       this.enqueue(claim.scope, `ack:${outboxId}`, report, projectId);
     })();
@@ -447,6 +454,43 @@ export class Journal {
       ORDER BY tracking.turn DESC LIMIT 1
     `)
       .get(scope, threadId, taskId ?? null, taskId ?? null) as Tracking | undefined;
+  }
+
+  uncheckedTracking(scope: string, threadId?: string) {
+    return this.db.prepare(`
+      SELECT tracking.*, claims.baseline AS followUpBaseline, claims.followUpTextHash FROM tracking
+      LEFT JOIN claims ON claims.id = tracking.followUpClaimId
+      WHERE tracking.scope = ? AND commandSeq IS NULL AND (? IS NULL OR tracking.threadId = ?)
+    `).all(scope, threadId ?? null, threadId ?? null) as Tracking[];
+  }
+
+  // Commit the check and the outbox decision together. A later command may
+  // already have replaced the one that produced an old pending observation.
+  validateOwnership(scope: string, row: Tracking, commandSeq: number, privateSeq?: number, privateBeforeRetry = false) {
+    const { threadId, taskId } = row;
+    this.db.transaction(() => {
+      this.db.prepare(`UPDATE reports SET ownershipChecked = 1, payload = CASE
+          WHEN ? AND trackingTurn = ? AND json_extract(payload, '$.outboxId') IS ? THEN payload END
+        WHERE scope = ? AND ownershipChecked = 0 AND payload IS NOT NULL AND key NOT LIKE 'ack:%'
+          AND json_extract(payload, '$.externalThreadId') = ? AND json_extract(payload, '$.taskId') = ?`)
+        .run(Number(privateSeq === undefined), row.turn, row.answerId ?? row.commandId, scope, threadId, taskId);
+      this.db.prepare(`UPDATE tracking SET commandSeq = ?, reconcileSeq = max(reconcileSeq, ?), recoveredFollowUp = max(recoveredFollowUp, ?)
+        WHERE scope = ? AND threadId = ? AND taskId = ?`)
+        .run(commandSeq, commandSeq, Number(privateBeforeRetry), scope, threadId, taskId);
+      if (privateBeforeRetry && !row.waitingBackground && (row.idleSeq || row.status === "done" || row.status === "pr_opened")) {
+        this.keepLaterTurnsInBb(scope, threadId, taskId);
+      }
+      // If the old cursor crossed private input, neither its PR nor its
+      // recovery window is trustworthy. Otherwise ordinary catch-up can still
+      // deliver a missed result that preceded the private input.
+      if (privateSeq !== undefined && privateSeq <= Math.max(row.idleSeq, row.reconcileSeq, row.prSeq, row.failedSeq ?? 0)) {
+        this.keepLaterTurnsInBb(scope, threadId, taskId);
+        this.db.prepare(`UPDATE tracking SET prUrl = NULL, prState = NULL, failedAt = NULL, waitingBackground = 0,
+            status = CASE WHEN status IN ('running', 'waiting_for_input', 'pr_opened') THEN 'idle' ELSE status END,
+            idleSeq = max(idleSeq, ?)
+          WHERE scope = ? AND threadId = ? AND taskId = ?`).run(privateSeq, scope, threadId, taskId);
+      }
+    })();
   }
 
   approvedFollowUps(scope: string, threadId: string, lastClaimId: number) {
@@ -656,7 +700,7 @@ export class Journal {
     trackingIdleSeq: number | null = null,
   ): boolean {
     return Boolean(this.db.prepare(
-      "INSERT OR IGNORE INTO reports (scope, key, payload, projectId, legacyCommand, legacyStatus, trackingTurn, trackingIdleSeq) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT OR IGNORE INTO reports (scope, key, payload, projectId, legacyCommand, legacyStatus, trackingTurn, trackingIdleSeq, ownershipChecked) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)",
     ).run(scope, key, JSON.stringify(withRecoveryId(key, report)), projectId ?? null, Number(legacyCommand), legacyStatus, trackingTurn, trackingIdleSeq).changes);
   }
 
@@ -745,9 +789,9 @@ export class Journal {
         report.taskId,
       );
       if (cursor?.retry) {
-        this.db.prepare(`UPDATE tracking SET turnId = ?, reconcileSeq = ?, recoveredFollowUp = max(recoveredFollowUp, ?)
+        this.db.prepare(`UPDATE tracking SET turnId = ?, reconcileSeq = ?, commandSeq = ?, recoveredFollowUp = max(recoveredFollowUp, ?)
           WHERE scope = ? AND threadId = ? AND taskId = ?`)
-          .run(report.turnId, cursor.retry.baseline, Number(cursor.retry.privateBefore), scope, report.externalThreadId, report.taskId);
+          .run(report.turnId, cursor.retry.baseline, cursor.retry.baseline, Number(cursor.retry.privateBefore), scope, report.externalThreadId, report.taskId);
       }
       // A follow-up covers one turn, also when that turn recovered it.
       const finished = this.tracked(scope, report.externalThreadId, report.taskId);
@@ -769,7 +813,7 @@ export class Journal {
 
   pending(scope: string, after: number) {
     const rows = this.db.prepare(`
-      SELECT id, key, projectId, legacyCommand, legacyStatus, trackingTurn, trackingIdleSeq, payload
+      SELECT id, key, projectId, legacyCommand, legacyStatus, trackingTurn, trackingIdleSeq, ownershipChecked, payload
       FROM reports WHERE scope = ? AND id > ? AND payload IS NOT NULL ORDER BY id LIMIT 100
     `).all(scope, after) as {
       id: number;
@@ -779,6 +823,7 @@ export class Journal {
       trackingTurn: number | null;
       trackingIdleSeq: number | null;
       key: string;
+      ownershipChecked: 0 | 1;
       payload: string;
     }[];
     // Also repair acknowledgements queued before the report ID was required.
