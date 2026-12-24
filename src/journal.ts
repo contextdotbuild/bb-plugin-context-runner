@@ -511,6 +511,10 @@ export class Journal {
       this.db.prepare(`UPDATE tracking SET commandSeq = ?, reconcileSeq = max(reconcileSeq, ?), recoveredFollowUp = max(recoveredFollowUp, ?)
         WHERE scope = ? AND threadId = ? AND taskId = ?`)
         .run(commandSeq, commandSeq, Number(scoped), scope, threadId, taskId);
+      if (!row.commandId && row.answerId && row.status === "failed") {
+        this.db.prepare("UPDATE tracking SET failedAt = NULL WHERE scope = ? AND threadId = ? AND taskId = ?")
+          .run(scope, threadId, taskId);
+      }
       if (scoped && !row.waitingBackground && (row.status === "idle" || row.status === "done" || row.status === "pr_opened")) {
         this.keepLaterTurnsInBb(scope, threadId, taskId);
       }
@@ -834,6 +838,9 @@ export class Journal {
         this.keepLaterTurnsInBb(scope, report.externalThreadId, report.taskId);
       }
       if (report.status === "failed") {
+        // An answer on an existing BB thread has no authority to reopen it
+        // for subsequent automation, even when BB omits the completion.
+        if (finished?.answerId && !finished.commandId) failure = undefined;
         this.db.prepare(`UPDATE tracking SET failedAt = ?, failedSeq = ?, failedTurnId = ?, failedRequestId = ?, recovering = 0
           WHERE scope = ? AND threadId = ? AND taskId = ?`)
           .run(failure ? Date.now() : null, failure?.seq ?? null, failure?.turnId ?? null, failure?.requestId ?? null, scope, report.externalThreadId, report.taskId);

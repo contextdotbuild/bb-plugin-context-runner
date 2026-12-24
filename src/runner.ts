@@ -2048,7 +2048,7 @@ export class Runner {
         signal.throwIfAborted();
         if ((error as { code?: string })?.code === "thread_not_found") {
           // Only the fixed missing-thread notification needs no BB history.
-          const missing = ["queued", "running", "waiting_for_input"].includes(row.status) || row.waitingBackground;
+          const missing = pending.length > 0 || ["queued", "running", "waiting_for_input"].includes(row.status) || row.waitingBackground;
           this.journal.validateOwnership(scope, row, 0, 0, false,
             pending.map(({ id, key, report }) => ({ id, report: key === removed ? report : undefined })),
             missing ? { contractVersion: version, taskId: row.taskId, externalThreadId: row.threadId,
@@ -2939,7 +2939,8 @@ export class Runner {
         });
         const failedTurn = last?.scope.kind === "turn" && (last.type !== "turn/completed" || last.data.status === "failed")
           ? last.scope.turnId : undefined;
-        if (shared?.type === "turn/input/accepted" && shared.scope.kind === "turn" && shared.scope.turnId === failedTurn) {
+        const boundFailure = tracked.recoveredFollowUp && tracked.turnId && tracked.turnId === failedTurn;
+        if (boundFailure || (shared?.type === "turn/input/accepted" && shared.scope.kind === "turn" && shared.scope.turnId === failedTurn)) {
           return this.observe(thread, { status: "failed" }, `failed:${thread.latestAttentionAt}`,
             undefined, tracked.taskId, { keepLaterTurnsInBb: true });
         }
