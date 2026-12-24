@@ -1632,8 +1632,9 @@ export class Runner {
   private async isContextRetry(threadId: string, taskId: string, requestId: string, signal: AbortSignal, original?: string | null): Promise<boolean> {
     const request = await this.findRequest(threadId, requestId, signal);
     return isAutomatedContinuationInitiator(request?.initiator) && !!request?.retryOfRequestId &&
-      (!original || request.retryOfRequestId === original) &&
-      await this.contextOwnsRequests(threadId, taskId, new Set([request.retryOfRequestId]), signal, false);
+      // The original was already checked when it failed.
+      (original ? request.retryOfRequestId === original
+        : await this.contextOwnsRequests(threadId, taskId, new Set([request.retryOfRequestId]), signal, false));
   }
 
   private async automatedContinuation(
@@ -1784,6 +1785,9 @@ export class Runner {
     completed: boolean,
     tag: "bg-cleared" | "private-cleared",
   ) {
+    const scope = this.connection?.scope;
+    // Private input joined a recovered task, so later automated turns may be continuing it.
+    if (scope && tracked.failedSeq !== null) this.journal.keepLaterTurnsInBb(scope, thread.id, tracked.taskId);
     if (tracked.prUrl) {
       const linked = await this.linkedPullRequest(thread.environmentId);
       const prState = resolvePullRequestState({
@@ -2672,7 +2676,11 @@ export class Runner {
           accepted.add(turnId);
           live = turnId;
         }
-      } else if (event.type === "turn/started" && turnId) startedAt.set(turnId, event.createdAt);
+      } else if (event.type === "turn/started" && turnId) {
+        startedAt.set(turnId, event.createdAt);
+        // The turn before it crashed without a completion record.
+        if (live && live !== turnId) live = completion = undefined;
+      }
       else if (event.type === "turn/completed" && turnId) {
         if (live === turnId) live = undefined;
         // Only the last turn counts. If it failed too, the task is still failed.

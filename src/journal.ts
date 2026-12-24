@@ -499,6 +499,13 @@ export class Journal {
     `).run(turnId, startedAt ?? null, Number(settles), completedSeq ?? 0, scope, row.threadId, row.taskId, row.turn).changes);
   }
 
+  // Settle like a finished follow-up: later turns and PRs stay in BB.
+  keepLaterTurnsInBb(scope: string, threadId: string, taskId: string) {
+    this.db.prepare(`UPDATE tracking SET followUpClaimId = coalesce(followUpClaimId, (SELECT claimId FROM claim_keys
+      WHERE claim_keys.scope = tracking.scope AND key = 'outbox:' || coalesce(tracking.commandId, tracking.answerId)))
+      WHERE scope = ? AND threadId = ? AND taskId = ?`).run(scope, threadId, taskId);
+  }
+
   // Context decides whether the recovery stands. A refused recovery leaves the
   // task failed, unless a later recovery report is still waiting for its answer.
   // Context never stored a PR that a refused report named, so name it again next time.
@@ -709,6 +716,11 @@ export class Journal {
         report.externalThreadId,
         report.taskId,
       );
+      // A follow-up covers one turn, also when that turn recovered it.
+      const finished = this.tracked(scope, report.externalThreadId, report.taskId);
+      if (finished?.recoveredFollowUp && !finished.waitingBackground && ["idle", "pr_opened", "done"].includes(report.status)) {
+        this.keepLaterTurnsInBb(scope, report.externalThreadId, report.taskId);
+      }
       if (report.status === "failed") {
         this.db.prepare(`UPDATE tracking SET failedAt = ?, failedSeq = ?, failedTurnId = ?, failedRequestId = ?, recovering = 0
           WHERE scope = ? AND threadId = ? AND taskId = ?`)
