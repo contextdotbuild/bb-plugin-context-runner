@@ -2886,7 +2886,7 @@ export class Runner {
     const answered = new Set(events.flatMap(event => event.type === "turn/input/accepted" ? [event.data.clientRequestId] : []));
     for (const event of isPrivate || (isFollowUp && completion) ? [] : events) {
       if (event.type === "client/turn/requested" && !rejected.has(event.data.requestId) &&
-          !answered.has(event.data.requestId) && !await isAutomated(event.data.requestId)) return { undecided: true };
+          !answered.has(event.data.requestId) && !await isAutomated(event.data.requestId, live)) return { undecided: true };
     }
     const resume = async (turnId: string, observation: string, report: (row: Tracking) => Promise<boolean>) => {
       // Context already answered this update. Wait for the next one.

@@ -9808,6 +9808,15 @@ for (const delivery of ["sent", "queued"] as const) {
     await harness.behavior.emitThreadEvent("thread.failed", { thread: setThread("error"), error: "Failed again." });
     assert.equal(observed.reports.at(-1)?.status, "failed");
     retryTurn(host, original, "automatic");
+    if (delivery === "queued") {
+      // A child completion can wait in BB until the live retry's question is answered.
+      host.requestTurn(id, plain("Child finished."), { initiator: "agent" });
+      const interaction = { ...question(id), turnId: "automatic" };
+      harness.sdk.stub("threads.interactions.list", () => [interaction]);
+      await harness.behavior.emitThreadEvent("interaction.pending", { thread: setThread("active"), interaction });
+      assert.equal(observed.reports.at(-1)?.status, "waiting_for_input");
+      assert.match(JSON.stringify(observed.reports.at(-1)), /Which branch/);
+    }
     finishTurn(id, "automatic", "Recovered follow-up.");
     await emit("thread.idle", "idle", "Recovered follow-up.");
     assert.equal(observed.reports.at(-1)?.summary, "Recovered follow-up.");
