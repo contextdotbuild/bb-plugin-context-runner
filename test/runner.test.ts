@@ -8947,6 +8947,8 @@ test("a Context retry of a failed follow-up never picks up another pull request 
   const { observed, cli, harness, lastRequest, failTurn, finishTurn, emit, setThread, id } = host;
   harness.sdk.stub("plugins.callRpc", () => ({ env_shared: { outcome: "available",
     pullRequest: { url: "https://github.com/example/test/pull/99", state: "open" } } }));
+  host.startTurn("earlier-private", "user");
+  finishTurn(id, "earlier-private", "PRIVATE_EARLIER");
   observed.commands = [operation("message", "follow-up", { externalThreadId: id })];
   await cli("sync-now");
   const request = lastRequest();
@@ -9406,26 +9408,74 @@ test("a recovered retry acknowledgement persists its report ID across a lost rep
   assert.equal(harness.inspection.sdk.callsTo("threads.retry").length, 1);
 });
 
-test("catch-up keeps the last public result before private input without the environment's new PR", async t => {
-  const { observed, cli, startTurn, finishTurn, setThread, id, reload } = await failedStart(t);
+for (const scenario of ["active private turn", "running verification", "missed events", "interrupted read"] as const) {
+  test(`catch-up preserves the result before private input without the ambient PR after ${scenario}`, async t => {
+    const { observed, cli, run, startTurn, finishTurn, setThread, id, reload } = await failedStart(t);
+    startTurn("recovery", "system");
+    finishTurn(id, "recovery", "Back on track.");
+    setThread("idle");
+    await cli("sync-now");
+    assert.equal(observed.reports.at(-1)?.status, "idle");
+    startTurn("check", "agent");
+    if (scenario === "running verification") {
+      setThread("active");
+      await reload();
+      await cli("sync-now");
+      assert.equal(observed.reports.at(-1)?.status, "running");
+    }
+    const before = observed.attempts.length;
+    finishTurn(id, "check", "Checks passed.");
+    startTurn("private", "user");
+    if (scenario !== "active private turn") {
+      // A manual turn does not need a successful completion to end sharing.
+      startTurn("after-private", "system");
+      finishTurn(id, "after-private", "PRIVATE_CONTINUATION");
+    }
+    setThread(scenario === "active private turn" ? "active" : "idle", { environmentId: "env_shared" });
+    if (scenario === "interrupted read") {
+      let reads = 0;
+      (await reload()).sdk.stub("threads.get", () => {
+        reads++;
+        throw new Error("BB read interrupted.");
+      });
+      await run("sync-now");
+      assert.ok(reads > 0);
+      assert.equal(observed.attempts.length, before);
+    }
+    (await reload()).sdk.stub("plugins.callRpc", () => ({
+      env_shared: { outcome: "available", pullRequest: { url: "https://github.com/example/test/pull/99", state: "open" } },
+    }));
+    await cli("sync-now");
+    assert.deepEqual(observed.attempts.slice(before).map(row => [row.summary, row.prUrl]), [["Checks passed.", undefined]]);
+    startTurn("later", "system");
+    finishTurn(id, "later", "PRIVATE_LATER");
+    setThread("idle");
+    await reload();
+    await cli("sync-now");
+    assert.equal(observed.attempts.length, before + 1);
+  });
+}
+
+test("a failed private turn cannot leave the settled background task running", async t => {
+  const { observed, cli, startTurn, finishTurn, failTurn, setThread, id, reload } = await failedStart(t);
   startTurn("recovery", "system");
-  finishTurn(id, "recovery", "Back on track.");
-  setThread("idle");
+  finishTurn(id, "recovery", "Checking.");
+  setThread("idle", { activeBackgroundAgentCount: 1 });
+  await cli("sync-now");
+  assert.equal(observed.reports.at(-1)?.status, "running");
+  startTurn("private", "user");
+  failTurn(id, "private");
+  setThread("idle", { activeBackgroundAgentCount: 0 });
+  await reload();
   await cli("sync-now");
   assert.equal(observed.reports.at(-1)?.status, "idle");
   const before = observed.attempts.length;
-  startTurn("check", "agent");
-  finishTurn(id, "check", "Checks passed.");
-  startTurn("private", "user");
-  // A manual turn does not need a successful completion to end sharing.
-  startTurn("after-private", "system");
-  finishTurn(id, "after-private", "PRIVATE_CONTINUATION");
-  setThread("idle", { environmentId: "env_shared" });
-  (await reload()).sdk.stub("plugins.callRpc", () => ({
-    env_shared: { outcome: "available", pullRequest: { url: "https://github.com/example/test/pull/99", state: "open" } },
-  }));
+  startTurn("later", "system");
+  finishTurn(id, "later", "PRIVATE_LATER");
+  setThread("idle");
+  await reload();
   await cli("sync-now");
-  assert.deepEqual(observed.attempts.slice(before).map(row => [row.summary, row.prUrl]), [["Checks passed.", undefined]]);
+  assert.equal(observed.attempts.length, before);
 });
 
 test("an explicit retry queued by an older runner gets its recovery ID on replay", async t => {

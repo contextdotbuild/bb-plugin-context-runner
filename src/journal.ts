@@ -325,7 +325,7 @@ export class Journal {
 
   complete(claim: Claim, projectId: string, report: ThreadReport & { taskId: string; outboxId: string },
     followUpTextHash: string | null, legacyCommand: boolean, turn: {
-      startedAt?: number; precedingId?: string; awaitingStart?: boolean; queuedMessageId?: string; nativeAnswer?: boolean;
+      startedAt?: number; precedingId?: string; awaitingStart?: boolean; queuedMessageId?: string; nativeAnswer?: boolean; retryBaseline?: number;
     } = {}) {
     const { taskId, outboxId, externalThreadId: threadId, status } = report;
     this.db.transaction(() => {
@@ -342,17 +342,17 @@ export class Journal {
             live?.turnStartedAt ?? null, live?.legacyCommand ?? null);
       }
       this.db.prepare(`
-        INSERT INTO tracking (scope, threadId, taskId, projectId, status, followUpClaimId, commandId, answerId, turn, legacyCommand, turnId, turnStartedAt, awaitingTurnStart, recovering)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, (SELECT coalesce(max(turn), 0) + 1 FROM tracking WHERE scope = ? AND threadId = ?), ?, ?, ?, ?, ?)
+        INSERT INTO tracking (scope, threadId, taskId, projectId, status, followUpClaimId, commandId, answerId, turn, legacyCommand, turnId, turnStartedAt, awaitingTurnStart, recovering, reconcileSeq)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, (SELECT coalesce(max(turn), 0) + 1 FROM tracking WHERE scope = ? AND threadId = ?), ?, ?, ?, ?, ?, ?)
         ON CONFLICT (scope, threadId, taskId) DO UPDATE SET status = excluded.status, projectId = excluded.projectId,
           followUpClaimId = excluded.followUpClaimId, commandId = excluded.commandId, answerId = excluded.answerId, turn = excluded.turn,
           turnId = excluded.turnId, turnStartedAt = excluded.turnStartedAt, awaitingTurnStart = excluded.awaitingTurnStart,
-          legacyCommand = excluded.legacyCommand, reconcileSeq = 0, reconcileUpdatedAt = 0, idleSeq = 0, prSeq = 0, waitingBackground = 0, legacyDoneSent = 0,
+          legacyCommand = excluded.legacyCommand, reconcileSeq = excluded.reconcileSeq, reconcileUpdatedAt = 0, idleSeq = 0, prSeq = 0, waitingBackground = 0, legacyDoneSent = 0,
           failedAt = NULL, failedSeq = NULL, failedTurnId = NULL, failedRequestId = NULL,
           recovering = excluded.recovering,
           recoveredFollowUp = CASE WHEN excluded.followUpClaimId IS NULL THEN max(tracking.recoveredFollowUp, tracking.followUpClaimId IS NOT NULL) ELSE 0 END
       `).run(claim.scope, threadId, taskId, projectId, status, followUpTextHash === null ? null : claim.id,
-        turn.nativeAnswer ? null : outboxId, turn.nativeAnswer ? outboxId : null, claim.scope, threadId, Number(legacyCommand), report.turnId ?? turn.precedingId ?? null, turn.startedAt ?? null, Number(!!turn.awaitingStart), Number(!!report.recoveredFromFailed));
+        turn.nativeAnswer ? null : outboxId, turn.nativeAnswer ? outboxId : null, claim.scope, threadId, Number(legacyCommand), report.turnId ?? turn.precedingId ?? null, turn.startedAt ?? null, Number(!!turn.awaitingStart), Number(!!report.recoveredFromFailed), turn.retryBaseline ?? 0);
       this.saveReceipt(claim.id, report);
       this.enqueue(claim.scope, `ack:${outboxId}`, report, projectId);
     })();

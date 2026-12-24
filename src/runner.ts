@@ -1005,6 +1005,7 @@ export class Runner {
     let queuedMessageId: string | undefined;
     let deleted: Awaited<ReturnType<Runner["pendingDeletion"]>>;
     let awaitingStart = false;
+    let retryBaseline: number | undefined;
     let dispatchedAt: number | undefined;
     if (!completed) {
       try {
@@ -1038,6 +1039,12 @@ export class Runner {
               const claimId = this.journal.queuedClaimId(scope, tracked);
               if (claimId !== undefined) deleted = await this.pendingDeletion(existing, tracked, claimId,
                 command.controlParams!.queuedMessageId!, signal);
+            }
+            // An explicit retry starts a new observation window on an existing
+            // thread. Earlier private turns do not belong to that window.
+            if (command.action === "retry") {
+              const [last] = await this.bb.sdk.threads.events.list({ threadId: existing.id, order: "desc", limit: "1", signal });
+              retryBaseline = last?.seq;
             }
             const { skipped, queuedMessageId: retryId, ...progress } = await applyControl(this.bb.sdk.threads, existing, command, signal);
             if (skipped) deleted = undefined;
@@ -1152,7 +1159,7 @@ export class Runner {
       this.journal.acknowledgeControl(claim, target.id, report, control?.applied || status === "cancelled", deleted);
     } else this.journal.complete(claim, target.id, report, command.kind === "message" ? fingerprint(command.text) : null,
       !active.extendedSync, { startedAt: turnStartedAt,
-        precedingId, awaitingStart, queuedMessageId, nativeAnswer });
+        precedingId, awaitingStart, queuedMessageId, nativeAnswer, retryBaseline });
     await this.flush(active, scope, targets, signal);
     return externalThreadId;
   }
@@ -1988,14 +1995,19 @@ export class Runner {
   // request can be continuing an earlier private turn, even if its own input
   // looks automated. Unaccepted requests (including rejections) do not count.
   private async privateInputSeq(tracked: Tracking, signal: AbortSignal): Promise<number | undefined> {
+    const automated = new Set<string>();
     for await (const page of this.eventPages({
-      threadId: tracked.threadId, afterSeq: String(tracked.idleSeq),
-      types: ["client/turn/start", "turn/input/accepted"], signal,
+      threadId: tracked.threadId, afterSeq: String(tracked.idleSeq || tracked.reconcileSeq),
+      types: ["client/turn/start", "client/turn/requested", "turn/input/accepted"], signal,
     }, "asc")) {
       for (const event of page) {
+        if (event.type === "client/turn/requested" && !event.data.retryOfRequestId &&
+            isAutomatedContinuationInitiator(event.data.initiator)) automated.add(event.data.requestId);
         if (event.type === "client/turn/start" && !isAutomatedContinuationInitiator(event.data.initiator)) return event.seq;
         if (event.type !== "turn/input/accepted") continue;
         const id = event.data.clientRequestId;
+        if (id && automated.delete(id)) continue;
+        // Retries and requests queued before the window need their original input.
         if (!id || !await this.contextOwnsRequests(tracked.threadId, tracked.taskId, new Set([id]), signal)) return event.seq;
       }
     }
@@ -2008,8 +2020,14 @@ export class Runner {
   }
 
   private async privateContinuation(tracked: Tracking, signal: AbortSignal) {
-    if (tracked.followUpClaimId !== null || !tracked.idleSeq || await this.privateInputSeq(tracked, signal) === undefined) return false;
-    if (tracked.status === "idle") this.keepLaterTurnsInBb(tracked);
+    if (tracked.followUpClaimId !== null || !tracked.idleSeq) return false;
+    const privateSeq = await this.privateInputSeq(tracked, signal);
+    if (privateSeq === undefined) return false;
+    const scope = this.connection?.scope;
+    if (scope && tracked.status === "idle") {
+      const thread = await this.bb.sdk.threads.get({ threadId: tracked.threadId, signal });
+      await this.reconcileAutomatedContinuations(scope, thread, tracked, signal, privateSeq);
+    }
     return true;
   }
 
@@ -2020,14 +2038,15 @@ export class Runner {
     });
     const privateSeq = tracked.followUpClaimId === null ? await this.privateInputSeq(tracked, signal) : undefined;
     if (privateSeq !== undefined) {
-      if (tracked.status === "done" || tracked.status === "pr_opened" || (tracked.status === "idle" && tracked.idleSeq > 0)) {
-        const scope = this.connection?.scope;
-        if (scope) await this.reconcileAutomatedContinuations(scope, thread, tracked, signal, privateSeq);
-        if (thread.archivedAt !== null && tracked.status !== "done") await this.reportArchived(thread, tracked);
-      } else if (record?.type === "turn/completed" && record.data.status === "completed" && !thread.activeBackgroundAgentCount) {
-        this.keepLaterTurnsInBb(tracked);
-        await this.clearWithoutPrivateText(thread, tracked, record.seq, true, "private-cleared");
-      }
+      const scope = this.connection?.scope;
+      if (!scope) return;
+      const settled = tracked.status === "done" || tracked.status === "pr_opened" || (tracked.status === "idle" && tracked.idleSeq > 0);
+      const completed = record?.type === "turn/completed" && record.data.status === "completed";
+      const waiting = tracked.waitingBackground || tracked.idleSeq > 0;
+      if (!settled && (thread.activeBackgroundAgentCount || (!waiting && !completed))) return;
+      await this.reconcileAutomatedContinuations(scope, thread, tracked, signal, privateSeq);
+      const after = this.journal.tracked(scope, thread.id, tracked.taskId);
+      if (thread.archivedAt !== null && after && after.status !== "done") await this.reportArchived(thread, after);
       return;
     }
     if (tracked.status === "pr_opened") {
@@ -2984,7 +3003,6 @@ export class Runner {
     });
     privateSeq ??= await this.privateInputSeq(tracked, signal);
     const beforeSeq = privateSeq ?? (latest?.seq ?? tracked.reconcileSeq) + 1;
-    if (privateSeq !== undefined) this.keepLaterTurnsInBb(tracked);
     let highestSeq = tracked.reconcileSeq;
     let dto: Thread | undefined;
     for await (const page of this.eventPages({
@@ -2996,7 +3014,7 @@ export class Runner {
         if (record.data.status !== "completed") continue;
         if (!await this.automatedContinuation(thread.id, record, signal)) continue;
         const current = this.journal.tracked(scope, thread.id, tracked.taskId);
-        if (!current || (privateSeq === undefined && current.followUpClaimId !== null)) return;
+        if (!current || current.followUpClaimId !== null) return;
         const turnText = await this.turnAssistantText(thread.id, record, signal);
         const doneObservation = `done:${record.seq}:${fingerprint(turnText)}`;
         const idleObservation = `idle:${record.seq}:${fingerprint(turnText)}`;
@@ -3026,11 +3044,22 @@ export class Runner {
         const observation = dto.archivedAt !== null ? doneObservation : idleObservation;
         const ok = current.status === "done" && current.prUrl
           ? await this.reportAddendum(dto, current, turnText, record.seq, true)
-          : current.status === "pr_opened" || current.status === "idle" || current.status === "done"
+          : privateSeq !== undefined || current.status === "pr_opened" || current.status === "idle" || current.status === "done"
             ? await this.reportIdle(dto, current, turnText, observation, true, record.seq)
             : true;
         if (!ok) return;
       }
+    }
+    if (privateSeq !== undefined) {
+      // Do not retire the row until every earlier result is safely journalled.
+      // On a read failure the same accepted input will bound the next pass.
+      const current = this.journal.tracked(scope, thread.id, tracked.taskId);
+      if (!current || current.followUpClaimId !== null) return;
+      if (current.status === "running" || current.status === "waiting_for_input" || (!current.idleSeq && current.status === "idle")) {
+        dto ??= await this.bb.sdk.threads.get({ threadId: thread.id, signal });
+        await this.clearWithoutPrivateText({ ...dto, environmentId: null }, current, privateSeq, true, "private-cleared");
+      }
+      this.keepLaterTurnsInBb(current);
     }
     this.journal.advanceReconcileCursor(scope, thread.id, tracked.taskId, highestSeq, thread.updatedAt);
     this.pendingDoneThreads.delete(tracked.threadId);
