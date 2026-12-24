@@ -8988,3 +8988,16 @@ test("a retry of a rejected follow-up can take in further automated messages", a
   await cli("sync-now");
   assert.deepEqual([observed.reports.at(-1)?.summary, observed.reports.at(-1)?.recoveredFromFailed], ["The follow-up is done.", true]);
 });
+
+test("a failed continuation is not replaced by an earlier result when private work follows", async t => {
+  const { observed, cli, requestTurn, acceptTurn, startTurn, finishTurn, failTurn, setThread, before, id } = await failedStart(t);
+  startTurn("first", "system");
+  finishTurn(id, "first", "First result.");
+  const request = requestTurn(id, plain("Continue."), { initiator: "agent" });
+  acceptTurn(id, request, "second");
+  failTurn(id, "second");
+  acceptTurn(id, requestTurn(id, plain("PRIVATE")), "private");
+  setThread("active");
+  await cli("sync-now");
+  assert.equal(observed.attempts.length, before);
+});
