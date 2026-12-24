@@ -9258,3 +9258,43 @@ test("a recovered task archived after private input never reports what continued
   assert.deepEqual([observed.reports.at(-1)?.status, observed.reports.at(-1)?.archived], ["idle", true]);
   assert.doesNotMatch(JSON.stringify(observed.attempts), /PRIVATE/);
 });
+
+test("a recovered follow-up waits for its background agents and still reports its own turn", async t => {
+  const { observed, cli, lastRequest, failTurn, startTurn, finishTurn, emit, harness, setThread, id } = await failedStart(t);
+  observed.commands = [operation("message", "follow-up", { externalThreadId: id })];
+  await cli("sync-now");
+  observed.commands = [];
+  failTurn(id, lastRequest());
+  await harness.behavior.emitThreadEvent("thread.failed", { thread: setThread("error"), error: "Failed." });
+  startTurn("recovery", "system");
+  await emit("thread.active", "active");
+  finishTurn(id, "recovery", "The follow-up is done.");
+  const waiting = setThread("idle", { activeBackgroundAgentCount: 1 });
+  await harness.behavior.emitThreadEvent("thread.idle", { thread: waiting, lastAssistantText: null });
+  assert.deepEqual([observed.reports.at(-1)?.status, observed.reports.at(-1)?.summary], ["running", "The follow-up is done."]);
+  startTurn("later", "agent");
+  finishTurn(id, "later", "Something else.");
+  await harness.behavior.emitThreadEvent("thread.idle", { thread: setThread("idle"), lastAssistantText: null });
+  const settled = setThread("idle", { activeBackgroundAgentCount: 0 });
+  await harness.behavior.emitThreadEvent("thread.idle", { thread: settled, lastAssistantText: null });
+  await cli("sync-now");
+  assert.equal(observed.reports.at(-1)?.status, "idle");
+  assert.doesNotMatch(JSON.stringify(observed.attempts), /Something else/);
+});
+
+test("a recovered turn that failed again on an archived thread stays failed", async t => {
+  const { observed, cli, records, startTurn, finishTurn, emit, setThread, id } = await failedStart(t);
+  startTurn("recovery", "system");
+  await emit("thread.active", "active");
+  records.push({ id: "failed-again", seq: records.length + 1, threadId: id, createdAt: 60, type: "turn/completed",
+    scope: { kind: "turn", turnId: "recovery" }, data: { providerThreadId: "provider-thread", status: "failed" } });
+  setThread("error", { archivedAt: 9 });
+  await cli("sync-now");
+  assert.equal(observed.reports.at(-1)?.status, "failed");
+  const before = observed.attempts.length;
+  startTurn("again", "system");
+  finishTurn(id, "again", "Too late.");
+  setThread("idle", { archivedAt: null });
+  await cli("sync-now");
+  assert.equal(observed.attempts.length, before);
+});

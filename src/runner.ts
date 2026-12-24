@@ -2738,14 +2738,16 @@ export class Runner {
    */
   private async finishRecoveredTurn(thread: Thread, tracked: Tracking, signal: AbortSignal): Promise<boolean> {
     const { turnId, failedSeq } = tracked;
-    if (!turnId || failedSeq === null || tracked.followUpClaimId !== null || tracked.waitingBackground ||
+    // A follow-up keeps to its own turn while that turn's background agents finish.
+    const isWaiting = Boolean(tracked.waitingBackground);
+    if (!turnId || failedSeq === null || tracked.followUpClaimId !== null || (isWaiting && !tracked.recoveredFollowUp) ||
         (tracked.status !== "running" && tracked.status !== "waiting_for_input")) return false;
     let isPrivate = false;
     let started = false;
     let error: (ThreadEvents[number] & { type: "provider/error" })["data"] | undefined;
     let end: { seq: number; completion?: ThreadEvents[number] & { type: "turn/completed" } } | undefined;
     scan: for await (const page of this.eventPages({
-      threadId: thread.id, afterSeq: String(Math.max(failedSeq, tracked.idleSeq)), signal,
+      threadId: thread.id, afterSeq: String(isWaiting ? failedSeq : Math.max(failedSeq, tracked.idleSeq)), signal,
       types: ["turn/started", "turn/input/accepted", "turn/completed", "provider/error"],
     }, "asc")) {
       for (const event of page) {
@@ -2783,8 +2785,9 @@ export class Runner {
     }
     // A start keeps following automated turns in order. A follow-up covers only this one.
     if (!tracked.recoveredFollowUp || completion.data.status !== "completed") return false;
-    const text = await this.turnAssistantText(thread.id, completion, signal);
     const stillRunning = (thread.activeBackgroundAgentCount ?? 0) > 0;
+    if (isWaiting && stillRunning) return true;
+    const text = await this.turnAssistantText(thread.id, completion, signal);
     return this.reportIdle(thread, tracked, text, `${stillRunning ? "running" : "idle"}:${seq}:${fingerprint(text)}`,
       !stillRunning, seq, stillRunning, this.connection?.liveReads ? turnId : undefined);
   }
@@ -3015,8 +3018,11 @@ export class Runner {
       if (!thread) continue;
       if (tracked.failedSeq !== null &&
           await this.finishRecoveredTurn(await this.bb.sdk.threads.get({ threadId: thread.id, signal }), tracked, signal)) {
-        const after = this.journal.tracked(scope, thread.id, tracked.taskId);
-        if (thread.archivedAt !== null && after && isObservingTaskStatus(after.status)) await this.reportArchived(thread, after);
+        if (thread.archivedAt !== null) {
+          this.journal.closeRecovery(scope, thread.id);
+          const after = this.journal.tracked(scope, thread.id, tracked.taskId);
+          if (after && isObservingTaskStatus(after.status)) await this.reportArchived(thread, after);
+        }
         continue;
       }
       if (tracked.status === "queued" && tracked.followUpClaimId === null) {
