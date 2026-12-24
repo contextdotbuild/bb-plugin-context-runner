@@ -2043,7 +2043,11 @@ export class Runner {
         const { decisions, settlement } = firstPrivate === undefined ? { decisions: pending, settlement: undefined } :
           await this.verifyMixedReports(scope, row, pending, commandSeq, firstPrivate, privateSeq, followUp, signal);
         const scoped = attached && (privateBefore || Boolean(!row.commandId && row.answerId));
-        this.journal.validateOwnership(scope, row, commandSeq, privateSeq, scoped, decisions, settlement);
+        // An accepted message already has its own mixed-input checks. Leave
+        // its foreground completion pending until BB's background work ends.
+        const waiting = row.waitingBackground && followUp?.acceptance;
+        this.journal.validateOwnership(scope, row, commandSeq, waiting ? undefined : privateSeq,
+          scoped, decisions, waiting ? undefined : settlement);
       } catch (error) {
         signal.throwIfAborted();
         if ((error as { code?: string })?.code === "thread_not_found") {
@@ -2112,6 +2116,9 @@ export class Runner {
         if ((end.type === "turn/started" || end.type === "turn/input/accepted") && end.scope.kind === "turn" &&
             (end.seq < firstPrivate || end.scope.turnId === boundTurn)) {
           replies.add(keyFor(`active:${end.scope.turnId}`));
+          if (row.failedSeq !== null && end.seq > row.failedSeq && end.scope.turnId === row.turnId) {
+            replies.add(keyFor(`recovered:${end.scope.turnId}`));
+          }
         }
         if (end.seq < firstPrivate && (end.type === "provider/error" || end.type === "system/error" ||
             (end.type === "turn/completed" && end.data.status === "failed"))) priorFailure = true;
@@ -2940,7 +2947,8 @@ export class Runner {
         const failedTurn = last?.scope.kind === "turn" && (last.type !== "turn/completed" || last.data.status === "failed")
           ? last.scope.turnId : undefined;
         const boundFailure = tracked.recoveredFollowUp && tracked.turnId && tracked.turnId === failedTurn;
-        if (boundFailure || (shared?.type === "turn/input/accepted" && shared.scope.kind === "turn" && shared.scope.turnId === failedTurn)) {
+        const missedFailure = shared?.type === "turn/completed" && shared.data.status === "failed";
+        if (missedFailure || boundFailure || (shared?.type === "turn/input/accepted" && shared.scope.kind === "turn" && shared.scope.turnId === failedTurn)) {
           return this.observe(thread, { status: "failed" }, `failed:${thread.latestAttentionAt}`,
             undefined, tracked.taskId, { keepLaterTurnsInBb: true });
         }

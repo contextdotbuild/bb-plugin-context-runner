@@ -10583,3 +10583,65 @@ for (const steer of [false, true]) {
     assert.equal(observed.attempts.length, before);
   });
 }
+
+test("a private steer before first idle cannot hide a preceding shared failure", async t => {
+  const { host, id } = await acceptedStart(t);
+  const { cli, observed, threads, acceptTurn, requestTurn, failTurn } = host;
+  failTurn(id, "original");
+  acceptTurn(id, requestTurn(id, plain("PRIVATE_INPUT")), "manual");
+  failTurn(id, "manual");
+  threads.set(id, { ...threads.get(id)!, status: "error" });
+  await host.reload();
+  await cli("sync-now");
+  assert.equal(observed.reports.at(-1)?.status, "failed");
+  assert.equal(observed.reports.at(-1)?.summary, undefined);
+});
+
+for (const scenario of ["waiting", "recovering"] as const) {
+  test(`legacy ownership keeps the approved follow-up ${scenario} across reload`, async t => {
+    const host = await waveHost(t);
+    const { observed, cli, harness, requestTurn, acceptTurn, finishTurn, failTurn, threads, reload } = host;
+    const id = "thr_existing";
+    const thread = { ...threads.get(id)!, status: "idle" as const };
+    threads.set(id, thread);
+    acceptTurn(id, requestTurn(id, plain("PRIVATE_WORK")), "manual");
+    finishTurn(id, "manual", "PRIVATE_TEXT");
+    harness.sdk.stub("threads.send", ({ input }: Parameters<Sdk["threads"]["send"]>[0]) => {
+      acceptTurn(id, requestTurn(id, input), "follow");
+      return { ok: true, delivery: "sent" };
+    });
+    observed.commands = [operation("message", "first", { externalThreadId: id })];
+    await cli("sync-now");
+    observed.commands = [];
+    if (scenario === "waiting") {
+      acceptTurn(id, requestTurn(id, plain("PRIVATE_STEER")), "follow");
+      finishTurn(id, "follow", "PRIVATE_MIXED");
+      const busy = { ...thread, activeBackgroundAgentCount: 1 };
+      threads.set(id, busy);
+      await harness.behavior.emitThreadEvent("thread.idle", { thread: busy, lastAssistantText: "PRIVATE_MIXED" });
+    } else {
+      failTurn(id, "follow");
+      await harness.behavior.emitThreadEvent("thread.failed", { thread: { ...thread, status: "error" }, error: "Failed." });
+      acceptTurn(id, requestTurn(id, plain("Continue"), { initiator: "agent" }), "recover");
+      const active = { ...thread, status: "active" as const };
+      threads.set(id, active);
+      observed.reportHttpStatus = 503;
+      await harness.behavior.emitThreadEvent("thread.active", { thread: active });
+      assert.equal(observed.attempts.at(-1)?.recoveredFromFailed, true);
+    }
+    const before = observed.reports.length;
+    host.storage.database().exec("UPDATE tracking SET commandSeq = NULL; UPDATE reports SET ownershipChecked = 0");
+    const next = await reload();
+    await cli("sync-now");
+    if (scenario === "waiting") {
+      assert.equal(observed.reports.length, before);
+      threads.set(id, thread);
+      await next.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: null });
+      assert.equal(observed.reports.at(-1)?.status, "idle");
+    } else {
+      assert.equal(observed.reports.at(-1)?.recoveredFromFailed, true);
+      assert.equal(observed.reports.at(-1)?.status, "running");
+    }
+    assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE/);
+  });
+}
