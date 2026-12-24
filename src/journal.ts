@@ -465,16 +465,21 @@ export class Journal {
   }
 
   uncheckedReports(scope: string, row: Tracking) {
-    const pending = this.db.prepare(`SELECT r.id, r.key, trackingTurn, trackingIdleSeq, payload, c.id AS claimId, c.followUpTextHash
-      FROM reports r LEFT JOIN claim_keys k ON k.scope = r.scope AND k.key = 'outbox:' || json_extract(payload, '$.outboxId')
-      LEFT JOIN claims c ON c.id = k.claimId AND c.threadId = ? AND (c.taskId IS NULL OR c.taskId = ?)
-      WHERE r.scope = ? AND ownershipChecked = 0 AND payload IS NOT NULL AND r.key NOT LIKE 'ack:%'
+    const pending = this.db.prepare(`SELECT id, key, trackingTurn, trackingIdleSeq, payload FROM reports
+      WHERE scope = ? AND ownershipChecked = 0 AND payload IS NOT NULL AND key NOT LIKE 'ack:%'
         AND json_extract(payload, '$.externalThreadId') = ? AND json_extract(payload, '$.taskId') = ?`)
-      .all(row.threadId, row.taskId, scope, row.threadId, row.taskId) as {
+      .all(scope, row.threadId, row.taskId) as {
         id: number; key: string; trackingTurn: number | null; trackingIdleSeq: number | null; payload: string;
-        claimId: number | null; followUpTextHash: string | null;
       }[];
     return pending.map(({ payload, ...entry }) => ({ ...entry, report: parseQueuedReport(payload) }));
+  }
+
+  // Answers redirect outbox IDs, so look up the execution by its BB
+  // reference, including prior messages no longer on the tracking row.
+  legacyFollowUps(scope: string, row: Tracking) {
+    return this.db.prepare(`SELECT id, followUpTextHash FROM claims WHERE scope = ? AND threadId = ?
+      AND (taskId IS NULL OR taskId = ?) AND followUpTextHash IS NOT NULL`)
+      .all(scope, row.threadId, row.taskId) as { id: number; followUpTextHash: string }[];
   }
 
   // Commit the check and the outbox decision together. Keep deduplication

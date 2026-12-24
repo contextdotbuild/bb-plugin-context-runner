@@ -10251,7 +10251,7 @@ for (const kind of ["PR refresh", "linked PR refresh", "addendum", "settlement",
   });
 }
 
-for (const kind of ["later command", "mixed completion", "mixed failure"] as const) {
+for (const kind of ["later command", "answer", "mixed completion", "mixed failure"] as const) {
   test(`mixed journal verifies each queued follow-up by its original claim after ${kind}`, async t => {
     const host = await waveHost(t);
     const { cli, observed, harness, requestTurn, acceptTurn, finishTurn, failTurn, threads, reload, run } = host;
@@ -10267,7 +10267,16 @@ for (const kind of ["later command", "mixed completion", "mixed failure"] as con
     observed.commands = [operation("message", "first", { externalThreadId: id })];
     await cli("sync-now");
     observed.commands = [];
-    if (kind !== "later command") {
+    if (kind === "answer") {
+      const interaction = { ...question(id), turnId: "follow" };
+      await harness.behavior.emitThreadEvent("interaction.pending", { thread, interaction });
+      harness.sdk.stub("threads.interactions.list", () => [interaction]);
+      harness.sdk.stub("threads.interactions.resolve", () => ({ ...interaction, status: "resolved" }));
+      observed.commands = [{ ...fixture.v14.commands.commands[0], taskId: waveStart.taskId, externalThreadId: id,
+        expectedTurnId: "follow", interactionResponse: { kind: "user_question", answers: [{ questionId: "branch", text: "release" }] } }];
+      await cli("sync-now");
+      observed.commands = [];
+    } else if (kind !== "later command") {
       acceptTurn(id, requestTurn(id, plain("PRIVATE_STEER"), { target: { kind: "steer", expectedTurnId: "follow" } }), "follow");
     }
     observed.reportHttpStatus = 503;
@@ -10275,12 +10284,16 @@ for (const kind of ["later command", "mixed completion", "mixed failure"] as con
       failTurn(id, "follow");
       await harness.behavior.emitThreadEvent("thread.failed", { thread: { ...thread, status: "error" }, error: "PRIVATE_ERROR" });
     } else {
-      const text = kind === "later command" ? "Shared result." : "PRIVATE_OUTPUT";
+      const text = kind === "later command" || kind === "answer" ? "Shared result." : "PRIVATE_OUTPUT";
       finishTurn(id, "follow", text);
       await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: text });
     }
     const pending = observed.attempts.at(-1)!;
     assert.equal(pending.status, kind === "mixed failure" ? "failed" : "idle");
+    if (kind === "answer") {
+      assert.equal(pending.outboxId, fixture.v14.commands.commands[0].outboxId);
+      assert.equal(pending.summary, "Shared result.");
+    }
     if (kind === "later command") {
       assert.equal(pending.summary, "Shared result.");
       observed.invalidReport = true;
@@ -10295,5 +10308,56 @@ for (const kind of ["later command", "mixed completion", "mixed failure"] as con
     await cli("sync-now");
     assert.deepEqual(observed.reports.filter(row => row.reportId === pending.reportId), [pending]);
     assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE_/);
+  });
+}
+
+test("a private steer before first idle also suppresses the failure diagnostic", async t => {
+  const { host, id } = await acceptedStart(t);
+  const { harness, threads, observed, acceptTurn, requestTurn, failTurn } = host;
+  acceptTurn(id, requestTurn(id, plain("PRIVATE_STEER")), "original");
+  failTurn(id, "original");
+  await harness.behavior.emitThreadEvent("thread.failed", { thread: { ...threads.get(id)!, status: "error" }, error: "Permission denied" });
+  assert.equal(observed.reports.at(-1)?.status, "idle");
+  assert.equal(observed.reports.at(-1)?.summary, undefined);
+});
+
+for (const kind of ["failure", "background", "open PR"] as const) {
+  test(`mixed journal keeps the original ${kind} settlement`, async t => {
+    const { host, id } = await acceptedStart(t);
+    const { cli, run, harness, observed, requestTurn, acceptTurn, failTurn, finishTurn, threads, reload } = host;
+    const idle = { ...threads.get(id)!, status: "idle" as const };
+    if (kind === "failure") {
+      failTurn(id, "original");
+      observed.reportHttpStatus = 503;
+      await harness.behavior.emitThreadEvent("thread.failed", { thread: { ...idle, status: "error" }, error: "Failed." });
+    } else {
+      const text = kind === "open PR" ? "Opened https://github.com/example/test/pull/86" : "Checking.";
+      finishTurn(id, "original", text);
+      await harness.behavior.emitThreadEvent("thread.idle", { thread: { ...idle, activeBackgroundAgentCount: 1 }, lastAssistantText: text });
+      assert.equal(observed.reports.at(-1)?.status, "running");
+    }
+    acceptTurn(id, requestTurn(id, plain("PRIVATE")), "manual");
+    if (kind === "background") failTurn(id, "manual");
+    else finishTurn(id, "manual", "PRIVATE_TEXT");
+    threads.set(id, { ...idle, status: kind === "background" ? "error" : "idle" });
+    if (kind === "failure") {
+      observed.invalidReport = true;
+      observed.commands = [operation("message", "next", { externalThreadId: id })];
+      await run("sync-now");
+      observed.commands = [];
+      observed.invalidReport = false;
+      assert.equal(host.storage.database().prepare("SELECT turn FROM tracking").pluck().get(), 2);
+    } else {
+      observed.reportHttpStatus = 503;
+      if (kind === "background") await run("sync-now");
+      else await harness.behavior.emitThreadEvent("thread.idle", { thread: idle, lastAssistantText: "PRIVATE_TEXT" });
+    }
+    const pending = observed.attempts.findLast(row => row.status === (kind === "failure" ? "failed" : kind === "open PR" ? "pr_opened" : "idle"))!;
+    assert.ok(pending);
+    host.storage.database().exec("UPDATE tracking SET commandSeq = NULL; UPDATE reports SET ownershipChecked = 0");
+    await reload();
+    await cli("sync-now");
+    assert.deepEqual(observed.reports.filter(row => row.reportId === pending.reportId), [pending]);
+    assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE/);
   });
 }
