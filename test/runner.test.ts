@@ -9550,3 +9550,75 @@ test("a private failure before the first idle report settles when the child clea
   assert.equal(observed.reports.at(-1)?.status, "idle");
   assert.doesNotMatch(JSON.stringify(observed.attempts), /PRIVATE/);
 });
+
+test("an in-flight native retry after upgrade reports only its bound result", async t => {
+  const host = await waveHost(t);
+  const { observed, cli, harness, threads, requestTurn, acceptTurn, finishTurn, failTurn, reload } = host;
+  const id = "thr_existing";
+  acceptTurn(id, requestTurn(id, plain("Old task"), { initiator: "system" }), "old");
+  finishTurn(id, "old", "PRIVATE_OLD_RESULT");
+  acceptTurn(id, requestTurn(id, plain("Private")), "private");
+  finishTurn(id, "private", "PRIVATE_MANUAL");
+  const original = requestTurn(id, plain("Failed task"), { initiator: "agent" });
+  acceptTurn(id, original, "failed");
+  failTurn(id, "failed");
+  threads.set(id, { ...threads.get(id)!, status: "error" });
+  harness.sdk.stub("threads.retry", () => {
+    acceptTurn(id, requestTurn(id, plain("Retry"), { initiator: "system", retryOfRequestId: original }), "retried");
+    threads.set(id, { ...threads.get(id)!, status: "active" });
+    return { ok: true, delivery: "sent", turnRequestId: original, attempt: 2, turnId: "retried" };
+  });
+  observed.commands = [operation("control", "native-retry", { externalThreadId: id, action: "retry" })];
+  await cli("sync-now");
+  observed.commands = [];
+  assert.equal(observed.reports.at(-1)?.status, "running");
+  host.storage.database().prepare("UPDATE tracking SET reconcileSeq = 0 WHERE threadId = ?").run(id);
+  finishTurn(id, "retried", "The requested result.");
+  threads.set(id, { ...threads.get(id)!, status: "idle" });
+  await reload();
+  await cli("sync-now");
+  assert.equal(observed.reports.at(-1)?.summary, "The requested result.");
+  assert.doesNotMatch(JSON.stringify(observed.attempts), /PRIVATE_/);
+});
+
+for (const via of ["events", "sync"] as const) {
+  test(`a scheduled retry waits through private BB work and reports its own reply via ${via}`, async t => {
+    const host = await failedStart(t);
+    const { observed, cli, harness, id, lastRequest, startTurn, finishTurn, emit, setThread, reload } = host;
+    const original = lastRequest();
+    const sendAt = Date.now() + 60_000;
+    const queuedMessageId = "scheduled";
+    const entry = makeQueueEntry({ threadId: id, id: queuedMessageId, sendAt,
+      payload: { kind: "retry", retryOfTurnRequestId: original, attempt: 2, reason: "Retry" } });
+    let pending = true;
+    harness.sdk.stub("threads.queuedMessages.list", () => pending ? [entry] : []);
+    harness.sdk.stub("threads.retry", () => ({
+      ok: true, delivery: "queued", turnRequestId: original, attempt: 2, queuedMessageId, sendAt, waitingOn: { kind: "time" },
+    }));
+    observed.commands = [operation("control", "scheduled", { externalThreadId: id, action: "retry", controlParams: { sendAt } })];
+    await cli("sync-now");
+    observed.commands = [];
+    assert.equal(observed.reports.at(-1)?.status, "queued");
+    const before = observed.attempts.length;
+    if (via === "sync") host.storage.database().prepare("UPDATE runner_queued_followups SET retryKey = NULL").run();
+    startTurn("private", "user");
+    finishTurn(id, "private", "PRIVATE_MANUAL");
+    setThread("idle", { environmentId: "env_shared" });
+    await emit("thread.idle", "idle", "PRIVATE_MANUAL");
+    assert.deepEqual(host.storage.database().prepare("SELECT status, followUpClaimId FROM tracking WHERE threadId = ?").get(id),
+      { status: "queued", followUpClaimId: null });
+    assert.deepEqual(observed.attempts.slice(before), []);
+    pending = false;
+    retryTurn(host, original, "scheduled-turn");
+    Object.assign(host.records.at(-2)!.data, { retryAttempt: 2 });
+    finishTurn(id, "scheduled-turn", "Scheduled result.");
+    setThread("idle");
+    const live = via === "sync" ? await reload() : harness;
+    live.sdk.stub("plugins.callRpc", () => ({ env_shared: { outcome: "available",
+      pullRequest: { url: "https://github.com/example/test/pull/99", state: "open" } } }));
+    if (via === "sync") await cli("sync-now");
+    else await emit("thread.idle", "idle", "Scheduled result.");
+    assert.equal(observed.reports.at(-1)?.summary, "Scheduled result.");
+    assert.doesNotMatch(JSON.stringify(observed.attempts.slice(before)), /PRIVATE_|pull\/99/);
+  });
+}

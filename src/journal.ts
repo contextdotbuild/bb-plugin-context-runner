@@ -32,8 +32,13 @@ type Tracking = {
   recovering: 0 | 1; recoveredFollowUp: 0 | 1; prUnsent: 0 | 1;
 };
 
+export type ObservationCursor = {
+  idleSeq?: number; prSeq?: number; waitingBackground?: boolean;
+  retry?: { baseline: number; privateBefore: boolean };
+};
+
 type QueuedFollowUp = {
-  queuedMessageId: string; commandId: string | null; answerId: string | null; followUpClaimId: number | null;
+  queuedMessageId: string; retryKey: string | null; commandId: string | null; answerId: string | null; followUpClaimId: number | null;
   turnStartedAt: number | null; legacyCommand: number | null;
 };
 
@@ -195,6 +200,9 @@ export class Journal {
       claimId INTEGER PRIMARY KEY REFERENCES claims(id), queuedMessageId TEXT NOT NULL,
       commandId TEXT, answerId TEXT, followUpClaimId INTEGER REFERENCES claims(id), turnStartedAt INTEGER, legacyCommand INTEGER
     )`).run();
+    if (!(this.db.prepare("PRAGMA table_info(runner_queued_followups)").all() as { name: string }[]).some(col => col.name === "retryKey")) {
+      this.db.prepare("ALTER TABLE runner_queued_followups ADD COLUMN retryKey TEXT").run();
+    }
     const reportColumns = new Set((this.db.prepare("PRAGMA table_info(reports)").all() as { name: string }[]).map(col => col.name));
     if (reportColumns.has("legacyCommand")) {
       if (!reportColumns.has("legacyStatus")) this.db.prepare("ALTER TABLE reports ADD COLUMN legacyStatus TEXT").run();
@@ -325,7 +333,7 @@ export class Journal {
 
   complete(claim: Claim, projectId: string, report: ThreadReport & { taskId: string; outboxId: string },
     followUpTextHash: string | null, legacyCommand: boolean, turn: {
-      startedAt?: number; precedingId?: string; awaitingStart?: boolean; queuedMessageId?: string; nativeAnswer?: boolean; executionBaseline?: number;
+      startedAt?: number; precedingId?: string; awaitingStart?: boolean; queuedMessageId?: string; nativeAnswer?: boolean; executionBaseline?: number; retryKey?: string;
     } = {}) {
     const { taskId, outboxId, externalThreadId: threadId, status } = report;
     this.db.transaction(() => {
@@ -337,9 +345,9 @@ export class Journal {
         const live = prior && (prior.status === "running" || prior.status === "waiting_for_input") &&
           !prior.awaitingTurnStart && (!turn.precedingId || !prior.turnId || prior.turnId === turn.precedingId) ? prior : undefined;
         this.db.prepare(`INSERT INTO runner_queued_followups
-          (claimId, queuedMessageId, commandId, answerId, followUpClaimId, turnStartedAt, legacyCommand) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+          (claimId, queuedMessageId, commandId, answerId, followUpClaimId, turnStartedAt, legacyCommand, retryKey) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
           .run(claim.id, turn.queuedMessageId, live?.commandId ?? null, live?.answerId ?? null, live?.followUpClaimId ?? null,
-            live?.turnStartedAt ?? null, live?.legacyCommand ?? null);
+            live?.turnStartedAt ?? null, live?.legacyCommand ?? null, turn.retryKey ?? null);
       }
       this.db.prepare(`
         INSERT INTO tracking (scope, threadId, taskId, projectId, status, followUpClaimId, commandId, answerId, turn, legacyCommand, turnId, turnStartedAt, awaitingTurnStart, recovering, reconcileSeq)
@@ -356,6 +364,15 @@ export class Journal {
       this.saveReceipt(claim.id, report);
       this.enqueue(claim.scope, `ack:${outboxId}`, report, projectId);
     })();
+  }
+
+  isStartCommand(scope: string, commandId: string | null) {
+    return Boolean(commandId && this.db.prepare(`SELECT 1 FROM claims JOIN claim_keys ON claims.id = claim_keys.claimId
+      WHERE claim_keys.scope = ? AND key = ? AND startTitle IS NOT NULL`).get(scope, `outbox:${commandId}`));
+  }
+
+  rememberQueuedRetry(claimId: number, retryKey: string) {
+    this.db.prepare("UPDATE runner_queued_followups SET retryKey = ? WHERE claimId = ? AND retryKey IS NULL").run(retryKey, claimId);
   }
 
   queuedClaimId(scope: string, tracked: Tracking) {
@@ -680,7 +697,7 @@ export class Journal {
     legacyCommand: boolean,
     extraKey?: string,
     wireStatus = report.status,
-    cursor?: { idleSeq?: number; prSeq?: number; waitingBackground?: boolean },
+    cursor?: ObservationCursor,
     legacyStatus: Report["status"] | null = null,
     failure?: { seq: number; turnId?: string; requestId?: string },
   ) {
@@ -723,6 +740,11 @@ export class Journal {
         report.externalThreadId,
         report.taskId,
       );
+      if (cursor?.retry) {
+        this.db.prepare(`UPDATE tracking SET turnId = ?, reconcileSeq = ?, recoveredFollowUp = max(recoveredFollowUp, ?)
+          WHERE scope = ? AND threadId = ? AND taskId = ?`)
+          .run(report.turnId, cursor.retry.baseline, Number(cursor.retry.privateBefore), scope, report.externalThreadId, report.taskId);
+      }
       // A follow-up covers one turn, also when that turn recovered it.
       const finished = this.tracked(scope, report.externalThreadId, report.taskId);
       if (finished?.recoveredFollowUp && !finished.waitingBackground && ["idle", "pr_opened", "done"].includes(report.status)) {

@@ -1,7 +1,7 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { activeTurn } from "./interactions.ts";
 import { RunnerError } from "./oauth.ts";
-import type { Progress, Thread } from "./policy.ts";
+import { fingerprint, type Progress, type Thread } from "./policy.ts";
 import type { Command, RunOptions } from "./protocol.ts";
 
 type Threads = BbPluginApi["sdk"]["threads"];
@@ -24,7 +24,7 @@ export async function updateThread(threads: Threads, thread: Thread, values: Exe
 }
 
 export async function applyControl(threads: Threads, thread: Thread, command: Control, signal: AbortSignal): Promise<Progress & {
-  skipped?: true; queuedMessageId?: string;
+  skipped?: true; queuedMessageId?: string; retryKey?: string;
 }> {
   const { action, controlParams: params = {}, expectedTurnId } = command;
   const threadId = thread.id;
@@ -42,7 +42,10 @@ export async function applyControl(threads: Threads, thread: Thread, command: Co
     case "retry": {
       const started = Date.now();
       const result = await threads.retry({ threadId, ...(params.sendAt != null ? { sendAt: params.sendAt } : {}) });
-      if (result.delivery === "queued") return { status: "queued", queuedMessageId: result.queuedMessageId, summary: "Retry queued." };
+      if (result.delivery === "queued") return {
+        status: "queued", queuedMessageId: result.queuedMessageId,
+        retryKey: fingerprint(result.turnRequestId, result.attempt), summary: "Retry queued.",
+      };
       const live = await activeTurn(threads, threadId, signal).catch(() => undefined);
       const reply = result as typeof result & { turnId?: string; turnStartedAt?: number };
       return { status: "running", turnId: reply.turnId ?? live?.turnId,

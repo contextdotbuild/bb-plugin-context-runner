@@ -6,7 +6,7 @@ import { activeTurn, answerInteraction, currentTurn, waitingProgress } from "./i
 import { discover, fitCatalog, type Defaults } from "./catalog.ts";
 import { applyControl, planInput, updateThread } from "./controls.ts";
 import { liveRead, redactPrivateLinks } from "./reads.ts";
-import { Journal } from "./journal.ts";
+import { Journal, type ObservationCursor } from "./journal.ts";
 import { McpClient } from "./mcp.ts";
 import {
   beginAuthorization, exchange, isTimeout, loadBrowserAttempt, loadConnection, loopbackCallback, matchesBrowserState, revoke, runnerEndpoint,
@@ -1006,6 +1006,7 @@ export class Runner {
     let deleted: Awaited<ReturnType<Runner["pendingDeletion"]>>;
     let awaitingStart = false;
     let executionBaseline: number | undefined;
+    let retryKey: string | undefined;
     let dispatchedAt: number | undefined;
     if (!completed) {
       try {
@@ -1046,7 +1047,7 @@ export class Runner {
               if (claimId !== undefined) deleted = await this.pendingDeletion(existing, tracked, claimId,
                 command.controlParams!.queuedMessageId!, signal);
             }
-            const { skipped, queuedMessageId: retryId, ...progress } = await applyControl(this.bb.sdk.threads, existing, command, signal);
+            const { skipped, queuedMessageId: retryId, retryKey: queuedRetryKey, ...progress } = await applyControl(this.bb.sdk.threads, existing, command, signal);
             if (skipped) deleted = undefined;
             if (deleted) {
               progress.status = deleted.running ? "running" : "idle";
@@ -1058,6 +1059,7 @@ export class Runner {
             status = progress.status;
             if (command.action === "retry" && (progress.turnStartedAt !== undefined || status === "queued")) {
               queuedMessageId = retryId;
+              retryKey = queuedRetryKey;
               acceptedTurnId = progress.turnId;
               dispatchedAt = progress.turnStartedAt;
               awaitingStart = status === "queued";
@@ -1159,7 +1161,7 @@ export class Runner {
       this.journal.acknowledgeControl(claim, target.id, report, control?.applied || status === "cancelled", deleted);
     } else this.journal.complete(claim, target.id, report, command.kind === "message" ? fingerprint(command.text) : null,
       !active.extendedSync, { startedAt: turnStartedAt,
-        precedingId, awaitingStart, queuedMessageId, nativeAnswer, executionBaseline });
+        precedingId, awaitingStart, queuedMessageId, nativeAnswer, executionBaseline, retryKey });
     await this.flush(active, scope, targets, signal);
     return externalThreadId;
   }
@@ -1309,7 +1311,7 @@ export class Runner {
     observation: string,
     extraObservation?: string,
     taskId?: string,
-    cursor?: { idleSeq?: number; prSeq?: number; waitingBackground?: boolean },
+    cursor?: ObservationCursor,
     legacyStatus?: Report["status"],
     failure?: FailurePoint,
   ): Promise<boolean> {
@@ -2036,26 +2038,64 @@ export class Runner {
     return true;
   }
 
+  // A scheduled retry can wait behind private work. Only its own accepted
+  // request opens the new execution window, never an unrelated active/idle event.
+  private async startQueuedRetry(scope: string, tracked: Tracking, signal: AbortSignal) {
+    const threadId = tracked.threadId;
+    const claimId = this.journal.queuedClaimId(scope, tracked);
+    if (claimId === undefined) return;
+    const queued = this.journal.queuedFollowUp(claimId);
+    if (!queued) return;
+    const pending = (await this.bb.sdk.threads.queuedMessages.list({ threadId, signal })).find(row => row.id === queued.queuedMessageId);
+    if (pending) {
+      // Older journals only stored the queue ID. Recover the attempt while
+      // BB can still identify it, never guess from unrelated retry history.
+      if (!queued.retryKey && pending.payload.kind === "retry") {
+        this.journal.rememberQueuedRetry(claimId, fingerprint(pending.payload.retryOfTurnRequestId, pending.payload.attempt));
+      }
+      return;
+    }
+    if (!queued.retryKey) return;
+    const requests = new Set<string>();
+    for await (const page of this.eventPages({
+      threadId, afterSeq: String(tracked.reconcileSeq), types: ["client/turn/requested", "turn/input/accepted"], signal,
+    }, "asc")) {
+      for (const event of page) {
+        if (event.type === "client/turn/requested" && event.data.retryOfRequestId &&
+            fingerprint(event.data.retryOfRequestId, event.data.retryAttempt) === queued.retryKey) requests.add(event.data.requestId);
+        if (event.type !== "turn/input/accepted" || event.scope.kind !== "turn" ||
+            !event.data.clientRequestId || !requests.has(event.data.clientRequestId)) continue;
+        const { turnId } = event.scope;
+        const privateSeq = await this.privateInputSeq(tracked, signal);
+        const retry = { baseline: event.seq - 1, privateBefore: privateSeq !== undefined && privateSeq < event.seq };
+        const thread = await this.bb.sdk.threads.get({ threadId, signal });
+        if (await this.observe(thread, { status: "running", turnId }, `active:${turnId}`, undefined, tracked.taskId, { retry })) {
+          return this.journal.tracked(scope, threadId, tracked.taskId);
+        }
+        return;
+      }
+    }
+  }
+
   private async idle(thread: Thread, tracked: Tracking, text: string | null, skipPrRefresh = false) {
     const signal = AbortSignal.any([this.stop.signal, this.connectionStop.signal]);
-    // Older runners did not record a dispatch cursor for native answers
-    // or retries of follow-ups. Recover it from the bound turn, never from
-    // unrelated earlier completions on the same thread.
+    const activeScope = this.connection?.scope;
+    if (!activeScope) return;
+    // Pre-upgrade native answers and explicit retries had no dispatch cursor.
+    // Anchor these to the bound turn, regardless of who created the thread.
     if (!tracked.idleSeq && !tracked.reconcileSeq && tracked.followUpClaimId === null &&
-        (tracked.recoveredFollowUp || tracked.answerId && !tracked.commandId) && tracked.turnId) {
-      let found = false;
+        !this.journal.isStartCommand(activeScope, tracked.commandId)) {
+      if (!tracked.turnId) return;
+      let firstSeq: number | undefined;
       for await (const page of this.eventPages({
         threadId: thread.id, types: ["turn/started", "turn/input/accepted", "turn/completed"], signal,
       }, "asc")) {
-        const first = page.find(event => event.scope.kind === "turn" && event.scope.turnId === tracked.turnId);
-        if (!first) continue;
-        found = true;
-        tracked = { ...tracked, reconcileSeq: first.seq - 1 };
-        const scope = this.connection?.scope;
-        if (scope) this.journal.advanceReconcileCursor(scope, thread.id, tracked.taskId, tracked.reconcileSeq, 0);
-        break;
+        firstSeq = page.find(event => event.scope.kind === "turn" && event.scope.turnId === tracked.turnId)?.seq;
+        if (firstSeq !== undefined) break;
       }
-      if (!found) return;
+      if (firstSeq === undefined) return;
+      tracked = { ...tracked, reconcileSeq: firstSeq - 1 };
+      this.journal.advanceReconcileCursor(activeScope, thread.id, tracked.taskId, tracked.reconcileSeq, 0);
     }
     const [record] = tracked.followUpClaimId !== null ? [] : await this.bb.sdk.threads.events.list({
       threadId: thread.id, types: ["turn/completed"], limit: "1", order: "desc", signal,
@@ -2955,7 +2995,10 @@ export class Runner {
         await this.restoreConnection();
         const activeScope = this.connection?.scope;
         if (!activeScope || (scope && scope !== activeScope)) return;
-        const tracked = this.journal.tracked(activeScope, threadId);
+        let tracked = this.journal.tracked(activeScope, threadId);
+        if (tracked?.status === "queued" && tracked.followUpClaimId === null) {
+          tracked = await this.startQueuedRetry(activeScope, tracked, AbortSignal.any([this.stop.signal, this.connectionStop.signal]));
+        }
         if (tracked && canRecoverFailure(tracked)) {
           const signal = AbortSignal.any([this.stop.signal, this.connectionStop.signal]);
           await this.recoverFailure(await this.bb.sdk.threads.get({ threadId, signal }), tracked, signal, hasQuestion);
@@ -3141,11 +3184,9 @@ export class Runner {
         continue;
       }
       if (tracked.status === "queued" && tracked.followUpClaimId === null) {
-        // The old failed turn can remain visible until the scheduled retry starts.
-        if (thread.status === "idle" || thread.status === "error") continue;
-        const live = await activeTurn(this.bb.sdk.threads, thread.id, signal);
-        if (live.turnId) await this.observe(thread, { status: "running", turnId: live.turnId,
-          turnStartedAt: live.startedAt ?? Date.now() }, `active:${live.turnId}`);
+        const started = await this.startQueuedRetry(scope, tracked, signal);
+        if (started && thread.status === "idle") await this.idle(await this.bb.sdk.threads.get({ threadId: thread.id, signal }), started, null);
+        if (started && thread.status === "error") await this.failure(await this.bb.sdk.threads.get({ threadId: thread.id, signal }), started);
         continue;
       }
       if (tracked.status === "pr_opened") {
