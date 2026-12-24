@@ -9581,7 +9581,7 @@ test("an in-flight native retry after upgrade reports only its bound result", as
   assert.doesNotMatch(JSON.stringify(observed.attempts), /PRIVATE_/);
 });
 
-for (const via of ["events", "sync"] as const) {
+for (const via of ["events", "sync", "upgrade after dequeue"] as const) {
   test(`a scheduled retry waits through private BB work and reports its own reply via ${via}`, async t => {
     const host = await failedStart(t);
     const { observed, cli, harness, id, lastRequest, startTurn, finishTurn, emit, setThread, reload } = host;
@@ -9608,17 +9608,45 @@ for (const via of ["events", "sync"] as const) {
     assert.deepEqual(host.storage.database().prepare("SELECT status, followUpClaimId FROM tracking WHERE threadId = ?").get(id),
       { status: "queued", followUpClaimId: null });
     assert.deepEqual(observed.attempts.slice(before), []);
+    if (via === "upgrade after dequeue") {
+      host.storage.database().prepare("UPDATE runner_queued_followups SET retryKey = NULL").run();
+      host.storage.database().prepare("UPDATE tracking SET reconcileSeq = 0").run();
+    }
     pending = false;
     retryTurn(host, original, "scheduled-turn");
     Object.assign(host.records.at(-2)!.data, { retryAttempt: 2 });
     finishTurn(id, "scheduled-turn", "Scheduled result.");
     setThread("idle");
-    const live = via === "sync" ? await reload() : harness;
+    startTurn("later", "system");
+    finishTurn(id, "later", "PRIVATE_LATER");
+    const live = via !== "events" ? await reload() : harness;
     live.sdk.stub("plugins.callRpc", () => ({ env_shared: { outcome: "available",
       pullRequest: { url: "https://github.com/example/test/pull/99", state: "open" } } }));
-    if (via === "sync") await cli("sync-now");
-    else await emit("thread.idle", "idle", "Scheduled result.");
+    if (via !== "events") await cli("sync-now");
+    else await emit("thread.idle", "idle", "PRIVATE_LATER");
     assert.equal(observed.reports.at(-1)?.summary, "Scheduled result.");
     assert.doesNotMatch(JSON.stringify(observed.attempts.slice(before)), /PRIVATE_|pull\/99/);
   });
 }
+
+test("an upgraded retry without a turn ID uses the accepted retry after dispatch", async t => {
+  const host = await failedStart(t);
+  const { observed, cli, harness, id, lastRequest, finishTurn, setThread, reload, records } = host;
+  const original = lastRequest();
+  harness.sdk.stub("threads.retry", () => {
+    setThread("active");
+    return { ok: true, delivery: "sent", turnRequestId: original, attempt: 2 };
+  });
+  observed.commands = [operation("control", "delayed-retry", { externalThreadId: id, action: "retry" })];
+  await cli("sync-now");
+  observed.commands = [];
+  assert.equal(observed.reports.at(-1)?.status, "running");
+  host.storage.database().prepare("UPDATE tracking SET reconcileSeq = 0, turnId = NULL WHERE threadId = ?").run(id);
+  retryTurn(host, original, "delayed");
+  records.at(-2)!.createdAt = Date.now();
+  finishTurn(id, "delayed", "Delayed result.");
+  setThread("idle");
+  await reload();
+  await cli("sync-now");
+  assert.equal(observed.reports.at(-1)?.summary, "Delayed result.");
+});

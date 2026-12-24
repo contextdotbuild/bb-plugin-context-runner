@@ -2055,19 +2055,55 @@ export class Runner {
       }
       return;
     }
-    if (!queued.retryKey) return;
+    return this.bindAcceptedRetry(scope, tracked, signal, queued.retryKey);
+  }
+
+  private async lastFailedRequest(tracked: Tracking, signal: AbortSignal) {
+    const { threadId, taskId } = tracked;
+    let failed: { seq: number; turnId: string } | undefined;
+    for await (const page of this.eventPages({
+      threadId, types: ["turn/completed", "turn/input/accepted", "client/turn/rejected", "provider/error", "system/error"], signal,
+    }, "desc")) {
+      for (const event of page) {
+        if (!failed && event.scope.kind === "turn" && (event.type === "provider/error" || event.type === "system/error" ||
+            event.type === "turn/completed" && event.data.status === "failed")) {
+          failed = { seq: event.seq, turnId: event.scope.turnId };
+        }
+        const id = !failed && event.type === "client/turn/rejected" ? event.data.requestId
+          : failed && event.type === "turn/input/accepted" && event.scope.kind === "turn" && event.scope.turnId === failed.turnId
+            ? event.data.clientRequestId : undefined;
+        if (!id) continue;
+        if (!await this.contextOwnsRequests(threadId, taskId, new Set([id]), signal)) return;
+        return { seq: failed?.seq ?? event.seq, requestId: (await this.findRequest(threadId, id, signal))?.retryOfRequestId ?? id };
+      }
+    }
+  }
+
+  private async bindAcceptedRetry(scope: string, tracked: Tracking, signal: AbortSignal, retryKey: string | null) {
+    const { threadId } = tracked;
+    // Before 1.6.5 queued retries had no attempt key or dispatch time.
+    // Match a retry to the failed input, never just to the next active turn.
+    const legacyFailure = !retryKey && tracked.status === "queued"
+      ? await this.lastFailedRequest(tracked, signal) : undefined;
+    if (!retryKey && tracked.status === "queued" && !legacyFailure) return;
+    const baseline = Math.max(tracked.reconcileSeq, legacyFailure?.seq ?? 0);
     const requests = new Set<string>();
     for await (const page of this.eventPages({
-      threadId, afterSeq: String(tracked.reconcileSeq), types: ["client/turn/requested", "turn/input/accepted"], signal,
+      threadId, afterSeq: String(baseline), types: ["client/turn/requested", "turn/input/accepted"], signal,
     }, "asc")) {
       for (const event of page) {
-        if (event.type === "client/turn/requested" && event.data.retryOfRequestId &&
-            fingerprint(event.data.retryOfRequestId, event.data.retryAttempt) === queued.retryKey) requests.add(event.data.requestId);
+        if (event.type === "client/turn/requested" && event.data.retryOfRequestId) {
+          const matches = retryKey ? fingerprint(event.data.retryOfRequestId, event.data.retryAttempt) === retryKey
+            : legacyFailure ? event.data.retryOfRequestId === legacyFailure.requestId
+            : tracked.turnStartedAt !== null && event.createdAt >= tracked.turnStartedAt &&
+              await this.contextOwnsRequests(threadId, tracked.taskId, new Set([event.data.requestId]), signal);
+          if (matches) requests.add(event.data.requestId);
+        }
         if (event.type !== "turn/input/accepted" || event.scope.kind !== "turn" ||
             !event.data.clientRequestId || !requests.has(event.data.clientRequestId)) continue;
         const { turnId } = event.scope;
         const privateSeq = await this.privateInputSeq(tracked, signal);
-        const retry = { baseline: event.seq - 1, privateBefore: privateSeq !== undefined && privateSeq < event.seq };
+        const retry = { baseline: event.seq - 1, privateBefore: !retryKey || (privateSeq !== undefined && privateSeq < event.seq) };
         const thread = await this.bb.sdk.threads.get({ threadId, signal });
         if (await this.observe(thread, { status: "running", turnId }, `active:${turnId}`, undefined, tracked.taskId, { retry })) {
           return this.journal.tracked(scope, threadId, tracked.taskId);
@@ -2085,7 +2121,12 @@ export class Runner {
     // Anchor these to the bound turn, regardless of who created the thread.
     if (!tracked.idleSeq && !tracked.reconcileSeq && tracked.followUpClaimId === null &&
         !this.journal.isStartCommand(activeScope, tracked.commandId)) {
-      if (!tracked.turnId) return;
+      if (!tracked.turnId) {
+        if (!tracked.commandId || tracked.status !== "running") return;
+        const retry = await this.bindAcceptedRetry(activeScope, tracked, signal, null);
+        if (retry) await this.finishRecoveredTurn(thread, retry, signal);
+        return;
+      }
       let firstSeq: number | undefined;
       for await (const page of this.eventPages({
         threadId: thread.id, types: ["turn/started", "turn/input/accepted", "turn/completed"], signal,
@@ -2868,7 +2909,9 @@ export class Runner {
    * reads the latest turn, which can already be a different one.
    */
   private async finishRecoveredTurn(thread: Thread, tracked: Tracking, signal: AbortSignal): Promise<boolean> {
-    const { turnId, failedSeq } = tracked;
+    const { turnId } = tracked;
+    // Explicit retries after private work also cover only the bound turn.
+    const failedSeq = tracked.failedSeq ?? (tracked.recoveredFollowUp ? tracked.reconcileSeq : null);
     // A follow-up keeps to its own turn while that turn's background agents finish.
     const isWaiting = Boolean(tracked.waitingBackground);
     if (!turnId || failedSeq === null || tracked.followUpClaimId !== null || (isWaiting && !tracked.recoveredFollowUp) ||
@@ -2915,7 +2958,11 @@ export class Runner {
         undefined, undefined, undefined, undefined, { seq, turnId });
     }
     // A start keeps following automated turns in order. A follow-up covers only this one.
-    if (!tracked.recoveredFollowUp || completion.data.status !== "completed") return false;
+    if (!tracked.recoveredFollowUp) return false;
+    if (completion.data.status !== "completed") {
+      await this.clearWithoutPrivateText(thread, tracked, seq, true, "private-cleared");
+      return true;
+    }
     const stillRunning = (thread.activeBackgroundAgentCount ?? 0) > 0;
     if (isWaiting && stillRunning) return true;
     const text = await this.turnAssistantText(thread.id, completion, signal);
@@ -3005,7 +3052,7 @@ export class Runner {
           return;
         }
         if (!tracked || (!isObservingTaskStatus(tracked.status) && !(allowDone && tracked.status === "done"))) return;
-        if (tracked.failedSeq !== null) {
+        if (tracked.failedSeq !== null || tracked.recoveredFollowUp) {
           const signal = AbortSignal.any([this.stop.signal, this.connectionStop.signal]);
           if (await this.finishRecoveredTurn(await this.bb.sdk.threads.get({ threadId, signal }), tracked, signal)) return;
         }
@@ -3168,25 +3215,24 @@ export class Runner {
         eligiblePending.add(tracked.threadId);
       }
     }
-    for (const tracked of recoverable) {
+    for (let tracked of recoverable) {
       if (tracked.projectId && !targets.has(tracked.projectId)) continue;
       signal.throwIfAborted();
       const thread = (await this.bb.sdk.threads.list({ threadIds: [tracked.threadId], archived: false, signal }))[0]
         ?? (await this.bb.sdk.threads.list({ threadIds: [tracked.threadId], archived: true, signal }))[0];
       if (!thread) continue;
-      if (tracked.failedSeq !== null &&
+      if (tracked.status === "queued" && tracked.followUpClaimId === null) {
+        const started = await this.startQueuedRetry(scope, tracked, signal);
+        if (!started) continue;
+        tracked = started;
+      }
+      if ((tracked.failedSeq !== null || tracked.recoveredFollowUp) &&
           await this.finishRecoveredTurn(await this.bb.sdk.threads.get({ threadId: thread.id, signal }), tracked, signal)) {
         if (thread.archivedAt !== null) {
           this.journal.closeRecovery(scope, thread.id);
           const after = this.journal.tracked(scope, thread.id, tracked.taskId);
           if (after && !after.waitingBackground && isObservingTaskStatus(after.status)) await this.reportArchived(thread, after);
         }
-        continue;
-      }
-      if (tracked.status === "queued" && tracked.followUpClaimId === null) {
-        const started = await this.startQueuedRetry(scope, tracked, signal);
-        if (started && thread.status === "idle") await this.idle(await this.bb.sdk.threads.get({ threadId: thread.id, signal }), started, null);
-        if (started && thread.status === "error") await this.failure(await this.bb.sdk.threads.get({ threadId: thread.id, signal }), started);
         continue;
       }
       if (tracked.status === "pr_opened") {
