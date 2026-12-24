@@ -466,18 +466,27 @@ export class Journal {
 
   // Commit the check and the outbox decision together. A later command may
   // already have replaced the one that produced an old pending observation.
-  validateOwnership(scope: string, row: Tracking, commandSeq: number, privateSeq?: number, privateBeforeRetry = false) {
+  validateOwnership(scope: string, row: Tracking, commandSeq: number, firstPrivate?: number, privateSeq?: number, ownCompletion?: number) {
     const { threadId, taskId } = row;
+    const privateBefore = firstPrivate !== undefined && firstPrivate <= commandSeq && commandSeq > 0;
+    const privateBeforeRetry = privateBefore && row.followUpClaimId === null;
     this.db.transaction(() => {
+      // A clean history also clears older commands on this thread. With a
+      // private boundary, only completed results have a usable event cursor.
+      // A pending question can carry a previous idle cursor, never trust it.
       this.db.prepare(`UPDATE reports SET ownershipChecked = 1, payload = CASE
-          WHEN ? AND trackingTurn = ? AND json_extract(payload, '$.outboxId') IS ? THEN payload END
-        WHERE scope = ? AND ownershipChecked = 0 AND payload IS NOT NULL AND key NOT LIKE 'ack:%'
-          AND json_extract(payload, '$.externalThreadId') = ? AND json_extract(payload, '$.taskId') = ?`)
-        .run(Number(privateSeq === undefined), row.turn, row.answerId ?? row.commandId, scope, threadId, taskId);
+          WHEN @boundary IS NULL THEN payload
+          WHEN json_extract(payload, '$.status') IN ('idle', 'done', 'pr_opened')
+            AND trackingIdleSeq > 0 AND (trackingIdleSeq < @boundary OR
+              (trackingTurn = @turn AND trackingIdleSeq = @ownCompletion))
+            AND json_extract(payload, '$.prUrl') IS NULL THEN payload END
+        WHERE scope = @scope AND ownershipChecked = 0 AND payload IS NOT NULL AND key NOT LIKE 'ack:%'
+          AND json_extract(payload, '$.externalThreadId') = @threadId AND json_extract(payload, '$.taskId') = @taskId`)
+        .run({ boundary: firstPrivate ?? null, turn: row.turn, ownCompletion: ownCompletion ?? null, scope, threadId, taskId });
       this.db.prepare(`UPDATE tracking SET commandSeq = ?, reconcileSeq = max(reconcileSeq, ?), recoveredFollowUp = max(recoveredFollowUp, ?)
         WHERE scope = ? AND threadId = ? AND taskId = ?`)
         .run(commandSeq, commandSeq, Number(privateBeforeRetry), scope, threadId, taskId);
-      if (privateBeforeRetry && !row.waitingBackground && (row.idleSeq || row.status === "done" || row.status === "pr_opened")) {
+      if (privateBeforeRetry && !row.waitingBackground && (row.status === "idle" || row.status === "done" || row.status === "pr_opened")) {
         this.keepLaterTurnsInBb(scope, threadId, taskId);
       }
       // If the old cursor crossed private input, neither its PR nor its

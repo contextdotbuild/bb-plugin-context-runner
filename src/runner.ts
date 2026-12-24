@@ -921,6 +921,7 @@ export class Runner {
     let nativeAnswer = false;
     if (command.kind !== "start" && !(known?.status && known.threadId)) {
       tracked = this.journal.tracked(scope, command.externalThreadId);
+      if (tracked?.commandSeq === null) throw new RunnerError("BB could not check the thread history.");
       const sameTask = tracked?.taskId === command.taskId;
       // A first native answer or stop must be verified against live BB state below.
       nativeAnswer = !tracked && command.kind === "answer_interaction";
@@ -1339,7 +1340,7 @@ export class Runner {
     }
     const legacyDoneUpgrade = tracked?.status === "done" && !tracked.prUrl &&
       (progress.status === "idle" || progress.status === "running" || progress.status === "pr_opened");
-    if (!tracked || (!isObservingTaskStatus(tracked.status) && !(tracked.status === "done" && progress.status === "done") && !legacyDoneUpgrade)) return false;
+    if (!tracked || tracked.commandSeq === null || (!isObservingTaskStatus(tracked.status) && !(tracked.status === "done" && progress.status === "done") && !legacyDoneUpgrade)) return false;
     const signal = AbortSignal.any([this.stop.signal, this.connectionStop.signal]);
     const settings = await this.readConfig("require");
     const projects = await this.targets(settings.allowedRepos, signal);
@@ -2021,18 +2022,34 @@ export class Runner {
   private async validateLegacy(scope: string, signal: AbortSignal, threadId?: string, targets?: ReadonlyMap<string, Target>) {
     for (const row of this.journal.uncheckedTracking(scope, threadId)) {
       if (targets && row.projectId && !targets.has(row.projectId)) continue;
+      this.reconciledInventory = undefined;
       try {
         const attached = row.followUpClaimId === null && !this.journal.isStartCommand(scope, row.commandId);
-        const baseline = attached && row.turnId ? await this.turnBaseline(row.threadId, row.turnId, signal) : undefined;
+        // Before a first result, 1.6.5's answer/retry cursor is the dispatch
+        // point. A native question can already contain accepted BB input.
+        const dispatch = attached && !row.idleSeq && !row.failedSeq && !row.waitingBackground &&
+          ["running", "queued", "waiting_for_input"].includes(row.status) && row.reconcileSeq;
+        const baseline = dispatch || (attached && row.turnId ? await this.turnBaseline(row.threadId, row.turnId, signal) : undefined);
         const commandSeq = baseline ?? row.followUpBaseline ?? 0;
         const firstPrivate = await this.privateInputSeq(row, signal, 0);
         const privateBefore = firstPrivate !== undefined && firstPrivate <= commandSeq;
         const privateSeq = privateBefore ? await this.privateInputSeq(row, signal, commandSeq) : firstPrivate;
-        this.journal.validateOwnership(scope, row, commandSeq, privateSeq, attached && privateBefore);
+        let ownCompletion: number | undefined;
+        if (privateBefore && row.turnId && row.idleSeq > commandSeq && (!privateSeq || row.idleSeq < privateSeq)) {
+          const [end] = await this.bb.sdk.threads.events.list({ threadId: row.threadId, types: ["turn/completed"],
+            afterSeq: String(row.idleSeq - 1), limit: "1", order: "asc", signal });
+          if (end?.seq === row.idleSeq && end.scope.kind === "turn" && end.scope.turnId === row.turnId) ownCompletion = end.seq;
+        }
+        this.journal.validateOwnership(scope, row, commandSeq, firstPrivate, privateSeq, ownCompletion);
       } catch (error) {
-        if ((error as { code?: string })?.code !== "thread_not_found") throw error;
-        // A deleted thread has no verifiable history. Keep only its receipts.
-        this.journal.validateOwnership(scope, row, 0, 0);
+        signal.throwIfAborted();
+        if ((error as { code?: string })?.code === "thread_not_found") {
+          this.journal.validateOwnership(scope, row, 0, 0, 0);
+        } else if (threadId) {
+          throw error;
+        }
+        // A sync skips unchecked history and its outbox until the next pass.
+        // Other threads still receive their leased commands and receipts.
       }
     }
   }
@@ -2080,6 +2097,18 @@ export class Runner {
       await this.reconcileAutomatedContinuations(scope, thread, tracked, signal, privateSeq);
     }
     return true;
+  }
+
+  // A retry receipt may precede BB assigning the turn ID. Bind it before
+  // handling the very first event, which can itself be a pending question.
+  private async execution(scope: string, tracked: Tracking, signal: AbortSignal) {
+    if (tracked.followUpClaimId === null) {
+      if (tracked.status === "queued") return this.startQueuedRetry(scope, tracked, signal);
+      if (tracked.recoveredFollowUp && !tracked.turnId && tracked.status === "running") {
+        return this.bindAcceptedRetry(scope, tracked, signal, null);
+      }
+    }
+    return tracked;
   }
 
   // A scheduled retry can wait behind private work. Only its own accepted
@@ -2972,17 +3001,6 @@ export class Runner {
    * reads the latest turn, which can already be a different one.
    */
   private async finishRecoveredTurn(thread: Thread, tracked: Tracking, signal: AbortSignal): Promise<boolean> {
-    // BB may acknowledge a retry before its turn ID exists. Never fall back
-    // to the latest turn if this retry is the only one Context may see.
-    if (tracked.recoveredFollowUp && !tracked.turnId && tracked.status === "running" && tracked.followUpClaimId === null) {
-      const scope = this.connection?.scope;
-      const bound = scope && await this.bindAcceptedRetry(scope, tracked, signal, null);
-      if (!bound) return true;
-      // The caller still holds the unbound snapshot. Let the next event
-      // process any pending interaction against the newly bound row.
-      await this.finishRecoveredTurn(thread, bound, signal);
-      return true;
-    }
     const { turnId } = tracked;
     // Explicit retries after private work also cover only the bound turn.
     const failedSeq = tracked.failedSeq ?? (this.hasBoundRecovery(tracked) ? tracked.reconcileSeq : null);
@@ -3063,6 +3081,7 @@ export class Runner {
     this.journal.dropUnreportedRecoveries(scope);
     const candidates: Tracking[] = [];
     for (const row of this.journal.failedRecoveryCandidates(scope)) {
+      if (row.commandSeq === null) continue;
       // Turning a project off withdraws the task for good. A host that is only offline does not.
       if (row.projectId && this.connection?.disabledTargetIds?.includes(row.projectId)) this.journal.closeRecovery(scope, row.threadId);
       else if (!row.projectId || targets.has(row.projectId)) candidates.push(row);
@@ -3139,19 +3158,16 @@ export class Runner {
         await this.restoreConnection();
         const activeScope = this.connection?.scope;
         if (!activeScope || (scope && scope !== activeScope)) return;
-        await this.validateLegacy(activeScope, AbortSignal.any([this.stop.signal, this.connectionStop.signal]), threadId);
-        let tracked = this.journal.tracked(activeScope, threadId);
-        if (tracked?.status === "queued" && tracked.followUpClaimId === null) {
-          tracked = await this.startQueuedRetry(activeScope, tracked, AbortSignal.any([this.stop.signal, this.connectionStop.signal]));
-        }
+        const signal = AbortSignal.any([this.stop.signal, this.connectionStop.signal]);
+        await this.validateLegacy(activeScope, signal, threadId);
+        const row = this.journal.tracked(activeScope, threadId);
+        const tracked = row && await this.execution(activeScope, row, signal);
         if (tracked && canRecoverFailure(tracked)) {
-          const signal = AbortSignal.any([this.stop.signal, this.connectionStop.signal]);
           await this.recoverFailure(await this.bb.sdk.threads.get({ threadId, signal }), tracked, signal, hasQuestion);
           return;
         }
         if (!tracked || (!isObservingTaskStatus(tracked.status) && !(allowDone && tracked.status === "done"))) return;
         if (this.hasBoundRecovery(tracked)) {
-          const signal = AbortSignal.any([this.stop.signal, this.connectionStop.signal]);
           if (await this.finishRecoveredTurn(await this.bb.sdk.threads.get({ threadId, signal }), tracked, signal)) return;
         }
         await task(tracked);
@@ -3183,9 +3199,11 @@ export class Runner {
         await this.restoreConnection();
         const activeScope = this.connection?.scope;
         if (!activeScope || (scope && scope !== activeScope)) return;
-        await this.validateLegacy(activeScope, AbortSignal.any([this.stop.signal, this.connectionStop.signal]), thread.id);
+        const signal = AbortSignal.any([this.stop.signal, this.connectionStop.signal]);
+        await this.validateLegacy(activeScope, signal, thread.id);
         let tracked = this.journal.tracked(activeScope, thread.id);
-        if (tracked && await this.finishRecoveredTurn(thread, tracked, AbortSignal.any([this.stop.signal, this.connectionStop.signal]))) {
+        if (tracked?.recoveredFollowUp && !tracked.turnId) tracked = await this.execution(activeScope, tracked, signal);
+        if (tracked && await this.finishRecoveredTurn(thread, tracked, signal)) {
           tracked = this.journal.tracked(activeScope, thread.id);
         }
         this.journal.closeRecovery(activeScope, thread.id);
@@ -3311,7 +3329,7 @@ export class Runner {
     extendedSync: boolean,
   ) {
     await this.reconcileFailures(scope, targets, signal);
-    const recoverable = this.journal.recoverableThreads(scope, onlyPullRequests);
+    const recoverable = this.journal.recoverableThreads(scope, onlyPullRequests).filter(row => row.commandSeq !== null);
     const eligiblePending = new Set<string>();
     for (const tracked of recoverable) {
       if (tracked.projectId && !targets.has(tracked.projectId)) continue;
@@ -3326,11 +3344,9 @@ export class Runner {
       const thread = (await this.bb.sdk.threads.list({ threadIds: [tracked.threadId], archived: false, signal }))[0]
         ?? (await this.bb.sdk.threads.list({ threadIds: [tracked.threadId], archived: true, signal }))[0];
       if (!thread) continue;
-      if (tracked.status === "queued" && tracked.followUpClaimId === null) {
-        const started = await this.startQueuedRetry(scope, tracked, signal);
-        if (!started) continue;
-        tracked = started;
-      }
+      const started = await this.execution(scope, tracked, signal);
+      if (!started) continue;
+      tracked = started;
       if (this.hasBoundRecovery(tracked) &&
           await this.finishRecoveredTurn(await this.bb.sdk.threads.get({ threadId: thread.id, signal }), tracked, signal)) {
         if (thread.archivedAt !== null) {
@@ -3463,14 +3479,14 @@ export class Runner {
       }
     }
     const doneCandidates = this.journal.doneContinuationCandidates(scope)
-      .filter(tracked => !tracked.projectId || targets.has(tracked.projectId));
+      .filter(tracked => tracked.commandSeq !== null && (!tracked.projectId || targets.has(tracked.projectId)));
     const boundedIdleIds = onlyPullRequests
       ? [...new Set([...liveThreadUpdatedAt.keys(), ...justDisappeared, ...this.pendingDoneThreads])]
       : [];
     const idleCandidates = (onlyPullRequests
       ? this.journal.settledIdleCandidatesForThreads(scope, boundedIdleIds)
       : this.journal.settledIdleCandidates(scope))
-      .filter(tracked => !tracked.projectId || targets.has(tracked.projectId));
+      .filter(tracked => tracked.commandSeq !== null && (!tracked.projectId || targets.has(tracked.projectId)));
     for (const tracked of doneCandidates) {
       if (tracked.followUpClaimId === null || (extendedSync && !tracked.prUrl)) eligiblePending.add(tracked.threadId);
     }
@@ -3755,7 +3771,7 @@ export class Runner {
         const matchedIds = [...new Set([...openById.keys(), ...archivedById.keys()])];
         if (matchedIds.length) {
           const candidates = this.journal.settledIdleCandidatesForThreads(scope, matchedIds)
-            .filter(tracked => !tracked.projectId || targets.has(tracked.projectId));
+            .filter(tracked => tracked.commandSeq !== null && (!tracked.projectId || targets.has(tracked.projectId)));
           for (const tracked of candidates) {
             const archivedThread = archivedById.get(tracked.threadId);
             if (archivedThread) {
