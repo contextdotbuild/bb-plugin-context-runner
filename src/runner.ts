@@ -88,6 +88,10 @@ const pendingBrowserFile = "pendingBrowser";
 type Target = ReturnType<typeof projectTargets>[number];
 type GitSupport = boolean | "unknown";
 const defaultSource = (target: Target) => target.sources.find(item => item.isDefault) ?? target.sources[0];
+function hostSource(project: Target, hostId: string) {
+  const local = project.sources.filter(source => source.hostId === hostId && source.type === "local_path");
+  return local.find(source => source.isDefault) ?? local[0];
+}
 type Interaction = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["interactions"]["get"]>>;
 type Tracking = NonNullable<ReturnType<Journal["tracked"]>>;
 type ThreadEvents = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["events"]["list"]>>;
@@ -175,7 +179,7 @@ export class Runner {
   private lastError?: string;
   private reportError?: string;
   private reportRefusal?: string;
-  private gitCache = new Map<string, { git: GitSupport; expires: number }>();
+  private gitCache = new Map<string, { git: boolean; expires: number }>();
   private catalog?: Awaited<ReturnType<typeof discover>>;
   private pollEvents?: Promise<unknown>;
   private readonly pullRequestLookups = new Map<string, { checkedAt: number; result: PullRequestLookup }>();
@@ -626,7 +630,11 @@ export class Runner {
           !project.gitRemoteUrl || !allow.includes(project.gitRemoteUrl)) continue;
       const checkouts = await Promise.all(project.sources.map(async source => {
         try {
-          return await this.gitSupport(project.id, source.hostId, signal) === true;
+          // Branches only verifies BB's selected source. Probe additional paths directly.
+          const git = source === hostSource(project, source.hostId)
+            ? await this.gitSupport(project, source.hostId, signal)
+            : await this.hostGitSupport(source, signal);
+          return git === true;
         } catch (error) {
           signal.throwIfAborted();
           if (["host_unavailable", "command_timeout"].includes((error as { code?: string })?.code ?? "")) return false;
@@ -641,10 +649,29 @@ export class Runner {
     return [...standard, ...projects.filter(p => p.kind === "personal" && (!allow.length || allow.includes(p.id)))].slice(0, 100);
   }
 
-  private async gitSupport(projectId: string, hostId: string, signal: AbortSignal): Promise<GitSupport> {
+  private async hostGitSupport(source: Target["sources"][number], signal: AbortSignal): Promise<GitSupport> {
     try {
-      const branches = await this.bb.sdk.projects.branches({ projectId, hostId, limit: "1", signal });
-      return branches.defaultWorktreeBaseBranch ? true : "unknown";
+      const { git } = await this.host.call("gitSupport", { path: source.path }, { hostId: source.hostId, signal });
+      return git;
+    } catch {
+      signal.throwIfAborted();
+      return "unknown";
+    }
+  }
+
+  private async gitSupport(project: Target, hostId: string, signal: AbortSignal): Promise<GitSupport> {
+    const source = hostSource(project, hostId);
+    const git = source ? await this.hostGitSupport(source, signal) : "unknown";
+    if (typeof git === "boolean") return git;
+    try {
+      const { defaultWorktreeBaseBranch, checkout } = await this.bb.sdk.projects.branches({
+        projectId: project.id, hostId, limit: "1", signal,
+      });
+      if (defaultWorktreeBaseBranch || checkout?.kind === "branch" || checkout?.kind === "detached" ||
+          checkout?.kind === "unborn") return true;
+      if (checkout?.kind === "unknown" && typeof checkout.reason === "string" &&
+          /not a git repository/i.test(checkout.reason)) return false;
+      return "unknown";
     } catch (error) {
       signal.throwIfAborted();
       if ((error as { code?: string })?.code === "not_git_repo") return false;
@@ -661,8 +688,8 @@ export class Runner {
     if (!active.client.supportsWorkspace) return rows;
     const { hosts } = await this.getCatalog(config, signal);
     const enrolled = new Map(hosts.map(host => [host.id, host.online]));
-    const next = new Map<string, { git: GitSupport; expires: number }>();
-    const deadline = AbortSignal.any([signal, AbortSignal.timeout(2500)]);
+    const next = new Map<string, { git: boolean; expires: number }>();
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(4_000)]);
     const probes: (() => Promise<void>)[] = [];
     let budget = 192 * 1024 - Buffer.byteLength(JSON.stringify(rows));
     for (const [i, project] of projects.entries()) {
@@ -689,10 +716,11 @@ export class Runner {
           continue;
         }
         probes.push(async () => {
-          if (!deadline.aborted) {
-            row.git = await this.gitSupport(project.id, hostId, deadline).catch(() => "unknown" as const);
-          }
-          next.set(key, { git: row.git, expires: Date.now() + 60_000 });
+          if (deadline.aborted) return;
+          const git = await this.gitSupport(project, hostId, deadline).catch(() => "unknown" as const);
+          if (deadline.aborted || git === "unknown") return;
+          row.git = git;
+          next.set(key, { git, expires: Date.now() + 300_000 });
         });
       }
     }
@@ -794,14 +822,14 @@ export class Runner {
     if (baseBranch && (personal || workspaceMode === "checkout")) {
       throw new RunnerError("A Git worktree is required to use a base branch.", true, "invalid_workspace");
     }
-    const source = hostId ? target.sources.find(item => item.hostId === hostId)
+    const source = hostId ? hostSource(target, hostId)
       : defaultSource(target);
     if (!personal && !source) throw new RunnerError("The project has no checkout on that host.", true, "invalid_host");
     if (personal && hostId && !hosts.some(h => h.id === hostId)) {
       throw new RunnerError("Choose a host enrolled in BB.", true, "invalid_host");
     }
     const hasGit = !personal && workspaceMode !== "checkout" && (!forkFrom || !!(workspaceMode || hostId || baseBranch)) &&
-      await this.gitSupport(target.id, source!.hostId, signal).catch(error => {
+      await this.gitSupport(target, source!.hostId, signal).catch(error => {
         if (isTimeout(signal.reason) || (error as { code?: string })?.code === "command_timeout") {
           throw new RunnerError("BB timed out checking the project checkout. BB will retry the start.");
         }

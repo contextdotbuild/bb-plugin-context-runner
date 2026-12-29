@@ -3,6 +3,10 @@ import { z } from "zod";
 import { gitHubPullRequestUrl, executionOptions, httpsUrl, priorityChain, settings } from "./protocol.ts";
 
 export const hostContract = defineRpcContract({
+  gitSupport: {
+    input: z.strictObject({ path: z.string().min(1).max(4096) }),
+    output: z.strictObject({ git: z.union([z.boolean(), z.literal("unknown")]) }),
+  },
   pullRequestState: {
     experimental_retryable: true,
     input: z.strictObject({ url: gitHubPullRequestUrl }),
