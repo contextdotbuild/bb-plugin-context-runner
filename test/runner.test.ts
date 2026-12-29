@@ -524,8 +524,8 @@ test("headless dynamically registers a public client, binds PKCE to the runner, 
   assert.equal(grant.get("code"), code);
   assert.equal(grant.get("resource"), runnerUrl);
   await cli("sync-now");
-  assert.deepEqual(observed.syncs[0], { ...fixture.sync, runnerVersion: "1.6.7", abilities: ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"] });
-  assert.equal(observed.clientVersion, "1.6.7");
+  assert.deepEqual(observed.syncs[0], { ...fixture.sync, runnerVersion: "1.6.8", abilities: ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"] });
+  assert.equal(observed.clientVersion, "1.6.8");
   observed.acceptedAccess = refreshedAccess;
   observed.rotatedRefresh = rotatedRefresh;
   await cli("sync-now");
@@ -2611,6 +2611,7 @@ test("reads the original PR on its BB host when the environment switches branche
   let linked = { url, state: "open" };
   const { harness, cli, finish, threads, lastRequest, finishTurn } = fake(t, fetcher, {
     hostRpc: call => {
+      if (call.method === "gitSupport") return { git: true };
       assert.equal(call.method, "pullRequestState");
       assert.equal(call.hostId, "host_pr");
       assert.deepEqual(call.input, { url });
@@ -2639,7 +2640,7 @@ test("reads the original PR on its BB host when the environment switches branche
   await cli("sync-now");
   const closed = observed.posts.filter(report => report.prState === "closed");
   assert.deepEqual(new Set(closed.map(report => report.outboxId)), new Set([start.outboxId, other.outboxId]));
-  assert.equal(harness.inspection.experimental_hostRpcCalls.length, 1);
+  assert.equal(harness.inspection.experimental_hostRpcCalls.filter(call => call.method === "pullRequestState").length, 1);
   assert.equal(JSON.parse(await cli("status")).trackedThreads, 1);
 });
 
@@ -2648,7 +2649,7 @@ test("keeps the newer linked PR state when its environment changes branches agai
   const original = "https://github.com/example/test/pull/195";
   const other = "https://github.com/example/test/pull/196";
   const { harness, cli, finish, threads } = fake(t, fetcher, {
-    hostRpc: () => ({ kind: "available", state: "draft" }),
+    hostRpc: call => call.method === "gitSupport" ? { git: true } : { kind: "available", state: "draft" },
   });
   let linked = { url: original, state: "draft" };
   harness.sdk.stub("plugins.callRpc", () => ({ env_pr: { outcome: "available", pullRequest: linked } }));
@@ -2666,7 +2667,7 @@ test("keeps the newer linked PR state when its environment changes branches agai
   await cli("sync-now");
   linked = { url: other, state: "open" };
   await cli("sync-now");
-  assert.equal(harness.inspection.experimental_hostRpcCalls.length, 1);
+  assert.equal(harness.inspection.experimental_hostRpcCalls.filter(call => call.method === "pullRequestState").length, 1);
   assert.deepEqual(observed.posts.map(report => report.prState), ["draft", "open"]);
 });
 
@@ -2686,7 +2687,7 @@ test("reports a host lookup timeout before GitHub CLI starts", async t => {
   await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "PR opened." });
   url = "https://github.com/example/test/pull/196";
   assert.match((await run("sync-now")).stderr ?? "", /BB timed out checking the original pull request/);
-  assert.equal(harness.inspection.experimental_hostRpcCalls.length, 0);
+  assert.equal(harness.inspection.experimental_hostRpcCalls.filter(call => call.method === "pullRequestState").length, 0);
   assert.match((await run("sync-now")).stderr ?? "", /BB timed out checking the original pull request/);
   assert.equal(harness.inspection.sdk.callsTo("environments.get").length, 1);
 });
@@ -6926,7 +6927,7 @@ test("Wave 1 negotiates a lightweight sync, refreshes inventory on changes and a
   await cli("sync-now");
   const first = observed.syncs.at(-1)!;
   assert.deepEqual(first.abilities, ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"]);
-  assert.equal(first.runnerVersion, "1.6.7");
+  assert.equal(first.runnerVersion, "1.6.8");
   assert.ok(first.openThreads);
   const lists = harness.inspection.sdk.callsTo("threads.list").length;
   clock.mock.mockImplementation(() => now + 59_999);
@@ -10744,7 +10745,101 @@ test("workspace start refuses incompatible requests before spawn or fork and nam
   assert.equal(observed.reports.at(-1)?.externalThreadId, "thr_folder_fork");
 });
 
-test("workspace inventory probes only enrolled online hosts, caches briefly and refreshes changed sources", async t => {
+test("workspace sync uses the default local source per host, then the first, without listing branches", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  observed.workspace = true;
+  observed.disabledTargetIds = [];
+  const sources = [
+    { ...project.sources[0], path: "/private/other", isDefault: false },
+    { ...project.sources[0], path: "/private/default" },
+    { ...project.sources[0], path: "/private/first", hostId: "remote", isDefault: false },
+    { ...project.sources[0], path: "/private/last", hostId: "remote", isDefault: false },
+  ];
+  const host = fake(t, fetcher, { hostRpc: ({ hostId }) => ({ git: hostId === hostTest.id }) });
+  const { harness } = host;
+  harness.sdk.stub("projects.list", () => [{ ...project, sources }]);
+  harness.sdk.stub("hosts.list", () => [hostTest, { ...hostTest, id: "remote" }]);
+  await connect(host);
+  await host.cli("sync-now");
+  assert.deepEqual(harness.inspection.experimental_hostRpcCalls.map(({ method, hostId, input }) => [method, hostId, input]), [
+    ["gitSupport", hostTest.id, { path: "/private/default" }], ["gitSupport", "remote", { path: "/private/first" }],
+  ]);
+  assert.equal(harness.inspection.sdk.callsTo("projects.branches").length, 0);
+  assert.deepEqual(observed.syncs.at(-1)?.workspaces, [{ id: project.id, name: project.name, workspace: {
+    kind: "standard", defaultHostId: hostTest.id, sources: [{ hostId: hostTest.id, git: true }, { hostId: "remote", git: false }],
+  } }]);
+  assert.doesNotMatch(JSON.stringify([observed.syncs, observed.policyChecks]), /\/private\/|github\.com/);
+});
+
+test("a remote grant cannot cover a second non-Git source on the same host", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  const host = fake(t, fetcher, { hostRpc: ({ input }) => ({ git: (input as { path: string }).path === project.sources[0].path }) });
+  host.harness.sdk.stub("projects.list", () => [{ ...project, sources: [
+    ...project.sources, { ...project.sources[0], id: "folder", isDefault: false, path: "/private/folder" },
+  ] }]);
+  await connect(host);
+  await host.cli("config", "--allowed-repos", project.gitRemoteUrl);
+  await host.cli("sync-now");
+  assert.deepEqual(observed.syncs.at(-1)?.workspaces, []);
+});
+
+test("workspace fallback handles older hosts and checkout states without sharing Git diagnostics", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  observed.workspace = true;
+  observed.disabledTargetIds = [];
+  const results = { folder: false, branch: true, detached: true, unborn: true, base: true, error: false, ambiguous: "unknown" };
+  const ids = Object.keys(results);
+  const host = fake(t, fetcher, { hostRpc: ({ hostId }) => {
+    if (hostId === "base") return { git: "unknown" };
+    throw new Error("Unsupported method: PRIVATE_STDERR /code/repo");
+  } });
+  const { harness } = host;
+  harness.sdk.stub("projects.list", () => [{ ...project,
+    sources: ids.map(hostId => ({ ...project.sources[0], hostId, isDefault: hostId === "folder" })) }]);
+  harness.sdk.stub("hosts.list", () => ids.map(id => ({ ...hostTest, id })));
+  harness.sdk.stub("projects.branches", ({ hostId }: { hostId: string }) => {
+    if (hostId === "error") return notGit();
+    if (hostId === "base") return { defaultWorktreeBaseBranch: "main" };
+    if (hostId === "ambiguous") return { checkout: { kind: "unknown", reason: "PRIVATE_STDERR /code/repo" } };
+    if (hostId === "folder") return {
+      checkout: { kind: "unknown", reason: "Path is not a Git repository" }, defaultWorktreeBaseBranch: null,
+    };
+    return { checkout: { kind: hostId }, defaultWorktreeBaseBranch: null };
+  });
+  await connect(host);
+  await host.cli("sync-now");
+  assert.deepEqual(observed.syncs.at(-1)?.workspaces, [{ id: project.id, name: project.name, workspace: {
+    kind: "standard", defaultHostId: "folder", sources: Object.entries(results).map(([hostId, git]) => ({ hostId, git })),
+  } }]);
+  assert.doesNotMatch(JSON.stringify([observed.syncs, observed.policyChecks]), /PRIVATE_STDERR|\/code\/repo|github\.com|not a Git repository/);
+});
+
+test("an expired workspace deadline retries both aborted and unstarted probes on the next sync", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  observed.workspace = true;
+  const deadline = new AbortController();
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, "timeout", (ms: number) => ms === 4_000 && !deadline.signal.aborted ? deadline.signal : timeout(ms));
+  const host = fake(t, fetcher, { hostRpc: () => {
+    if (!deadline.signal.aborted) deadline.abort();
+    return { git: true };
+  } });
+  const ids = Array.from({ length: 10 }, (_, i) => "host_" + i);
+  host.harness.sdk.stub("hosts.list", () => ids.map(id => ({ ...hostTest, id })));
+  host.harness.sdk.stub("projects.list", () => [{ ...project,
+    sources: ids.map(hostId => ({ ...project.sources[0], hostId, isDefault: false })) }]);
+  await connect(host);
+  await host.cli("sync-now");
+  const expected = (git: boolean | string) => [{ id: project.id, name: project.name, workspace: {
+    kind: "standard", defaultHostId: ids[0], sources: ids.map(hostId => ({ hostId, git })),
+  } }];
+  assert.deepEqual(observed.syncs.at(-1)?.workspaces, expected("unknown"));
+  await host.cli("sync-now");
+  assert.deepEqual(observed.syncs.at(-1)?.workspaces, expected(true));
+  assert.equal(host.harness.inspection.sdk.callsTo("projects.branches").length, 0);
+});
+
+test("workspace inventory caches only definite results for five minutes and refreshes changed sources", async t => {
   const { observed, fetcher } = await contextMock(t);
   observed.disabledTargetIds = [];
   observed.workspace = observed.wave1 = true;
@@ -10773,16 +10868,19 @@ test("workspace inventory probes only enrolled online hosts, caches briefly and 
   const calls = () => harness.inspection.sdk.callsTo("projects.branches").length;
   assert.equal(calls(), 5);
   await cli("sync-now");
-  assert.equal(calls(), 5);
+  assert.equal(calls(), 8);
   assert.deepEqual(observed.syncs.at(-1)?.workspaces, expected);
   assert.ok(!(await harness.behavior.callRpc("status", {}) as RunnerStatus).advertisedTargets.some(row => "workspace" in row));
-  clock.mock.mockImplementation(() => now + 60_000);
+  clock.mock.mockImplementation(() => now + 299_999);
   await cli("sync-now");
-  assert.equal(calls(), 10);
+  assert.equal(calls(), 11);
+  clock.mock.mockImplementation(() => now + 300_000);
+  await cli("sync-now");
+  assert.equal(calls(), 16);
   sources[1].isDefault = false;
   sources[0].path = "/moved";
   await cli("sync-now");
-  assert.equal(calls(), 15);
+  assert.equal(calls(), 21);
   assert.equal((observed.syncs.at(-1)?.workspaces as typeof expected)[0].workspace.defaultHostId, "folder");
 });
 
@@ -10829,7 +10927,7 @@ for (const advertised of [false, true]) {
     if (advertised) assert.deepEqual(observed.syncs[0].workspaces, [{ ...fixture.sync.workspaces[0],
       workspace: { kind: "standard", defaultHostId: hostTest.id, sources: [{ hostId: hostTest.id, git: false }] } }]);
     assert.deepEqual(observed.syncs.at(-1)?.workspaces, fixture.sync.workspaces);
-    assert.equal(observed.syncs.at(-1)?.runnerVersion, "1.6.7");
+    assert.equal(observed.syncs.at(-1)?.runnerVersion, "1.6.8");
     assert.equal(observed.attempts.length, advertised ? 2 : 1);
     assert.equal(observed.reports[0].summary, worktreeSummary);
     assert.ok(!("startFailureCode" in observed.reports[0]));

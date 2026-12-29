@@ -10,6 +10,20 @@ const pullRequest = z.object({ state: z.enum(["OPEN", "CLOSED", "MERGED"]), isDr
 export default experimental_defineHostEntry({
   contract: hostContract,
   handlers: {
+    async gitSupport({ path }, { signal }): Promise<z.infer<typeof hostContract.gitSupport.output>> {
+      try {
+        const { stdout } = await run("git", ["-C", path, "rev-parse", "--is-inside-work-tree"], {
+          signal, timeout: 2_000, maxBuffer: 4_096,
+        });
+        signal.throwIfAborted();
+        return { git: stdout.trim() === "true" ? true : "unknown" };
+      } catch (error) {
+        signal.throwIfAborted();
+        const failure = error as { code?: number; stderr?: string };
+        if (failure.code === 128 && /not a git repository/i.test(failure.stderr ?? "")) return { git: false };
+        return { git: "unknown" };
+      }
+    },
     async pullRequestState({ url }, { signal }): Promise<z.infer<typeof hostContract.pullRequestState.output>> {
       try {
         const { stdout } = await run("gh", ["pr", "view", url, "--json", "state,isDraft"], {
