@@ -27,11 +27,16 @@ const runOptionFields = [
   "models", "supportsModel", "supportsProviderId", "supportsReasoningLevel", "supportsBaseBranch",
 ] as const satisfies readonly (keyof RunOptions)[];
 
+const workspaceItems = z.object({ items: z.object({ properties: z.object({ workspace: z.unknown() }) }) });
+const advertised = (field: unknown) => field === true || (field !== null && typeof field === "object" && !Array.isArray(field));
+
 const toolsList = z.object({ tools: z.array(z.object({
   name: z.string(),
   inputSchema: z.looseObject({ properties: z.object({
     openThreads: z.object({ items: z.object({ properties: z.record(z.string(), z.unknown()) }) }).optional(),
     threadDirectoryPage: z.unknown().optional(),
+    workspaces: z.unknown().optional(),
+    startFailureCode: z.unknown().optional(),
     runOptions: runOptionsSchema.optional(),
   }).optional() }).optional(),
 })), nextCursor: z.string().min(1).optional() });
@@ -139,6 +144,10 @@ export class McpClient {
   private version: string | undefined;
   private nextId = 0;
   private syncGeneration = 2;
+  private workspace = false;
+  private startFailure = false;
+
+  get supportsWorkspace() { return this.workspace && this.syncGeneration === 2; }
 
   constructor(
     private fetcher: Fetch,
@@ -168,16 +177,18 @@ export class McpClient {
     return response;
   }
 
-  private async rpc(method: string, params: object, signal: AbortSignal, report = false, recoverSession = true): Promise<unknown> {
+  private async rpc(method: string, params: object, signal: AbortSignal, report = false, retryParams: object | null = params): Promise<unknown> {
     const id = ++this.nextId;
     const longPoll = "arguments" in params && (params.arguments as { waitMs?: number }).waitMs;
     const response = await this.post({ id, method, params }, signal, longPoll ? 30_000 : undefined);
-    if (response.status === 404 && this.sessionId && recoverSession) {
+    if (response.status === 404 && this.sessionId && retryParams) {
       await response.body?.cancel();
       this.sessionId = null;
       this.version = undefined;
+      // A replacement session has not advertised optional fields yet.
+      this.workspace = this.startFailure = false;
       await this.initialize(signal);
-      return this.rpc(method, params, signal, report, false);
+      return this.rpc(method, retryParams, signal, report, null);
     }
     if (!response.ok) {
       await response.body?.cancel();
@@ -215,9 +226,10 @@ export class McpClient {
     }
   }
 
-  private async tool(name: string, args: object, signal: AbortSignal) {
+  private async tool(name: string, args: object, signal: AbortSignal, retryArgs = args) {
     if (!this.version) await this.initialize(signal);
-    const result = toolResult.safeParse(await this.rpc("tools/call", { name, arguments: args }, signal, name === "coding_runner_report"));
+    const result = toolResult.safeParse(await this.rpc("tools/call", { name, arguments: args }, signal,
+      name === "coding_runner_report", { name, arguments: retryArgs }));
     if (!result.success) throw new RunnerError(`Context returned an invalid ${name} result.`);
     if (result.data.isError) {
       const code = toolRefusal.safeParse(result.data.structuredContent).data?.code;
@@ -238,6 +250,7 @@ export class McpClient {
     const seen = new Set<string>();
     let syncTool: z.infer<typeof toolsList>["tools"][number] | undefined;
     let liveReads = false;
+    let reportTool: typeof syncTool;
     do {
       const result = await this.rpc("tools/list", cursor ? { cursor } : {}, signal).catch(error => {
         if (!cursor && error instanceof RunnerError && error.code === "-32601") return { tools: [] };
@@ -246,8 +259,12 @@ export class McpClient {
       const catalog = toolsList.safeParse(result);
       if (!catalog.success) throw new RunnerError("Context returned an invalid runner tool directory.");
       syncTool ??= catalog.data.tools.find(tool => tool.name === "coding_runner_sync");
+      reportTool ??= catalog.data.tools.find(tool => tool.name === "coding_runner_report");
       liveReads ||= catalog.data.tools.some(tool => tool.name === "coding_runner_read_result");
-      if (syncTool && (liveReads || !catalog.data.nextCursor)) {
+      if (!catalog.data.nextCursor || (syncTool && reportTool && liveReads)) {
+        this.startFailure = advertised(reportTool?.inputSchema?.properties?.startFailureCode);
+        this.workspace = advertised(workspaceItems.safeParse(syncTool?.inputSchema?.properties?.workspaces).data?.items.properties.workspace);
+        if (!syncTool) break;
         const tool = syncTool;
         const input = tool.inputSchema?.properties;
         const schema = resolveLocalRunOptionsSchema(tool.inputSchema, input?.runOptions);
@@ -270,7 +287,10 @@ export class McpClient {
     const args = syncInput.safeParse({ ...input, runnerVersion: manifest.version,
       abilities: ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"] });
     if (!args.success) throw new RunnerError("BB workspace or thread data does not match the Context runner contract.");
-    const { waitMs, claimOnly, abilities, runnerVersion, runOptions, ...base } = args.data;
+    const { workspaces, ...rest } = args.data;
+    const compact = { ...rest, workspaces: workspaces?.map(({ workspace, ...target }) => target) };
+    const sendWorkspace = this.supportsWorkspace && workspaces?.some(target => target.workspace);
+    const { waitMs, claimOnly, abilities, runnerVersion, runOptions, ...base } = compact;
     // Strict v1 servers may reject the new abilities, wait fields or model shape.
     // Retain Wave 1 live reads and steering wherever the server accepts them.
     const older = runOptions && {
@@ -288,16 +308,18 @@ export class McpClient {
     const legacy = { ...base, openThreads: openThreads && withoutArchive(openThreads),
       threadDirectoryPage: threadDirectoryPage && { ...threadDirectoryPage, threads: withoutArchive(threadDirectoryPage.threads) } };
     const candidates = [
-      { generation: 2, data: args.data },
-      ...(waitMs && !claimOnly ? [{ generation: 2, data: { ...args.data, waitMs: undefined } }] : []),
+      ...(sendWorkspace ? [{ generation: 2, data: args.data }] : []),
+      { generation: 2, data: compact },
+      ...(waitMs && !claimOnly ? [{ generation: 2, data: { ...compact, waitMs: undefined } }] : []),
       { generation: 1, data: { ...legacy, runnerVersion, abilities: abilities?.slice(0, 3), runOptions: older } },
       { generation: 0, data: { ...legacy, runOptions: older } },
       ...(older ? [{ generation: 0, data: { ...legacy, runOptions: undefined } }] : []),
     ];
     for (const { generation, data } of candidates) {
       if (generation > this.syncGeneration || (claimOnly && generation !== 2)) continue;
-      const result = await this.tool("coding_runner_sync", data, signal).catch(error => {
+      const result = await this.tool("coding_runner_sync", data, signal, data === args.data ? compact : data).catch(error => {
         if (!invalidInput(error) || claimOnly || (generation === 0 && !data.runOptions)) throw error;
+        if (data === args.data) this.workspace = false;
       });
       if (!result) continue;
       const parsed = parseClaimedSync(toolPayload(result));
@@ -318,15 +340,21 @@ export class McpClient {
   async report(input: Report, signal: AbortSignal) {
     const args = reportInput.safeParse(input);
     if (!args.success) throw new RunnerError("BB progress does not match the Context runner contract.", true);
-    const { recoveredFromFailed, ...withoutRecovery } = args.data;
-    const reply = await this.tool("coding_runner_report", args.data, signal).catch(async error => {
+    const { startFailureCode, ...compact } = args.data;
+    const data = this.startFailure && startFailureCode ? args.data : compact;
+    const { recoveredFromFailed, ...withoutRecovery } = data;
+    const reply = await this.tool("coding_runner_report", data, signal, compact).catch(async error => {
       if (!invalidInput(error)) throw error;
       // An older Context server rejects the unknown field before it reads the rest.
+      if (data === args.data) {
+        this.startFailure = false;
+        return this.report(compact, signal);
+      }
       if (recoveredFromFailed !== undefined) {
         await this.report(withoutRecovery, signal);
         return;
       }
-      const { archived, turnStartedAt, ...wave1 } = args.data;
+      const { archived, turnStartedAt, ...wave1 } = data;
       const { turnId, pendingInteraction, ...legacy } = wave1;
       if (archived !== undefined || turnStartedAt !== undefined) {
         try { return await this.tool("coding_runner_report", wave1, signal); }

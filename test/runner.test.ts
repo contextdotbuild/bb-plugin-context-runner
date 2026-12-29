@@ -72,6 +72,11 @@ async function contextMock(t: TestContext, origin = staging) {
     legacySummaryServer: false,
     strictLegacy: false,
     supportsRunOptions: false,
+    workspace: false,
+    startFailure: false,
+    rejectWorkspace: false,
+    rejectStartFailure: false,
+    replaceSession: false,
     forbidsRunOptions: false,
     legacyRunOptions: false,
     referenceRunOptions: false,
@@ -150,6 +155,7 @@ async function contextMock(t: TestContext, origin = staging) {
       } else json(payload);
     };
     if (rpc.method === "initialize") {
+      if (observed.replaceSession) res.setHeader("mcp-session-id", "test-session");
       observed.clientVersion = rpc.params.clientInfo.version;
       reply({ protocolVersion: "2025-11-25" });
     } else if (rpc.method === "notifications/initialized") {
@@ -159,7 +165,14 @@ async function contextMock(t: TestContext, origin = staging) {
         reply({ tools: [], nextCursor: "runner-tools" });
         return;
       }
+      const reportTool = { name: "coding_runner_report", inputSchema: { properties:
+        observed.startFailure ? { startFailureCode: { type: "string" } } : {} } };
+      if (rpc.params.cursor === "report") {
+        reply({ tools: [reportTool] });
+        return;
+      }
       const properties = {
+        workspaces: { items: { properties: observed.workspace ? { workspace: { type: "object" } } : {} } },
         ...(observed.disabledTargetIds !== undefined ? { openThreads: { items: { properties: { targetId: { type: "string" } } } } } : {}),
         ...(observed.directoryRequest ? { threadDirectoryPage: { type: "object" } } : {}),
         ...(observed.supportsRunOptions ? { runOptions: { type: "object" } } : {}),
@@ -175,11 +188,22 @@ async function contextMock(t: TestContext, origin = staging) {
         } }] });
       } else {
         reply({ tools: [{ name: "coding_runner_sync", inputSchema: { properties } },
-          ...(observed.wave1 ? [{ name: "coding_runner_read_result" }] : [])] });
+          ...(observed.wave1 ? [{ name: "coding_runner_read_result" }] : []),
+          ...(observed.paginateTools ? [] : [reportTool])], nextCursor: observed.paginateTools ? "report" : undefined });
       }
     } else if (rpc.method === "tools/call" && rpc.params.name === "coding_runner_sync") {
       const policyOnly = rpc.params.arguments.openThreads === undefined && rpc.params.arguments.claimLimit === 0;
       (policyOnly ? observed.policyChecks : observed.syncs).push(rpc.params.arguments);
+      if (observed.replaceSession && rpc.params.arguments.workspaces?.some((row: object) => "workspace" in row)) {
+        observed.replaceSession = observed.workspace = observed.startFailure = false;
+        res.writeHead(404).end();
+        return;
+      }
+      if ((!observed.workspace || observed.rejectWorkspace) &&
+          rpc.params.arguments.workspaces?.some((target: object) => "workspace" in target)) {
+        reply(fixture.refusals.invalid);
+        return;
+      }
       if (observed.rejectWave1 && (rpc.params.arguments.runnerVersion || rpc.params.arguments.abilities)) {
         reply(fixture.refusals.invalid);
         return;
@@ -221,6 +245,10 @@ async function contextMock(t: TestContext, origin = staging) {
     } else if (rpc.method === "tools/call" && rpc.params.name === "coding_runner_report") {
       const input = rpc.params.arguments;
       observed.attempts.push(input);
+      if ((!observed.startFailure || observed.rejectStartFailure) && "startFailureCode" in input) {
+        reply(fixture.refusals.invalid);
+        return;
+      }
       if (observed.rejectWave1 && (input.turnId || input.pendingInteraction)) {
         reply(fixture.refusals.invalid);
         return;
@@ -496,8 +524,8 @@ test("headless dynamically registers a public client, binds PKCE to the runner, 
   assert.equal(grant.get("code"), code);
   assert.equal(grant.get("resource"), runnerUrl);
   await cli("sync-now");
-  assert.deepEqual(observed.syncs[0], { ...fixture.sync, runnerVersion: "1.6.6", abilities: ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"] });
-  assert.equal(observed.clientVersion, "1.6.6");
+  assert.deepEqual(observed.syncs[0], { ...fixture.sync, runnerVersion: "1.6.7", abilities: ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"] });
+  assert.equal(observed.clientVersion, "1.6.7");
   observed.acceptedAccess = refreshedAccess;
   observed.rotatedRefresh = rotatedRefresh;
   await cli("sync-now");
@@ -6898,7 +6926,7 @@ test("Wave 1 negotiates a lightweight sync, refreshes inventory on changes and a
   await cli("sync-now");
   const first = observed.syncs.at(-1)!;
   assert.deepEqual(first.abilities, ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"]);
-  assert.equal(first.runnerVersion, "1.6.6");
+  assert.equal(first.runnerVersion, "1.6.7");
   assert.ok(first.openThreads);
   const lists = harness.inspection.sdk.callsTo("threads.list").length;
   clock.mock.mockImplementation(() => now + 59_999);
@@ -10645,3 +10673,183 @@ for (const scenario of ["waiting", "recovering"] as const) {
     assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE/);
   });
 }
+
+const notGit = () => { throw Object.assign(new Error("Folder"), { code: "not_git_repo" }); };
+const hostTest = { id: "host_test", name: "Test", status: "connected" };
+const worktreeSummary = "A Git checkout is required to use a Git worktree.";
+
+for (const [name, git, options, expected] of [
+  ["folder default", false, undefined, { type: "project-default" }],
+  ["folder checkout", false, { workspaceMode: "checkout" },
+    { type: "host", hostId: hostTest.id, workspace: { type: "unmanaged", path: project.sources[0].path } }],
+  ["Git worktree", true, { workspaceMode: "worktree" },
+    { type: "host", hostId: hostTest.id, workspace: { type: "managed-worktree", baseBranch: { kind: "default" } } }],
+] as const) {
+  test("workspace start preserves " + name, async t => {
+    const { observed, harness, cli } = await waveHost(t);
+    if (!git) harness.sdk.stub("projects.branches", notGit);
+    observed.commands = [operation("start", "start", { options })];
+    await cli("sync-now");
+    const calls = harness.inspection.sdk.callsTo("threads.spawn");
+    assert.equal(calls.length, 1);
+    assert.deepEqual((calls[0][0] as Parameters<Sdk["threads"]["spawn"]>[0]).environment, expected);
+  });
+}
+
+test("workspace start refuses incompatible requests before spawn or fork and names the exact option", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  observed.disabledTargetIds = [];
+  observed.startFailure = observed.paginateTools = observed.wave1 = true;
+  const host = fake(t, fetcher);
+  const { harness, threads } = host;
+  const personal = { ...project, kind: "personal", id: "personal", sources: [] };
+  harness.sdk.stub("projects.list", () => [project, personal]);
+  await connect(host);
+  const forkFrom = { externalThreadId: "thr_existing" };
+  threads.set("thr_existing", { ...threads.get("thr_existing")!, providerId: "source-provider" });
+  const invalid = "A Git worktree is required to use a base branch.";
+  const mismatch = "Choose the personal project and personal workspace together.";
+  const check = async (key: string, options: object, code: string, summary: string, targetId = project.id) => {
+    observed.commands = [operation("start", key, { options, targetId })];
+    await host.cli("sync-now");
+    const report = observed.reports.find(row => row.outboxId === key);
+    assert.equal(report?.status, "failed", key);
+    assert.equal(report?.summary, summary, key);
+    assert.equal(report?.startFailureCode, code, key);
+  };
+  await check("checkout", { workspaceMode: "checkout", baseBranch: "main" }, "invalid_workspace", invalid);
+  await check("wrong-project", { workspaceMode: "personal" }, "invalid_workspace", mismatch);
+  await check("wrong-mode", {}, "invalid_workspace", mismatch, personal.id);
+  await check("personal-branch", { workspaceMode: "personal", baseBranch: "main" }, "invalid_workspace", invalid, personal.id);
+  await check("host", { hostId: "missing" }, "invalid_host", "The project has no checkout on that host.");
+  await check("personal-host", { workspaceMode: "personal", hostId: "missing" },
+    "invalid_host", "Choose a host enrolled in BB.", personal.id);
+  await check("provider", { forkFrom, providerId: "other" }, "invalid_run_option", "BB forks must use the source thread's provider.");
+  harness.sdk.stub("projects.branches", notGit);
+  await check("isolation", { workspaceMode: "worktree" }, "worktree_requires_git", worktreeSummary);
+  await check("folder-fork", { workspaceMode: "worktree", forkFrom }, "worktree_requires_git", worktreeSummary);
+  await check("branch", { baseBranch: "main" }, "branch_requires_git", "A Git checkout is required to use a base branch.");
+  assert.equal(harness.inspection.sdk.callsTo("threads.spawn").length, 0);
+  assert.equal(harness.inspection.sdk.callsTo("threads.fork").length, 0);
+  harness.sdk.stub("threads.fork", () => {
+    const fork = { ...threads.get("thr_existing")!, id: "thr_folder_fork" };
+    threads.set(fork.id, fork);
+    return fork;
+  });
+  observed.commands = [operation("start", "inherit", { options: { forkFrom } })];
+  await host.cli("sync-now");
+  const forks = harness.inspection.sdk.callsTo("threads.fork");
+  assert.equal(forks.length, 1);
+  assert.ok(!Object.hasOwn(forks[0][0] as object, "environment"));
+  assert.equal(observed.reports.at(-1)?.externalThreadId, "thr_folder_fork");
+});
+
+test("workspace inventory probes only enrolled online hosts, caches briefly and refreshes changed sources", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  observed.disabledTargetIds = [];
+  observed.workspace = observed.wave1 = true;
+  const { harness, cli, finish } = fake(t, fetcher);
+  const now = Date.now();
+  const clock = t.mock.method(Date, "now", () => now);
+  const hosts = ["folder", "git", "timeout", "error", "missing", "offline"];
+  const sources = [...hosts, "git", "unregistered"].map((hostId, index) =>
+    ({ ...project.sources[0], hostId, isDefault: index === 1 }));
+  const personal = { ...project, id: "personal", kind: "personal", sources: [] };
+  harness.sdk.stub("projects.list", () => [{ ...project, sources }, personal]);
+  harness.sdk.stub("hosts.list", () => hosts.map(id => ({ ...hostTest, id, status: id === "offline" ? "disconnected" : "connected" })));
+  harness.sdk.stub("projects.branches", ({ hostId }: { hostId: string }) => {
+    if (hostId === "folder") return notGit();
+    if (hostId === "git") return { defaultWorktreeBaseBranch: "main" };
+    if (hostId === "missing") return { defaultWorktreeBaseBranch: null };
+    throw Object.assign(new Error("Unavailable"), { code: hostId === "timeout" ? "command_timeout" : "other" });
+  });
+  await connect({ cli, finish });
+  await cli("sync-now");
+  const expected = [{ id: project.id, name: project.name, workspace: { kind: "standard", defaultHostId: "git",
+    sources: hosts.map(hostId => ({ hostId, git: hostId === "git" ? true : hostId === "folder" ? false : "unknown" })) } },
+    { id: personal.id, name: personal.name, workspace: { kind: "personal" } }];
+  assert.deepEqual(observed.policyChecks.at(-1)?.workspaces, expected);
+  assert.deepEqual(observed.syncs.at(-1)?.workspaces, expected);
+  const calls = () => harness.inspection.sdk.callsTo("projects.branches").length;
+  assert.equal(calls(), 5);
+  await cli("sync-now");
+  assert.equal(calls(), 5);
+  assert.deepEqual(observed.syncs.at(-1)?.workspaces, expected);
+  assert.ok(!(await harness.behavior.callRpc("status", {}) as RunnerStatus).advertisedTargets.some(row => "workspace" in row));
+  clock.mock.mockImplementation(() => now + 60_000);
+  await cli("sync-now");
+  assert.equal(calls(), 10);
+  sources[1].isDefault = false;
+  sources[0].path = "/moved";
+  await cli("sync-now");
+  assert.equal(calls(), 15);
+  assert.equal((observed.syncs.at(-1)?.workspaces as typeof expected)[0].workspace.defaultHostId, "folder");
+});
+
+test("workspace start rechecks cached Git support live and replays the failure after reload", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  observed.workspace = observed.startFailure = true;
+  observed.disabledTargetIds = [];
+  const host = fake(t, fetcher);
+  host.harness.sdk.stub("hosts.list", () => [hostTest]);
+  await connect(host);
+  await host.cli("sync-now");
+  const command = operation("start", "folder", { options: { workspaceMode: "worktree" } });
+  host.harness.sdk.stub("projects.branches", notGit);
+  observed.commands = [command];
+  observed.reportHttpStatus = 503;
+  await host.run("sync-now");
+  assert.equal(observed.attempts.at(-1)?.startFailureCode, "worktree_requires_git");
+  assert.equal(host.harness.inspection.sdk.callsTo("threads.spawn").length, 0);
+  assert.equal(host.storage.database().prepare("SELECT startFailureCode FROM claims").pluck().get(), "worktree_requires_git");
+  const next = await host.reload();
+  observed.commands = [];
+  await host.cli("sync-now");
+  assert.equal(observed.reports.at(-1)?.startFailureCode, "worktree_requires_git");
+  observed.commands = [{ ...command, outboxId: "alias" }];
+  await host.cli("sync-now");
+  assert.equal(observed.reports.at(-1)?.outboxId, "alias");
+  assert.equal(observed.reports.at(-1)?.startFailureCode, "worktree_requires_git");
+  assert.equal(next.inspection.sdk.callsTo("threads.spawn").length, 0);
+});
+
+for (const advertised of [false, true]) {
+  test("workspace negotiation keeps strict servers compatible " + (advertised ? "after schema drift" : "without extensions"), async t => {
+    const { observed, fetcher } = await contextMock(t);
+    observed.workspace = observed.startFailure = advertised;
+    observed.rejectWorkspace = observed.rejectStartFailure = true;
+    const host = fake(t, fetcher);
+    host.harness.sdk.stub("hosts.list", () => [hostTest]);
+    host.harness.sdk.stub("projects.branches", notGit);
+    await connect(host);
+    observed.syncs.length = 0;
+    observed.commands = [operation("start", "folder", { options: { workspaceMode: "worktree" } })];
+    await host.cli("sync-now");
+    assert.equal(observed.syncs.length, advertised ? 2 : 1);
+    if (advertised) assert.deepEqual(observed.syncs[0].workspaces, [{ ...fixture.sync.workspaces[0],
+      workspace: { kind: "standard", defaultHostId: hostTest.id, sources: [{ hostId: hostTest.id, git: false }] } }]);
+    assert.deepEqual(observed.syncs.at(-1)?.workspaces, fixture.sync.workspaces);
+    assert.equal(observed.syncs.at(-1)?.runnerVersion, "1.6.7");
+    assert.equal(observed.attempts.length, advertised ? 2 : 1);
+    assert.equal(observed.reports[0].summary, worktreeSummary);
+    assert.ok(!("startFailureCode" in observed.reports[0]));
+    assert.equal(host.harness.inspection.sdk.callsTo("threads.spawn").length, 0);
+  });
+}
+
+test("workspace negotiation strips both extensions when a session expires during sync", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  const host = fake(t, fetcher);
+  observed.replaceSession = true;
+  await connect(host);
+  observed.syncs.length = 0;
+  observed.workspace = observed.startFailure = true;
+  host.harness.sdk.stub("projects.branches", notGit);
+  observed.commands = [operation("start", "folder", { options: { workspaceMode: "worktree" } })];
+  await host.cli("sync-now");
+  assert.equal(observed.syncs.length, 2);
+  assert.deepEqual(observed.syncs[1].workspaces, fixture.sync.workspaces);
+  assert.equal(observed.attempts.length, 1);
+  assert.equal(observed.reports[0].summary, worktreeSummary);
+  assert.ok(!("startFailureCode" in observed.reports[0]));
+});

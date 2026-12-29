@@ -19,6 +19,7 @@ type Claim = {
   threadObserved: string | null;
   startTitle: string | null;
   failureSummary: string | null;
+  startFailureCode: Report["startFailureCode"] | null;
 };
 type Tracking = {
   threadId: string; taskId: string; projectId: string | null; status: Report["status"]; turn: number;
@@ -183,9 +184,9 @@ export class Journal {
           this.db.prepare(`ALTER TABLE tracking ADD COLUMN ${name} INTEGER NOT NULL DEFAULT 0`).run();
         }
       }
-      if (!(this.db.prepare("PRAGMA table_info(claims)").all() as { name: string }[]).some(col => col.name === "taskId")) {
-        this.db.prepare("ALTER TABLE claims ADD COLUMN taskId TEXT").run();
-      }
+      const claimColumns = new Set((this.db.prepare("PRAGMA table_info(claims)").all() as { name: string }[]).map(col => col.name));
+      if (!claimColumns.has("taskId")) this.db.prepare("ALTER TABLE claims ADD COLUMN taskId TEXT").run();
+      if (!claimColumns.has("startFailureCode")) this.db.prepare("ALTER TABLE claims ADD COLUMN startFailureCode TEXT").run();
       // Failures recorded before these columns existed have no window, so they stay settled.
       if (!columns.has("failedAt")) this.db.prepare("ALTER TABLE tracking ADD COLUMN failedAt INTEGER").run();
       if (!columns.has("failedSeq")) this.db.prepare("ALTER TABLE tracking ADD COLUMN failedSeq INTEGER").run();
@@ -317,7 +318,7 @@ export class Journal {
       const insert = this.db.prepare("INSERT OR IGNORE INTO claim_keys VALUES (?, ?, ?)");
       for (const key of keys) insert.run(scope, key, id);
       if (previous?.retryAllowed) this.db.prepare("UPDATE claims SET retryAllowed = 0 WHERE id = ?").run(id);
-      return { claim: previous ?? { id, scope, signature, optionsSignature, startTitle, failureSummary: null, status: null, threadId: null, retryAllowed: 0, baseline, spawnRequested: 0, attemptToken: null, threadObserved: null },
+      return { claim: previous ?? { id, scope, signature, optionsSignature, startTitle, failureSummary: null, startFailureCode: null, status: null, threadId: null, retryAllowed: 0, baseline, spawnRequested: 0, attemptToken: null, threadObserved: null },
         first: !previous || previous.retryAllowed === 1 };
     })();
   }
@@ -436,10 +437,10 @@ export class Journal {
   failCommand(claim: Claim, projectId: string, report: Report & { outboxId: string; summary: string }, rejectedAfterAdmission: boolean) {
     return this.db.transaction(() => {
       const recorded = this.db.prepare(`
-        UPDATE claims SET status = 'failed', failureSummary = ?, retryAllowed = 0, attemptToken = NULL,
+        UPDATE claims SET status = 'failed', failureSummary = ?, startFailureCode = ?, retryAllowed = 0, attemptToken = NULL,
           threadObserved = NULL, threadId = coalesce(?, threadId)
         WHERE id = ? AND (threadObserved IS NULL OR ? = 1) AND (status IS NULL OR failureSummary = ?)
-      `).run(report.summary, report.externalThreadId ?? null, claim.id, Number(rejectedAfterAdmission), report.summary);
+      `).run(report.summary, report.startFailureCode ?? null, report.externalThreadId ?? null, claim.id, Number(rejectedAfterAdmission), report.summary);
       if (!recorded.changes) return false;
       this.enqueue(claim.scope, `ack:${report.outboxId}`, report, projectId);
       return true;

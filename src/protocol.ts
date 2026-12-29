@@ -75,7 +75,15 @@ export const httpsUrl = z.string().max(2048)
 
 export const gitHubPullRequestUrl = httpsUrl.refine(value =>
   /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*$/u.test(value));
-const workspace = z.strictObject({ id, name, description: bounded(1000).optional() });
+const workspace = z.strictObject({
+  id, name, description: bounded(1000).optional(),
+  workspace: z.strictObject({
+    kind: z.enum(["standard", "personal"]),
+    defaultHostId: id.optional(),
+    sources: z.array(z.strictObject({ hostId: id, git: z.union([z.boolean(), z.literal("unknown")]) }))
+      .max(32).refine(rows => new Set(rows.map(row => row.hostId)).size === rows.length).optional(),
+  }).optional(),
+});
 const openThread = z.strictObject({
   externalThreadId: threadId,
   title: name,
@@ -237,6 +245,10 @@ export function parseClaimedSync(value: unknown) {
   return { ...envelope, commands, invalidCommands, readRequests };
 }
 
+export const startFailureCode = z.enum([
+  "worktree_requires_git", "branch_requires_git", "invalid_workspace", "invalid_host", "invalid_run_option",
+]);
+
 export const reportInput = z.strictObject({
   contractVersion: version,
   outboxId: id.optional(),
@@ -246,6 +258,7 @@ export const reportInput = z.strictObject({
   externalThreadUrl: httpsUrl.optional(),
   status: z.enum(["queued", "running", "idle", "waiting_for_input", "pr_opened", "done", "failed", "cancelled"]),
   summary: bounded(SUMMARY_LIMIT).optional(),
+  startFailureCode: startFailureCode.optional(),
   fullReport: z.string().max(FULL_REPORT_LIMIT).trim().min(1).optional(),
   question: bounded(2000).optional(),
   archived: z.boolean().optional(), turnStartedAt: epoch.optional(),
@@ -255,6 +268,7 @@ export const reportInput = z.strictObject({
   recoveredFromFailed: z.boolean().optional(),
 }).refine(input => !input.pendingInteraction || (input.status === "waiting_for_input" &&
   (!input.turnId || !input.pendingInteraction.turnId || input.turnId === input.pendingInteraction.turnId)))
+  .refine(input => !input.startFailureCode || (input.status === "failed" && !!input.outboxId && !input.externalThreadId))
   .refine(input => Boolean(input.taskId || input.outboxId))
   .refine(input => Boolean(input.outboxId || input.reportId))
   .refine(input => !input.recoveredFromFailed || Boolean(input.reportId), "Supply a new reportId for a task that carried on after it failed.")

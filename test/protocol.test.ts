@@ -315,3 +315,28 @@ test("invalid settings, controls, and fork options never consume valid sibling c
   assert.equal(parsed.commands.filter(c => c.optionRefusal).length, 2);
   assert.equal(parsed.invalidCommands.length, 3);
 });
+
+test("workspace capabilities are bounded, unique and exclude checkout details", () => {
+  const accepts = (workspace: object) => syncInput.safeParse({ ...fixture.sync,
+    workspaces: [{ ...fixture.sync.workspaces[0], workspace }] }).success;
+  const sources = Array.from({ length: 32 }, (_, i) => ({ hostId: "host_" + i, git: i ? Boolean(i % 2) : "unknown" }));
+  const metadata = { kind: "standard", defaultHostId: "host_0", sources };
+  assert.ok(accepts(metadata));
+  assert.ok(accepts({ kind: "personal" }));
+  for (const extra of [{ kind: "other" }, { defaultHostId: "" }, { gitRemoteUrl: "https://example.test" },
+    { sources: [...sources, { hostId: "extra", git: true }] }, { sources: [sources[0], sources[0]] },
+    { sources: [{ ...sources[0], path: "/private" }] }, { sources: [{ ...sources[0], git: "yes" }] }]) {
+    assert.equal(accepts({ ...metadata, ...extra }), false);
+  }
+});
+
+test("only failed start acknowledgements accept the five start failure codes", () => {
+  const failure = { contractVersion: 1, outboxId: "out", taskId: "task", status: "failed", summary: "Could not start." };
+  for (const startFailureCode of ["worktree_requires_git", "branch_requires_git", "invalid_host", "invalid_workspace", "invalid_run_option"]) {
+    const report = { ...failure, startFailureCode };
+    assert.deepEqual(reportInput.parse(report), report);
+    assert.ok(!reportInput.safeParse({ ...report, status: "done" }).success);
+    assert.ok(!reportInput.safeParse({ ...report, externalThreadId: "thr_test" }).success);
+  }
+  assert.ok(!reportInput.safeParse({ ...failure, startFailureCode: "raw_failure" }).success);
+});
