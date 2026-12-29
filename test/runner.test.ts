@@ -404,6 +404,7 @@ function fake(t: TestContext, fetcher: Fetch, options: {
     loopbackBaseUrl: "http://127.0.0.1:38886",
     dataDir, experimental_callHostRpc: options.hostRpc,
     sdk: {
+      hosts: { list: async () => [] },
       projects: {
         list: async () => {
           if (fixtureState.unavailableProjects) throw new Error("Synthetic project inventory failure.");
@@ -524,8 +525,8 @@ test("headless dynamically registers a public client, binds PKCE to the runner, 
   assert.equal(grant.get("code"), code);
   assert.equal(grant.get("resource"), runnerUrl);
   await cli("sync-now");
-  assert.deepEqual(observed.syncs[0], { ...fixture.sync, runnerVersion: "1.6.8", abilities: ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"] });
-  assert.equal(observed.clientVersion, "1.6.8");
+  assert.deepEqual(observed.syncs[0], { ...fixture.sync, runnerVersion: "1.6.9", abilities: ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"] });
+  assert.equal(observed.clientVersion, "1.6.9");
   observed.acceptedAccess = refreshedAccess;
   observed.rotatedRefresh = rotatedRefresh;
   await cli("sync-now");
@@ -541,6 +542,7 @@ test("headless dynamically registers a public client, binds PKCE to the runner, 
   assert.equal(observed.grants[2].get("refresh_token"), rotatedRefresh);
   assert.equal(observed.mcpHeaders.at(-1)?.bearer, `Bearer ${observed.acceptedAccess}`);
   const status = await cli("status");
+  assert.equal(JSON.parse(status).runnerVersion, "1.6.9");
   assert.equal(JSON.parse(status).runnerUrl, runnerUrl);
   assert.equal(JSON.parse(status).advertisedTargets, 1);
   const logs = firstLogs + JSON.stringify(harness.logEntries);
@@ -750,6 +752,7 @@ test("browser callback binds its code to state and PKCE and syncs All without cl
   assert.equal(observed.syncs.length, 1);
   assert.equal(observed.syncs[0].runnerName, "Example BB");
   assert.equal(observed.syncs[0].claimLimit, 0);
+  assert.equal((await rpc("status", {}) as RunnerStatus).lastSync, null);
   assert.deepEqual(observed.syncs[0].openThreads, fixture.sync.openThreads);
   assert.equal(threads.has("thr_new"), false);
   assert.deepEqual(observed.reports, []);
@@ -1122,7 +1125,7 @@ test("All without a Git checkout uses its BB project default for a new thread", 
   const all = { ...project, id: "proj_all", name: "All",
     sources: [{ ...project.sources[0], path: "/home/bo/Code" }] };
   const { harness, cli, finish } = fake(t, fetcher, { extraProjects: [all] });
-  harness.sdk.stub("projects.branches", () => ({ defaultWorktreeBaseBranch: null }));
+  harness.sdk.stub("projects.branches", notGit);
   await connect({ cli, finish });
   observed.commands = [{ ...fixture.commands.commands[0], targetId: all.id, targetName: all.name }];
   await cli("sync-now");
@@ -1376,7 +1379,7 @@ test("replayed options cannot be attached to an already-started legacy thread", 
 test("a base branch requires a Git checkout and fails before spawning", async t => {
   const { observed, fetcher } = await contextMock(t);
   const host = fake(t, fetcher);
-  host.harness.sdk.stub("projects.branches", () => ({ defaultWorktreeBaseBranch: null }));
+  host.harness.sdk.stub("projects.branches", notGit);
   observed.supportsRunOptions = true;
   await connect(host);
   observed.commands = [{ ...fixture.commands.commands[0], options: { baseBranch: "release/next" } }];
@@ -2237,7 +2240,7 @@ test("retries a start whose preflight failed before submitting a spawn to BB", a
   observed.commands = fixture.commands.commands;
   const result = await run("sync-now");
   assert.notEqual(result.exitCode, 0);
-  assert.match(result.stderr ?? "", /timed out checking the project checkout/);
+  assert.match(result.stderr ?? "", /could not confirm whether the checkout uses Git/);
   assert.equal(fixtureState.spawnCount, 0);
   ready = true;
   await cli("sync-now");
@@ -6927,7 +6930,7 @@ test("Wave 1 negotiates a lightweight sync, refreshes inventory on changes and a
   await cli("sync-now");
   const first = observed.syncs.at(-1)!;
   assert.deepEqual(first.abilities, ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"]);
-  assert.equal(first.runnerVersion, "1.6.8");
+  assert.equal(first.runnerVersion, "1.6.9");
   assert.ok(first.openThreads);
   const lists = harness.inspection.sdk.callsTo("threads.list").length;
   clock.mock.mockImplementation(() => now + 59_999);
@@ -7754,6 +7757,7 @@ test("Wave 2 start selects an exact host, checkout, plan command, session option
   const { sdk, inspection } = harness;
   const execution = { providerId: "codex", model: "astra", reasoningLevel: "max", serviceTier: "fast" };
   const sessionOptions = { style: "short", thinking: true };
+  sdk.stub("hosts.list", () => [hostTest]);
   const options = { ...execution, plan: true, sessionOptions, hostId: "host_test", workspaceMode: "checkout" };
   observed.commands = [{ ...waveStart, options }];
   await cli("sync-now");
@@ -10787,7 +10791,7 @@ test("workspace fallback handles older hosts and checkout states without sharing
   const { observed, fetcher } = await contextMock(t);
   observed.workspace = true;
   observed.disabledTargetIds = [];
-  const results = { folder: false, branch: true, detached: true, unborn: true, base: true, error: false, ambiguous: "unknown" };
+  const results = { folder: "unknown", branch: true, detached: true, unborn: true, base: true, error: false, ambiguous: "unknown" };
   const ids = Object.keys(results);
   const host = fake(t, fetcher, { hostRpc: ({ hostId }) => {
     if (hostId === "base") return { git: "unknown" };
@@ -10812,6 +10816,11 @@ test("workspace fallback handles older hosts and checkout states without sharing
     kind: "standard", defaultHostId: "folder", sources: Object.entries(results).map(([hostId, git]) => ({ hostId, git })),
   } }]);
   assert.doesNotMatch(JSON.stringify([observed.syncs, observed.policyChecks]), /PRIVATE_STDERR|\/code\/repo|github\.com|not a Git repository/);
+  harness.sdk.stub("projects.branches", () => ({ checkout: { kind: "branch" } }));
+  await host.cli("sync-now");
+  assert.deepEqual(observed.syncs.at(-1)?.workspaces, [{ id: project.id, name: project.name, workspace: {
+    kind: "standard", defaultHostId: "folder", sources: ids.map(hostId => ({ hostId, git: hostId !== "error" })),
+  } }]);
 });
 
 test("an expired workspace deadline retries both aborted and unstarted probes on the next sync", async t => {
@@ -10927,7 +10936,7 @@ for (const advertised of [false, true]) {
     if (advertised) assert.deepEqual(observed.syncs[0].workspaces, [{ ...fixture.sync.workspaces[0],
       workspace: { kind: "standard", defaultHostId: hostTest.id, sources: [{ hostId: hostTest.id, git: false }] } }]);
     assert.deepEqual(observed.syncs.at(-1)?.workspaces, fixture.sync.workspaces);
-    assert.equal(observed.syncs.at(-1)?.runnerVersion, "1.6.8");
+    assert.equal(observed.syncs.at(-1)?.runnerVersion, "1.6.9");
     assert.equal(observed.attempts.length, advertised ? 2 : 1);
     assert.equal(observed.reports[0].summary, worktreeSummary);
     assert.ok(!("startFailureCode" in observed.reports[0]));
@@ -10950,4 +10959,150 @@ test("workspace negotiation strips both extensions when a session expires during
   assert.equal(observed.attempts.length, 1);
   assert.equal(observed.reports[0].summary, worktreeSummary);
   assert.ok(!("startFailureCode" in observed.reports[0]));
+});
+
+for (const [label, options] of [
+  ["worktree with named base", { hostId: "remote", workspaceMode: "worktree", baseBranch: "develop" }],
+  ["worktree", { hostId: "remote", workspaceMode: "worktree" }],
+  ["named base", { hostId: "remote", baseBranch: "develop" }],
+  ["automatic workspace", {}],
+] as const) {
+  test("an inconclusive checkout defers and replays exactly once for " + label, async t => {
+    const { observed, fetcher } = await contextMock(t);
+    observed.workspace = observed.startFailure = observed.supportsRunOptions = true;
+    observed.disabledTargetIds = [];
+    let git: boolean | "unknown" = true;
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    const host = fake(t, fetcher, { hostRpc: ({ hostId }) => ({ git: hostId === "remote" ? git : false }) });
+    const { sdk, inspection } = host.harness;
+    sdk.stub("hosts.list", () => [hostTest, { ...hostTest, id: "remote" }]);
+    sdk.stub("projects.list", () => [{ ...project, sources: [
+      { ...project.sources[0], isDefault: false }, { ...project.sources[0], hostId: "remote", isDefault: true },
+    ] }]);
+    sdk.stub("projects.branches", () => ({ checkout: { kind: "unknown", reason: "Path is not a git repository" } }));
+    await connect(host);
+    await host.cli("sync-now");
+    observed.commands = [operation("start", "approved", { options })];
+    git = "unknown";
+    const failed = await host.run("sync-now");
+    assert.notEqual(failed.exitCode, 0);
+    assert.match(failed.stderr ?? "", /could not confirm whether the checkout uses Git/);
+    assert.equal(host.fixtureState.spawnCount, 0);
+    assert.deepEqual(observed.attempts, []);
+    assert.deepEqual(host.storage.database().prepare("SELECT status, startFailureCode, retryAllowed, spawnRequested FROM claims").all(),
+      [{ status: null, startFailureCode: null, retryAllowed: 1, spawnRequested: 0 }]);
+    now += 300_000;
+    git = true;
+    await host.cli("sync-now");
+    await host.cli("sync-now");
+    const calls = inspection.sdk.callsTo("threads.spawn");
+    assert.equal(calls.length, 1);
+    assert.deepEqual((calls[0][0] as Parameters<Sdk["threads"]["spawn"]>[0]).environment, {
+      type: "host", hostId: "remote", workspace: { type: "managed-worktree",
+        baseBranch: "baseBranch" in options ? { kind: "named", name: "develop" } : { kind: "default" } },
+    });
+    assert.equal(observed.reports.at(-1)?.status, "running");
+    assert.doesNotMatch(JSON.stringify([failed, observed.policyChecks, observed.syncs, observed.attempts]),
+      /not a git repository|\/code\/repo|example\/test\.git/);
+  });
+}
+
+for (const personal of [false, true]) {
+  test("host discovery distinguishes a timeout from removal for " + (personal ? "personal" : "project") + " starts", async t => {
+    const { observed, fetcher } = await contextMock(t);
+    observed.workspace = observed.supportsRunOptions = observed.startFailure = observed.wave1 = true;
+    observed.disabledTargetIds = [];
+    const host = fake(t, fetcher, { hostRpc: () => ({ git: true }) });
+    const { sdk, inspection } = host.harness;
+    const privateProject = { ...project, id: "personal", kind: "personal", sources: [] };
+    sdk.stub("projects.list", () => [project, privateProject]);
+    let discovery: "healthy" | "timeout" | "removed" = "healthy";
+    sdk.stub("hosts.list", () => {
+      if (discovery === "timeout") throw Object.assign(new Error("PRIVATE_STDERR"), { code: "command_timeout" });
+      return discovery === "removed" ? [] : [hostTest];
+    });
+    await connect(host);
+    const inventory = () => {
+      const { runOptions, workspaces } = observed.syncs.at(-1)!;
+      return { options: runOptions as object, workspace: (workspaces as { workspace: object }[])[0].workspace };
+    };
+    await host.cli("sync-now");
+    const healthy = inventory();
+    assert.deepEqual(healthy.workspace, { kind: "standard", defaultHostId: hostTest.id, sources: [{ hostId: hostTest.id, git: true }] });
+    assert.deepEqual(Reflect.get(healthy.options, "hosts"), [{ id: hostTest.id, name: hostTest.name, online: true }]);
+    const request = { targetId: personal ? privateProject.id : project.id,
+      options: { hostId: hostTest.id, workspaceMode: personal ? "personal" : "worktree" } };
+    discovery = "timeout";
+    observed.commands = [operation("start", "approved", request)];
+    const failed = await host.run("sync-now");
+    assert.notEqual(failed.exitCode, 0);
+    assert.match(failed.stderr ?? "", /could not confirm enrolled hosts/);
+    assert.equal(Object.hasOwn(inventory().options, "hosts"), false);
+    assert.deepEqual(inventory().workspace, { kind: "standard", defaultHostId: hostTest.id });
+    assert.deepEqual(observed.attempts, []);
+    assert.equal(host.fixtureState.spawnCount, 0);
+    assert.equal(host.storage.database().prepare("SELECT retryAllowed FROM claims").pluck().get(), 1);
+    discovery = "healthy";
+    await host.cli("sync-now");
+    assert.deepEqual(inventory(), healthy);
+    assert.equal(inspection.experimental_hostRpcCalls.length, personal ? 1 : 2);
+    await host.cli("sync-now");
+    assert.equal(host.fixtureState.spawnCount, 1);
+    discovery = "removed";
+    observed.commands = [operation("start", "removed", { ...request, taskId: "other" })];
+    await host.cli("sync-now");
+    assert.deepEqual(Reflect.get(inventory().options, "hosts"), []);
+    assert.deepEqual(inventory().workspace, { kind: "standard", sources: [] });
+    assert.equal(observed.reports.at(-1)?.startFailureCode, "invalid_host");
+    assert.equal(host.fixtureState.spawnCount, 1);
+  });
+}
+
+test("healthy policy traffic cannot mask failed claims past ten minutes and recovery leases once", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  observed.disabledTargetIds = [];
+  let failing = false;
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const host = fake(t, (url, init) => {
+    if (failing && typeof init?.body === "string") {
+      const params = JSON.parse(init.body).params;
+      if (params?.name === "coding_runner_sync" && params.arguments.claimLimit > 0) {
+        return Promise.resolve(new Response("PRIVATE_STDERR /code/repo", { status: 504 }));
+      }
+    }
+    return fetcher(url, init);
+  });
+  await connect(host);
+  await host.cli("sync-now");
+  const initial = JSON.parse(await host.cli("status"));
+  assert.ok(initial.lastSync);
+  const successes = observed.syncs.length;
+  failing = true;
+  observed.commands = [waveStart];
+  for (const elapsed of [1, 660_000, 600_000]) {
+    now += elapsed;
+    const policies = observed.policyChecks.length;
+    const failed = await host.run("sync-now");
+    assert.notEqual(failed.exitCode, 0);
+    assert.equal(observed.policyChecks.length, policies + 1);
+    assert.equal(observed.policyChecks.at(-1)?.claimLimit, 0);
+    assert.equal(observed.syncs.length, successes);
+    const status = JSON.parse(await host.cli("status"));
+    assert.equal(status.lastError, "Context MCP request failed (HTTP 504).");
+    assert.equal(status.lastSync, initial.lastSync);
+    assert.doesNotMatch(JSON.stringify([status, failed]), /PRIVATE_STDERR|\/code\//);
+  }
+  assert.equal(host.fixtureState.spawnCount, 0);
+  failing = false;
+  await host.cli("sync-now");
+  assert.equal(observed.syncs.length, successes + 1);
+  const recovered = JSON.parse(await host.cli("status"));
+  assert.equal(recovered.lastError, null);
+  assert.ok(recovered.lastSync > initial.lastSync);
+  observed.commands = [];
+  await host.cli("sync-now");
+  assert.equal(host.fixtureState.spawnCount, 1);
+  assert.equal(observed.reports.length, 1);
 });

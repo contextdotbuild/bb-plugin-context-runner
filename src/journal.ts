@@ -336,6 +336,12 @@ export class Journal {
     return Boolean(admitted.changes);
   }
 
+  retryPreflight(id: number) {
+    // Never release an attempt that may have crossed the spawn or fork boundary.
+    this.db.prepare(`UPDATE claims SET retryAllowed = 1 WHERE id = ? AND status IS NULL
+      AND spawnRequested = 0 AND attemptToken IS NULL AND threadObserved IS NULL AND threadId IS NULL`).run(id);
+  }
+
   release(claim: Claim) {
     this.db.prepare("UPDATE claims SET retryAllowed = 1, spawnRequested = 0, attemptToken = NULL, threadObserved = NULL WHERE id = ?").run(claim.id);
   }

@@ -193,7 +193,7 @@ export class McpClient {
     if (!response.ok) {
       await response.body?.cancel();
       const permanent = [400, 403, 404, 405, 406, 409, 410, 412, 413, 414, 415, 416, 422, 431, 451].includes(response.status);
-      throw new RunnerError(`Context MCP request failed (HTTP ${response.status}).`, report && permanent);
+      throw new RunnerError(`Context MCP request failed (HTTP ${response.status}).`, report && permanent, `http_${response.status}`);
     }
     if (method === "initialize") this.sessionId = response.headers.get("mcp-session-id");
     const payload = await rpcPayload(response, id).catch(error => {
