@@ -67,7 +67,7 @@ export async function discover(sdk: Sdk, config: Defaults, parent: AbortSignal) 
   const signal = AbortSignal.any([parent, AbortSignal.timeout(2500)]);
   const [all, machines] = await Promise.all([
     Promise.resolve().then(() => sdk.providers.list({ signal })).catch(() => undefined),
-    Promise.resolve().then(() => sdk.hosts.list({ signal })).catch(() => []),
+    Promise.resolve().then(() => sdk.hosts.list({ signal })).catch(() => undefined),
   ]);
   const providers = (all ?? []).filter(available);
   const { provider, model, reasoningLevel, serviceTier, priorityChain } = config;
@@ -96,7 +96,7 @@ export async function discover(sdk: Sdk, config: Defaults, parent: AbortSignal) 
   }
   const selected = resolved && models.findIndex(m => m.id === resolved.model && m.providerId === resolved.providerId);
   if (selected !== undefined && selected >= runOptionModelLimit) models.unshift(...models.splice(selected, 1));
-  const hosts = machines.filter(h => h.lifecycle?.phase !== "destroyed" && h.id && h.id.length <= 256)
+  const hosts = machines?.filter(h => h.lifecycle?.phase !== "destroyed" && h.id && h.id.length <= 256)
     .slice(0, 32).map(h => ({ id: h.id, name: bounded(h.name, 256) || h.id, online: h.status === "connected" }));
   const resolvedDefault: NonNullable<RunOptions["resolvedDefault"]> = Object.fromEntries(
     Object.entries(resolved ?? defaults).filter(([, value]) => value !== undefined));

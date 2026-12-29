@@ -1,3 +1,4 @@
+import manifest from "../package.json" with { type: "json" };
 import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { setTimeout as delay } from "node:timers/promises";
@@ -110,7 +111,7 @@ type ConnectionState = {
   directoryRequest?: DirectoryRequest;
 };
 type SyncStatus = Pick<ConnectionState, "workspaces" | "disabledTargetIds" | "extendedSync" | "directoryRequest"> & {
-  scope: string; reportedName: string; lastSync: string; targetCount: number;
+  scope: string; reportedName: string; lastSync?: string; targetCount: number;
 };
 type PendingMode = "loopback" | "headless";
 type Pending = { auth: Authorization; mode: PendingMode; close?: () => void; expiry: NodeJS.Timeout };
@@ -541,6 +542,7 @@ export class Runner {
       const active = this.connection;
       const tracked = active?.scope ? this.journal.countThreads(active.scope) : 0;
       return {
+        runnerVersion: manifest.version,
         runnerUrl: active?.credentials.runnerUrl ?? null,
         runnerName: active?.reportedName ?? active?.credentials.name ?? null,
         authorizationPending: Boolean(this.pending || await this.browserAttempt()),
@@ -628,20 +630,13 @@ export class Runner {
     for (const project of projects) {
       if (project.kind !== "standard" || !project.sources.length || allow.includes(project.id) ||
           !project.gitRemoteUrl || !allow.includes(project.gitRemoteUrl)) continue;
-      const checkouts = await Promise.all(project.sources.map(async source => {
-        try {
-          // Branches only verifies BB's selected source. Probe additional paths directly.
-          const git = source === hostSource(project, source.hostId)
-            ? await this.gitSupport(project, source.hostId, signal)
-            : await this.hostGitSupport(source, signal);
-          return git === true;
-        } catch (error) {
-          signal.throwIfAborted();
-          if (["host_unavailable", "command_timeout"].includes((error as { code?: string })?.code ?? "")) return false;
-          throw new RunnerError("BB could not check a project in the repository allowlist.");
-        }
+      const checkouts = await Promise.all(project.sources.map(source => {
+        // A remote grant needs positive verification of every source, even on the same host.
+        return source === hostSource(project, source.hostId)
+          ? this.gitSupport(project, source.hostId, signal)
+          : this.hostGitSupport(source, signal);
       }));
-      if (checkouts.every(Boolean)) verified.add(project.id);
+      if (checkouts.every(git => git === true)) verified.add(project.id);
       if (verified.size === 100) break;
     }
     const standard = projectTargets(projects, allow, verified);
@@ -669,13 +664,10 @@ export class Runner {
       });
       if (defaultWorktreeBaseBranch || checkout?.kind === "branch" || checkout?.kind === "detached" ||
           checkout?.kind === "unborn") return true;
-      if (checkout?.kind === "unknown" && typeof checkout.reason === "string" &&
-          /not a git repository/i.test(checkout.reason)) return false;
       return "unknown";
     } catch (error) {
       signal.throwIfAborted();
-      if ((error as { code?: string })?.code === "not_git_repo") return false;
-      throw error;
+      return (error as { code?: string })?.code === "not_git_repo" ? false : "unknown";
     }
   }
 
@@ -687,7 +679,7 @@ export class Runner {
     const rows = this.workspaces(projects);
     if (!active.client.supportsWorkspace) return rows;
     const { hosts } = await this.getCatalog(config, signal);
-    const enrolled = new Map(hosts.map(host => [host.id, host.online]));
+    const enrolled = hosts && new Map(hosts.map(host => [host.id, host.online]));
     const next = new Map<string, { git: boolean; expires: number }>();
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(4_000)]);
     const probes: (() => Promise<void>)[] = [];
@@ -695,9 +687,9 @@ export class Runner {
     for (const [i, project] of projects.entries()) {
       const defaultId = defaultSource(project)?.hostId;
       const workspace: NonNullable<Workspace["workspace"]> = { kind: project.kind };
-      if (defaultId && enrolled.has(defaultId)) workspace.defaultHostId = defaultId;
+      if (defaultId && (!enrolled || enrolled.has(defaultId))) workspace.defaultHostId = defaultId;
       rows[i].workspace = workspace;
-      if (project.kind === "personal") continue;
+      if (!enrolled || project.kind === "personal") continue;
       const inventory = fingerprint(project.id, project.updatedAt, project.sources);
       const ids = new Set(project.sources.map(source => source.hostId).filter(id => enrolled.has(id)));
       workspace.sources = [];
@@ -730,7 +722,7 @@ export class Runner {
       for (const probe of pending) await probe();
     }));
     signal.throwIfAborted();
-    this.gitCache = next;
+    if (enrolled) this.gitCache = next;
     return rows;
   }
 
@@ -824,28 +816,28 @@ export class Runner {
     }
     const source = hostId ? hostSource(target, hostId)
       : defaultSource(target);
+    if (hostId && !hosts) {
+      throw new RunnerError("BB could not confirm enrolled hosts right now. BB will retry the start.");
+    }
     if (!personal && !source) throw new RunnerError("The project has no checkout on that host.", true, "invalid_host");
-    if (personal && hostId && !hosts.some(h => h.id === hostId)) {
+    if (hostId && hosts && !hosts.some(h => h.id === hostId)) {
       throw new RunnerError("Choose a host enrolled in BB.", true, "invalid_host");
     }
-    const hasGit = !personal && workspaceMode !== "checkout" && (!forkFrom || !!(workspaceMode || hostId || baseBranch)) &&
-      await this.gitSupport(target, source!.hostId, signal).catch(error => {
-        if (isTimeout(signal.reason) || (error as { code?: string })?.code === "command_timeout") {
-          throw new RunnerError("BB timed out checking the project checkout. BB will retry the start.");
-        }
-        signal.throwIfAborted();
-        throw bbError(error) ?? new RunnerError("BB could not read the project's Git workspace. Check its configured host.");
-      }) === true;
+    const checkGit = !personal && workspaceMode !== "checkout" && (!forkFrom || Boolean(workspaceMode || hostId || baseBranch));
+    const git = checkGit ? await this.gitSupport(target, source!.hostId, signal) : undefined;
     signal.throwIfAborted();
-    if (baseBranch && !hasGit) {
+    if (git === "unknown") {
+      throw new RunnerError("BB could not confirm whether the checkout uses Git right now. BB will retry the start.");
+    }
+    if (baseBranch && git === false) {
       throw new RunnerError("A Git checkout is required to use a base branch.", true, "branch_requires_git");
     }
-    if (workspaceMode === "worktree" && !hasGit) {
+    if (workspaceMode === "worktree" && git === false) {
       throw new RunnerError("A Git checkout is required to use a Git worktree.", true, "worktree_requires_git");
     }
     const environment: Parameters<BbPluginApi["sdk"]["threads"]["spawn"]>[0]["environment"] = personal
       ? { type: "host", hostId, workspace: { type: "personal" } }
-      : hasGit ? { type: "host", hostId: source!.hostId, workspace: {
+      : git === true ? { type: "host", hostId: source!.hostId, workspace: {
         type: "managed-worktree", baseBranch: baseBranch ? { kind: "named", name: baseBranch } : { kind: "default" },
       } } : hostId || workspaceMode === "checkout"
         ? { type: "host", hostId: source!.hostId, workspace: { type: "unmanaged", path: source!.path } }
@@ -1219,7 +1211,10 @@ export class Runner {
         }
       } catch (error) {
         const refusal = error instanceof RunnerError ? error : bbError(error);
-        if (!refusal?.definitive) throw error;
+        if (!refusal?.definitive) {
+          if (command.kind === "start") this.journal.retryPreflight(claim.id);
+          throw error;
+        }
         if (command.kind === "answer_interaction" || command.kind === "control" || command.kind === "message") return reportCommandFailure(refusal.message);
         const code = startFailureCode.safeParse(refusal.code).data;
         if (command.kind === "start" && !externalThreadId && (code || active.extendedSync || active.acceptsRunOptions)) {
@@ -1377,7 +1372,7 @@ export class Runner {
   private rejectedFullReport(report: Report, error: unknown): Report | undefined {
     if (!report.fullReport || !(error instanceof RunnerError)) return;
     const unrecognized = error.code === "runner_input_invalid" || error.code === "-32602";
-    if (!unrecognized && !error.message.includes("HTTP 413")) return;
+    if (!unrecognized && error.code !== "http_413") return;
     const { fullReport: _fullReport, ...withoutFullReport } = report;
     return withoutFullReport;
   }
@@ -4304,13 +4299,16 @@ export class Runner {
         const offered = [...(sentLegacy ? [] : openThreads), ...sentDirectoryPage?.threads ?? []];
         this.journal.rememberDirectoryPage(scope, offered.filter(thread => thread.targetId && targets.has(thread.targetId)));
       }
-      this.lastSync = new Date().toISOString();
+      // Policy and inventory refreshes cannot certify command delivery.
+      if (claimLimit > 0) {
+        this.lastSync = new Date().toISOString();
+        this.lastError = this.reportError = this.reportRefusal = undefined;
+      }
       this.targetCount = workspaces.length;
       await this.bb.storage.kv.set(this.statusKey(active.credentials), {
         scope, reportedName: result.runnerName, lastSync: this.lastSync, targetCount: this.targetCount, workspaces,
         disabledTargetIds: active.disabledTargetIds, extendedSync: active.extendedSync, directoryRequest: active.directoryRequest,
       } satisfies SyncStatus);
-      this.lastError = this.reportError = this.reportRefusal = undefined;
       const hasWork = Boolean(result.commands.length || result.invalidCommands.length || result.readRequests?.length);
       if (hasWork) this.activeBurstUntil = Date.now() + 60_000;
       if (claimLimit === 0 && !hasWork) return "idle";
@@ -4365,9 +4363,7 @@ export class Runner {
       }
       if (active.scope !== scope) throw new RunnerError("The Context connection changed during dispatch.");
       if (settingsChanged && claimLimit > 0) {
-        const error = this.lastError ?? this.reportError;
         await this.syncOnce(connectionSignal, { claimLimit: 0 });
-        this.lastError ??= error;
         this.bb.rpc.experimental_invalidateAll();
       }
       for (const id of active.disabledTargetIds ?? []) targets.delete(id);
