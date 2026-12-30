@@ -11453,6 +11453,11 @@ test("remote grant host removal: remoteRemoved holds the sole destroyed host wit
     assert.deepEqual(options.hosts, []);
     assert.equal(options.hostsTruncated, undefined);
   }
+  // Some SDKs may prune the last source along with the host.
+  host.harness.sdk.stub("projects.list", () => [{ ...project, sources: [] }]);
+  await host.cli("sync-now");
+  assert.deepEqual(observed.syncs.at(-1)?.workspaces, []);
+  assert.deepEqual(observed.syncs.at(-1)?.uncertainTargetIds, [project.id]);
 });
 
 test("PR attribution: local merges, negation and unrelated merged citations never attach or trigger a lookup", async t => {

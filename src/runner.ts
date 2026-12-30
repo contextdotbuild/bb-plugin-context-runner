@@ -636,7 +636,7 @@ export class Runner {
     // A remote-only grant covers the project's threads across hosts, so every
     // source must be a Git checkout. An aggregate workspace needs its own ID.
     for (const project of projects) {
-      if (project.kind !== "standard" || !project.sources.length || allow.includes(project.id) ||
+      if (project.kind !== "standard" || allow.includes(project.id) ||
           !project.gitRemoteUrl || !allow.includes(project.gitRemoteUrl)) continue;
       // Rank hosts only after the granted projects are known. A failed listing
       // proves no removals, while a complete empty listing proves all of them.
@@ -644,7 +644,8 @@ export class Runner {
         snapshot = await listHosts(this.bb.sdk, signal);
         enrolled = snapshot.allHosts && new Set(snapshot.allHosts.map(host => host.id));
       }
-      const remaining = enrolled ? project.sources.filter(source => enrolled.has(source.hostId)) : project.sources;
+      const ids = enrolled;
+      const remaining = ids ? project.sources.filter(source => ids.has(source.hostId)) : project.sources;
       if (!remaining.length) {
         uncertain.add(project.id);
         continue;
