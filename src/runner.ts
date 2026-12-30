@@ -15,8 +15,8 @@ import {
 } from "./oauth.ts";
 import { appendReplyGuidance, bounded, boundFullReport, boundSummary, canRecoverFailure, fingerprint, idleProgress, isAutomatedContinuationInitiator, isObservingTaskStatus, isPrivateLink, openStatus, pollInterval, redactSecrets, parsePrReference, projectTargets, repoAllowlist, resolvePullRequestState, threadLinkBase, threadUrl, type Progress, type Thread } from "./policy.ts";
 import {
-  CODING_AGENT_CONTRACT_VERSION as version, extendedThreadLimit, httpsUrl, LEGACY_SUMMARY_LIMIT, legacyThreadLimit,
-  settings, type Settings, startFailureCode, SUMMARY_LIMIT,
+  CODING_AGENT_CONTRACT_VERSION as version, extendedThreadLimit, hostLimit, httpsUrl, LEGACY_SUMMARY_LIMIT, legacyThreadLimit,
+  settings, type Settings, startFailureCode, SUMMARY_LIMIT, targetLimit,
   type ClaimedCommand, type CodingRunnerReadRequest, type Command, type DirectoryRequest, type OpenThread, type Report, type RunOptions, type Workspace,
 } from "./protocol.ts";
 import { hostContract, type RunnerStatus, type StartConnect } from "./rpc.ts";
@@ -87,6 +87,8 @@ type Config = Partial<typeof configDefaults>;
 const credentialsFile = "credentials";
 const pendingBrowserFile = "pendingBrowser";
 type Target = ReturnType<typeof projectTargets>[number];
+type TargetInventory = { projects: Target[]; uncertainTargetIds: string[] };
+type SyncCapabilities = Awaited<ReturnType<McpClient["syncCapabilities"]>>;
 type GitSupport = boolean | "unknown";
 const defaultSource = (target: Target) => target.sources.find(item => item.isDefault) ?? target.sources[0];
 function hostSource(project: Target, hostId: string) {
@@ -104,13 +106,14 @@ type TurnInput = Parameters<BbPluginApi["sdk"]["threads"]["send"]>[0]["input"];
 type ConnectionState = {
   acceptsRunOptions?: boolean;
   liveReads?: boolean;
-  inventory?: { key: string; sentAt: number; threads: OpenThread[]; activeBackgroundIds: Set<string>; runOptions?: RunOptions };
+  inventory?: { key: string; sentAt: number; threads: OpenThread[]; activeBackgroundIds: Set<string>; capabilities: SyncCapabilities };
   credentials: Connection; client: McpClient; scope?: string; reportedName?: string; workspaces?: Workspace[];
+  advertisedIds?: string[];
   disabledTargetIds?: string[];
   extendedSync?: boolean;
   directoryRequest?: DirectoryRequest;
 };
-type SyncStatus = Pick<ConnectionState, "workspaces" | "disabledTargetIds" | "extendedSync" | "directoryRequest"> & {
+type SyncStatus = Pick<ConnectionState, "workspaces" | "advertisedIds" | "disabledTargetIds" | "extendedSync" | "directoryRequest"> & {
   scope: string; reportedName: string; lastSync?: string; targetCount: number;
 };
 type PendingMode = "loopback" | "headless";
@@ -308,7 +311,7 @@ export class Runner {
       if (this.connection) this.connection.credentials = updated;
     });
     const saved = await this.bb.storage.kv.get<SyncStatus>(this.statusKey(credentials));
-    this.connection = { ...saved, credentials, client };
+    this.connection = { ...saved, credentials, client, advertisedIds: saved?.advertisedIds ?? saved?.workspaces?.map(row => row.id) };
     this.lastSync = saved?.lastSync;
     this.targetCount = saved?.targetCount ?? 0;
   }
@@ -621,10 +624,11 @@ export class Runner {
     return message ? bounded(this.redact(message), 4000) : fallback;
   }
 
-  private async targets(allowedRepos: string, signal: AbortSignal) {
-    const projects = await this.bb.sdk.projects.list({ includePersonal: true, signal });
+  private async targets(allowedRepos: string, signal: AbortSignal): Promise<TargetInventory> {
+    const projects = [...await this.bb.sdk.projects.list({ includePersonal: true, signal })];
     const allow = repoAllowlist(allowedRepos);
     const verified = new Set<string>();
+    const uncertain = new Set<string>();
     // A remote-only grant covers the project's threads across hosts, so every
     // source must be a Git checkout. An aggregate workspace needs its own ID.
     for (const project of projects) {
@@ -637,11 +641,20 @@ export class Runner {
           : this.hostGitSupport(source, signal);
       }));
       if (checkouts.every(git => git === true)) verified.add(project.id);
-      if (verified.size === 100) break;
+      else if (!checkouts.includes(false) && checkouts.includes("unknown")) uncertain.add(project.id);
     }
+    // Keep an existing grant inside the wire window when SDK order changes.
+    const previous = new Set(this.connection?.advertisedIds);
+    const byPrevious = (a: Target, b: Target) => Number(previous.has(b.id)) - Number(previous.has(a.id));
+    if (projects.length > targetLimit) projects.sort(byPrevious);
     const standard = projectTargets(projects, allow, verified);
     // Personal is its own target. A grant for a repository cannot authorize it.
-    return [...standard, ...projects.filter(p => p.kind === "personal" && (!allow.length || allow.includes(p.id)))].slice(0, 100);
+    const personal = projects.filter(p => p.kind === "personal" && (!allow.length || allow.includes(p.id)));
+    const eligible = [...standard, ...personal];
+    const uncertainTargetIds = [...uncertain].sort();
+    const capacity = targetLimit - uncertainTargetIds.filter(id => previous.has(id)).length;
+    if (eligible.length > capacity) eligible.sort(byPrevious);
+    return { projects: eligible.slice(0, capacity), uncertainTargetIds };
   }
 
   private async hostGitSupport(source: Target["sources"][number], signal: AbortSignal): Promise<GitSupport> {
@@ -678,8 +691,8 @@ export class Runner {
   private async advertisedWorkspaces(active: ConnectionState, projects: Target[], config: Defaults, signal: AbortSignal) {
     const rows = this.workspaces(projects);
     if (!active.client.supportsWorkspace) return rows;
-    const { hosts } = await this.getCatalog(config, signal);
-    const enrolled = hosts && new Map(hosts.map(host => [host.id, host.online]));
+    const { allHosts } = await this.getCatalog(config, signal);
+    const enrolled = allHosts && new Map(allHosts.map(host => [host.id, host.online]));
     const next = new Map<string, { git: boolean; expires: number }>();
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(4_000)]);
     const probes: (() => Promise<void>)[] = [];
@@ -692,13 +705,15 @@ export class Runner {
       if (!enrolled || project.kind === "personal") continue;
       const inventory = fingerprint(project.id, project.updatedAt, project.sources);
       const ids = new Set(project.sources.map(source => source.hostId).filter(id => enrolled.has(id)));
-      workspace.sources = [];
-      for (const hostId of ids) {
-        const row = { hostId, git: "unknown" as GitSupport };
-        const bytes = Buffer.byteLength(JSON.stringify(row)) + 1;
-        if (bytes > budget) break;
-        budget -= bytes;
-        workspace.sources.push(row);
+      // Missing sources means unknown. A partial (or spuriously empty) array would assert removal.
+      if (ids.size > hostLimit) continue;
+      const sources = [...ids].map(hostId => ({ hostId, git: "unknown" as GitSupport }));
+      const bytes = Buffer.byteLength(JSON.stringify(sources));
+      if (sources.length && bytes > budget) continue;
+      budget -= bytes;
+      workspace.sources = sources;
+      for (const row of sources) {
+        const { hostId } = row;
         if (!enrolled.get(hostId)) continue;
         const key = fingerprint(inventory, hostId);
         const cached = this.gitCache.get(key);
@@ -786,7 +801,7 @@ export class Runner {
 
   private async spawn(command: Extract<Command, { kind: "start" }>, target: Target, scope: string, claimId: number, replacing: boolean, signal: AbortSignal) {
     const config = await this.readConfig("require");
-    const { resolvedDefault, models, hosts } = await this.getCatalog(config, signal);
+    const { resolvedDefault, models, allHosts } = await this.getCatalog(config, signal);
     const { providerId: provider, model, reasoningLevel, serviceTier } = resolvedDefault;
     const options = command.options ?? {};
     const explicitModel = options.model && models.find(m => m.id === options.model && m.providerId === provider);
@@ -816,12 +831,17 @@ export class Runner {
     }
     const source = hostId ? hostSource(target, hostId)
       : defaultSource(target);
-    if (hostId && !hosts) {
+    if ((!personal || hostId) && !allHosts) {
       throw new RunnerError("BB could not confirm enrolled hosts right now. BB will retry the start.");
     }
     if (!personal && !source) throw new RunnerError("The project has no checkout on that host.", true, "invalid_host");
-    if (hostId && hosts && !hosts.some(h => h.id === hostId)) {
-      throw new RunnerError("Choose a host enrolled in BB.", true, "invalid_host");
+    const effectiveHostId = personal ? hostId : source!.hostId;
+    if (effectiveHostId) {
+      const host = allHosts?.find(h => h.id === effectiveHostId);
+      if (!host) {
+        throw new RunnerError(personal ? "Choose a host enrolled in BB." : "That host is no longer available.", true, "invalid_host");
+      }
+      if (!host.online) throw new RunnerError("The selected host is offline right now. BB will retry the start.");
     }
     const checkGit = !personal && workspaceMode !== "checkout" && (!forkFrom || Boolean(workspaceMode || hostId || baseBranch));
     const git = checkGit ? await this.gitSupport(target, source!.hostId, signal) : undefined;
@@ -1429,11 +1449,11 @@ export class Runner {
     if (!tracked || tracked.commandSeq === null || (!isObservingTaskStatus(tracked.status) && !(tracked.status === "done" && progress.status === "done") && !legacyDoneUpgrade)) return false;
     const signal = AbortSignal.any([this.stop.signal, this.connectionStop.signal]);
     const settings = await this.readConfig("require");
-    const projects = await this.targets(settings.allowedRepos, signal);
+    const inventory = await this.targets(settings.allowedRepos, signal);
     const scope = active.scope;
-    await this.readSharingPolicy(active, projects, settings, signal);
+    await this.readSharingPolicy(active, inventory, settings, signal);
     if (active.scope !== scope) return false;
-    const targets = this.enabledTargets(projects, active.disabledTargetIds);
+    const targets = this.enabledTargets(inventory.projects, active.disabledTargetIds);
     const projectId = tracked.projectId ?? thread.projectId;
     if (projectId !== thread.projectId) return false;
     this.journal.setProject(active.scope, thread.id, projectId);
@@ -4111,16 +4131,20 @@ export class Runner {
     });
   }
 
-  private async getCatalog(config: Defaults, signal: AbortSignal) {
-    return this.catalog ??= await discover(this.bb.sdk, config, signal);
+  private async getCatalog(config: Defaults, signal: AbortSignal, projects?: Target[]) {
+    return this.catalog ??= await discover(this.bb.sdk, config, signal,
+      projects && new Set(projects.flatMap(project => project.sources.map(source => source.hostId))));
   }
 
-  private async runOptions(fields: Set<keyof RunOptions>, config: Defaults, signal: AbortSignal) {
+  private async runOptions(fields: Set<keyof RunOptions>, config: Defaults, signal: AbortSignal, projects: Target[]) {
     if (!fields.size) return;
     const catalog = fields.has("models") || fields.has("hosts") || fields.has("resolvedDefault")
-      ? await this.getCatalog(config, signal) : undefined;
+      ? await this.getCatalog(config, signal, projects) : undefined;
+    const sendHosts = fields.has("hosts") && (!catalog?.hostsTruncated || fields.has("hostsTruncated"));
     const options: RunOptions = {
-      ...catalog, priorityChain: config.priorityChain, models: catalog?.models.length ? catalog.models : undefined,
+      hosts: sendHosts ? catalog?.hosts : undefined,
+      hostsTruncated: sendHosts && catalog?.hostsTruncated ? true : undefined,
+      resolvedDefault: catalog?.resolvedDefault, priorityChain: config.priorityChain, models: catalog?.models.length ? catalog.models : undefined,
       supportsModel: true, supportsProviderId: true, supportsReasoningLevel: true, supportsBaseBranch: true,
       supportsPlan: true, supportsFork: true, supportsServiceTier: true, supportsWorkspaceMode: true,
     };
@@ -4129,25 +4153,36 @@ export class Runner {
   }
 
   private async readSharingPolicy(
-    active: ConnectionState, projects: Target[], config: typeof configDefaults,
+    active: ConnectionState, { projects, uncertainTargetIds }: TargetInventory, config: typeof configDefaults,
     signal: AbortSignal, cached?: ConnectionState["inventory"],
   ) {
-    const capabilities = cached ? undefined : await active.client.syncCapabilities(signal);
-    const fields = capabilities?.runOptions ?? new Set(Object.keys(cached?.runOptions ?? {}) as (keyof RunOptions)[]);
-    const runOptions = await this.runOptions(fields, config, signal);
+    const capabilities = cached?.capabilities ?? await active.client.syncCapabilities(signal);
+    const previous = new Set(active.advertisedIds);
+    const held = uncertainTargetIds.filter(id => previous.has(id));
+    if ((!capabilities.uncertainTargetIds && held.length) || uncertainTargetIds.length > targetLimit) {
+      throw new RunnerError("BB could not verify all shared projects. BB will retry the sync.");
+    }
+    const runOptions = await this.runOptions(capabilities.runOptions, config, signal, projects);
     const workspaces = await this.advertisedWorkspaces(active, projects, config, signal);
-    if (runOptions) fitCatalog(runOptions, 244 * 1024 - Buffer.byteLength(JSON.stringify(workspaces)));
-    if (!capabilities) return { runOptions, workspaces };
+    const targets = { workspaces,
+      uncertainTargetIds: capabilities.uncertainTargetIds && uncertainTargetIds.length ? uncertainTargetIds : undefined };
+    if (runOptions) fitCatalog(runOptions, 244 * 1024 - Buffer.byteLength(JSON.stringify(targets)));
+    const payload = { ...targets, runOptions };
+    // A policy-only write can change the server inventory even if the next claim fails.
+    const advertisedIds = [...projects.map(project => project.id), ...held];
+    const inventory = { payload, capabilities, advertisedIds };
+    if (cached) return inventory;
     active.liveReads = capabilities.liveReads;
     if (!capabilities.sharingPolicy) {
       active.acceptsRunOptions = false;
       active.extendedSync = false;
       active.directoryRequest = undefined;
-      return { runOptions, workspaces };
+      return inventory;
     }
     const policy = await active.client.sync({
-      contractVersion: version, runnerName: active.credentials.name, runnerKind: "bb", workspaces, claimLimit: 0, runOptions,
+      contractVersion: version, runnerName: active.credentials.name, runnerKind: "bb", ...payload, claimLimit: 0,
     }, signal);
+    active.advertisedIds = advertisedIds;
     const scope = fingerprint(active.credentials.runnerUrl, policy.connectionId);
     if (active.scope && active.scope !== scope) {
       active.disabledTargetIds = undefined;
@@ -4161,10 +4196,11 @@ export class Runner {
     active.liveReads &&= policy.acceptedAbilities;
     if (policy.readRequests?.length) {
       // A policy-only sync can still lease reads. Apply its fresh disabled list before any SDK access.
-      const targets = new Map(workspaces.filter(w => !active.disabledTargetIds?.includes(w.id)).map(w => [w.id, w]));
-      await this.readBatch(active, policy.readRequests, targets, sharedThreadLink(active, config.baseUrl || this.bb.server.experimental_appUrl), signal);
+      const enabled = new Map(workspaces.filter(w => !active.disabledTargetIds?.includes(w.id)).map(w => [w.id, w]));
+      await this.readBatch(active, policy.readRequests, enabled, sharedThreadLink(active, config.baseUrl || this.bb.server.experimental_appUrl), signal);
     }
-    return { runOptions: policy.acceptedRunOptions ? runOptions : undefined, workspaces };
+    if (!policy.acceptedRunOptions) payload.runOptions = undefined;
+    return inventory;
   }
 
   private async readBatch(
@@ -4211,16 +4247,16 @@ export class Runner {
       const config = await this.readConfig("require");
       const { allowedRepos, baseUrl } = config;
       const base = sharedThreadLink(active, baseUrl || this.bb.server.experimental_appUrl);
-      const projects = await this.targets(allowedRepos, signal);
+      const targetInventory = await this.targets(allowedRepos, signal);
+      const { projects } = targetInventory;
       const workspaces = this.workspaces(projects);
-      const inventoryKeyFor = () => fingerprint(active.scope, projects, config, base, active.disabledTargetIds);
+      const inventoryKeyFor = () => fingerprint(active.scope, targetInventory, config, base, active.disabledTargetIds);
       const cached = active.liveReads && active.inventory && active.inventory.key === inventoryKeyFor() &&
         !active.directoryRequest && Date.now() - active.inventory.sentAt < 60_000 ? active.inventory : undefined;
       this.catalog = undefined;
-      const inventory = await this.readSharingPolicy(active, projects, config, signal, cached);
-      const { runOptions } = inventory;
+      const { payload, capabilities, advertisedIds } = await this.readSharingPolicy(active, targetInventory, config, signal, cached);
       const input = {
-        contractVersion: version, runnerName: active.credentials.name, runnerKind: "bb", ...inventory, claimLimit,
+        contractVersion: version, runnerName: active.credentials.name, runnerKind: "bb", ...payload, claimLimit,
       } as const;
       const uploadTargets = this.enabledTargets(projects, active.disabledTargetIds);
       const request = active.directoryRequest;
@@ -4289,11 +4325,12 @@ export class Runner {
       active.reportedName = result.runnerName;
       active.scope = scope;
       active.workspaces = workspaces;
+      active.advertisedIds = advertisedIds;
       const targets = this.enabledTargets(projects, active.disabledTargetIds);
       active.liveReads &&= result.acceptedAbilities;
       if (!cached) {
         active.inventory = active.liveReads && uploadKey === inventoryKeyFor()
-          ? { key: uploadKey, sentAt: Date.now(), threads: openThreads, activeBackgroundIds, runOptions } : undefined;
+          ? { key: uploadKey, sentAt: Date.now(), threads: openThreads, activeBackgroundIds, capabilities } : undefined;
       }
       if (!cached && (!sentLegacy || sentDirectoryPage)) {
         const offered = [...(sentLegacy ? [] : openThreads), ...sentDirectoryPage?.threads ?? []];
@@ -4306,7 +4343,7 @@ export class Runner {
       }
       this.targetCount = workspaces.length;
       await this.bb.storage.kv.set(this.statusKey(active.credentials), {
-        scope, reportedName: result.runnerName, lastSync: this.lastSync, targetCount: this.targetCount, workspaces,
+        scope, reportedName: result.runnerName, lastSync: this.lastSync, targetCount: this.targetCount, workspaces, advertisedIds,
         disabledTargetIds: active.disabledTargetIds, extendedSync: active.extendedSync, directoryRequest: active.directoryRequest,
       } satisfies SyncStatus);
       const hasWork = Boolean(result.commands.length || result.invalidCommands.length || result.readRequests?.length);
@@ -4343,13 +4380,13 @@ export class Runner {
         try {
           // The claiming response contains the current policy. Refresh it after
           // any preceding command, which may have spent time executing in BB.
-          const currentProjects = await this.targets((await this.readConfig("require")).allowedRepos, dispatchSignal);
+          const currentInventory = await this.targets((await this.readConfig("require")).allowedRepos, dispatchSignal);
           if (dispatched && active.extendedSync) {
-            await this.readSharingPolicy(active, currentProjects, config, dispatchSignal);
+            await this.readSharingPolicy(active, currentInventory, config, dispatchSignal);
           }
           connectionSignal.throwIfAborted();
           if (active.scope !== scope) throw new RunnerError("The Context connection changed during dispatch.");
-          const enabled = this.enabledTargets(currentProjects.filter(p => targets.has(p.id)), active.disabledTargetIds);
+          const enabled = this.enabledTargets(currentInventory.projects.filter(p => targets.has(p.id)), active.disabledTargetIds);
           dispatched = true;
           const dispatchedThreadId = await this.dispatch(command, { ...active, scope }, enabled, advertised, base, dispatchSignal);
           if (command.kind === "update_settings") {

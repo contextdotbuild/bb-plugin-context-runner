@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { FULL_REPORT_LIMIT, httpsUrl, SAFE_THREAD_PARAM_RE, SUMMARY_LIMIT, type OpenThread, type Report } from "./protocol.ts";
+import { FULL_REPORT_LIMIT, httpsUrl, SAFE_THREAD_PARAM_RE, SUMMARY_LIMIT, targetLimit, type OpenThread, type Report } from "./protocol.ts";
 
 const SUMMARY_TRUNCATION_MARKER = "\n\n[… earlier detail omitted …]\n\n";
 const PR_URL_RE = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*(?=$|[\s)\]>,.!?#`"'])/gu;
@@ -328,7 +328,7 @@ export function projectTargets(projects: Project[], allow: readonly string[], ve
     if (project.kind !== "standard" || !project.sources.length) return false;
     return !allow.length || allow.includes(project.id) ||
       Boolean(project.gitRemoteUrl && allow.includes(project.gitRemoteUrl) && verifiedRemoteProjects.has(project.id));
-  }).slice(0, 100);
+  }).slice(0, targetLimit);
 }
 
 function isWebhookUrl(link: string): boolean {

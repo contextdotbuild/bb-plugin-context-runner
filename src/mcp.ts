@@ -36,6 +36,7 @@ const toolsList = z.object({ tools: z.array(z.object({
     openThreads: z.object({ items: z.object({ properties: z.record(z.string(), z.unknown()) }) }).optional(),
     threadDirectoryPage: z.unknown().optional(),
     workspaces: z.unknown().optional(),
+    uncertainTargetIds: z.unknown().optional(),
     startFailureCode: z.unknown().optional(),
     runOptions: runOptionsSchema.optional(),
   }).optional() }).optional(),
@@ -270,17 +271,20 @@ export class McpClient {
         const schema = resolveLocalRunOptionsSchema(tool.inputSchema, input?.runOptions);
         const supportsField = (field: string) => schema === true || (schema != null && schema !== false &&
           (schema.properties?.[field] !== undefined ? schema.properties[field] !== false : schema.additionalProperties !== false));
+        const runOptions = new Set<keyof RunOptions>(runOptionFields.filter(supportsField));
+        // A permissive schema alone does not promise to understand a partial list.
+        if (typeof schema === "object" && advertised(schema.properties?.hostsTruncated)) runOptions.add("hostsTruncated");
         return {
-          liveReads,
+          liveReads, runOptions,
+          uncertainTargetIds: advertised(input?.uncertainTargetIds),
           sharingPolicy: Boolean(input?.threadDirectoryPage || input?.openThreads?.items.properties.targetId),
-          runOptions: new Set<keyof RunOptions>(runOptionFields.filter(supportsField)),
         };
       }
       cursor = catalog.data.nextCursor;
       if (cursor && seen.has(cursor)) throw new RunnerError("Context repeated a runner tool directory page.");
       if (cursor) seen.add(cursor);
     } while (cursor);
-    return { liveReads: false, sharingPolicy: false, runOptions: new Set<keyof RunOptions>() };
+    return { liveReads: false, sharingPolicy: false, uncertainTargetIds: false, runOptions: new Set<keyof RunOptions>() };
   }
 
   async sync(input: z.input<typeof syncInput>, signal: AbortSignal) {
