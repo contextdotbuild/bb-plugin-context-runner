@@ -23,18 +23,18 @@ type Claim = {
 };
 type Tracking = {
   threadId: string; taskId: string; projectId: string | null; status: Report["status"]; turn: number;
-  prUrl: string | null; prState: Report["prState"] | null; prRevision: number;
+  prUrl: string | null; prState: Report["prState"] | null; prStateVerified: 0 | 1; prRevision: number;
   commandId: string | null; answerId: string | null;
   turnId: string | null; turnStartedAt: number | null; awaitingTurnStart: 0 | 1;
   legacyCommand: 0 | 1;
   followUpClaimId: number | null; followUpBaseline: number | null; followUpTextHash: string | null;
-  commandSeq: number | null; reconcileSeq: number; reconcileUpdatedAt: number; idleSeq: number; prSeq: number; waitingBackground: 0 | 1; legacyDoneSent: 0 | 1; wireRevision: number;
+  commandSeq: number | null; reconcileSeq: number; reconcileUpdatedAt: number; idleSeq: number; prSeq: number; waitingBackground: 0 | 1; legacyDoneSent: 0 | 1; legacyDoneBlocked: 0 | 1; wireRevision: number;
   failedAt: number | null; failedSeq: number | null; failedTurnId: string | null; failedRequestId: string | null;
   recovering: 0 | 1; recoveredFollowUp: 0 | 1; prUnsent: 0 | 1;
 };
 
 export type ObservationCursor = {
-  idleSeq?: number; prSeq?: number; waitingBackground?: boolean; keepLaterTurnsInBb?: boolean;
+  idleSeq?: number; prSeq?: number; legacyDoneBlocked?: boolean; waitingBackground?: boolean; keepLaterTurnsInBb?: boolean;
   retry?: { baseline: number; privateBefore: boolean };
 };
 
@@ -179,7 +179,7 @@ export class Journal {
       if (!columns.has("answerId")) this.db.prepare("ALTER TABLE tracking ADD COLUMN answerId TEXT").run();
       if (!columns.has("turnId")) this.db.prepare("ALTER TABLE tracking ADD COLUMN turnId TEXT").run();
       if (!columns.has("turnStartedAt")) this.db.prepare("ALTER TABLE tracking ADD COLUMN turnStartedAt INTEGER").run();
-      for (const name of ["reconcileSeq", "reconcileUpdatedAt", "idleSeq", "prSeq", "waitingBackground", "legacyDoneSent", "wireRevision", "awaitingTurnStart", "recovering", "recoveredFollowUp", "prUnsent"]) {
+      for (const name of ["reconcileSeq", "reconcileUpdatedAt", "idleSeq", "prSeq", "waitingBackground", "legacyDoneSent", "legacyDoneBlocked", "wireRevision", "awaitingTurnStart", "recovering", "recoveredFollowUp", "prUnsent"]) {
         if (!columns.has(name)) {
           this.db.prepare(`ALTER TABLE tracking ADD COLUMN ${name} INTEGER NOT NULL DEFAULT 0`).run();
         }
@@ -217,6 +217,23 @@ export class Journal {
       if (!reportColumns.has("legacyStatus")) this.db.prepare("ALTER TABLE reports ADD COLUMN legacyStatus TEXT").run();
       if (!reportColumns.has("trackingTurn")) this.db.prepare("ALTER TABLE reports ADD COLUMN trackingTurn INTEGER").run();
       if (!reportColumns.has("trackingIdleSeq")) this.db.prepare("ALTER TABLE reports ADD COLUMN trackingIdleSeq INTEGER").run();
+      // Earlier versions could infer any PR state from reply text. Keep the
+      // tracked URL for provider verification, but never replay an old verdict.
+      // Upgrade atomically before even a live event can flush the queue.
+      if (!columns.has("prStateVerified")) this.db.transaction(() => {
+        this.db.prepare("ALTER TABLE tracking ADD COLUMN prStateVerified INTEGER NOT NULL DEFAULT 0").run();
+        this.db.prepare(`UPDATE reports SET
+          payload = json_remove(json_set(payload, '$.status',
+            CASE WHEN json_extract(payload, '$.status') IN ('pr_opened', 'done') THEN 'idle'
+                 ELSE json_extract(payload, '$.status') END), '$.prState', '$.prUrl'),
+          legacyStatus = 'running'
+          WHERE payload IS NOT NULL AND (json_extract(payload, '$.prState') IS NOT NULL
+            OR json_extract(payload, '$.prUrl') IS NOT NULL
+            OR (key NOT LIKE 'ack:%' AND json_extract(payload, '$.status') IN ('done', 'pr_opened')
+              AND EXISTS (SELECT 1 FROM tracking t WHERE t.scope = reports.scope AND t.prUrl IS NOT NULL
+                AND t.threadId = json_extract(payload, '$.externalThreadId')
+                AND t.taskId = json_extract(payload, '$.taskId'))))`).run();
+      })();
     }
   }
 
@@ -370,7 +387,7 @@ export class Journal {
         ON CONFLICT (scope, threadId, taskId) DO UPDATE SET status = excluded.status, projectId = excluded.projectId,
           followUpClaimId = excluded.followUpClaimId, commandId = excluded.commandId, answerId = excluded.answerId, turn = excluded.turn,
           turnId = excluded.turnId, turnStartedAt = excluded.turnStartedAt, awaitingTurnStart = excluded.awaitingTurnStart,
-          legacyCommand = excluded.legacyCommand, reconcileSeq = excluded.reconcileSeq, reconcileUpdatedAt = 0, idleSeq = 0, prSeq = 0, waitingBackground = 0, legacyDoneSent = 0,
+          legacyCommand = excluded.legacyCommand, reconcileSeq = excluded.reconcileSeq, reconcileUpdatedAt = 0, idleSeq = 0, prSeq = 0, waitingBackground = 0, legacyDoneSent = 0, legacyDoneBlocked = 0,
           failedAt = NULL, failedSeq = NULL, failedTurnId = NULL, failedRequestId = NULL,
           recovering = excluded.recovering, commandSeq = excluded.commandSeq,
           recoveredFollowUp = CASE WHEN excluded.followUpClaimId IS NULL THEN max(excluded.recoveredFollowUp, tracking.recoveredFollowUp, tracking.followUpClaimId IS NOT NULL) ELSE 0 END
@@ -530,7 +547,7 @@ export class Journal {
       // deliver a missed result that preceded the private input.
       if (privateSeq !== undefined && privateSeq <= Math.max(row.idleSeq, row.reconcileSeq, row.prSeq, row.failedSeq ?? 0)) {
         this.keepLaterTurnsInBb(scope, threadId, taskId);
-        this.db.prepare(`UPDATE tracking SET prUrl = NULL, prState = NULL, failedAt = NULL, waitingBackground = 0,
+        this.db.prepare(`UPDATE tracking SET prUrl = NULL, prState = NULL, prStateVerified = 0, failedAt = NULL, waitingBackground = 0,
             status = CASE WHEN ? = 'failed' THEN 'failed' WHEN status IN ('running', 'waiting_for_input', 'pr_opened') THEN 'idle' ELSE status END,
             idleSeq = max(idleSeq, ?)
           WHERE scope = ? AND threadId = ? AND taskId = ?`).run(settlement?.status ?? null, privateSeq, scope, threadId, taskId);
@@ -574,7 +591,9 @@ export class Journal {
       LEFT JOIN claims ON claims.id = tracking.followUpClaimId
       WHERE tracking.scope = ? AND (
         tracking.status = 'pr_opened'
-        OR (tracking.status = 'done' AND tracking.prUrl IS NOT NULL AND tracking.prState IS NOT NULL AND tracking.prState NOT IN ('merged', 'closed'))
+        OR (tracking.prUrl IS NOT NULL AND (
+          (tracking.status = 'done' AND tracking.prState IS NOT 'merged')
+          OR (tracking.status IN ('idle', 'done') AND tracking.prStateVerified = 0)))
         OR (tracking.status IN ('queued', 'running', 'waiting_for_input') AND (tracking.waitingBackground = 1 OR tracking.idleSeq > 0 OR tracking.awaitingTurnStart = 1)
           AND tracking.turn = (SELECT max(latest.turn) FROM tracking AS latest WHERE latest.scope = tracking.scope AND latest.threadId = tracking.threadId))
         OR (tracking.status = 'idle' AND tracking.idleSeq = 0 AND tracking.followUpClaimId IS NULL
@@ -815,6 +834,7 @@ export class Journal {
         UPDATE tracking SET status = ?, turnId = coalesce(turnId, ?), turnStartedAt = coalesce(?, turnStartedAt),
           awaitingTurnStart = CASE WHEN status = 'queued' AND ? IN ('running', 'failed') THEN 0 ELSE awaitingTurnStart END, idleSeq = max(idleSeq, ?), prSeq = max(prSeq, ?),
           waitingBackground = coalesce(?, CASE WHEN ? IN ('queued', 'running', 'waiting_for_input') THEN waitingBackground ELSE 0 END),
+          legacyDoneBlocked = coalesce(?, legacyDoneBlocked),
           legacyDoneSent = CASE WHEN ? = 'running' OR (? = 'idle' AND ? > idleSeq) THEN 0 ELSE legacyDoneSent END
         WHERE scope = ? AND threadId = ? AND taskId = ?
       `).run(
@@ -826,6 +846,7 @@ export class Journal {
         cursor?.prSeq ?? 0,
         cursor?.waitingBackground === undefined ? null : Number(cursor.waitingBackground),
         report.status,
+        cursor?.legacyDoneBlocked === undefined ? null : Number(cursor.legacyDoneBlocked),
         report.status,
         report.status,
         cursor?.idleSeq ?? 0,
@@ -853,7 +874,7 @@ export class Journal {
           .run(failure ? Date.now() : null, failure?.seq ?? null, failure?.turnId ?? null, failure?.requestId ?? null, scope, report.externalThreadId, report.taskId);
       }
       if (report.prUrl && report.prState) {
-        this.db.prepare("UPDATE tracking SET prUrl = ?, prState = ?, prRevision = prRevision + 1, prUnsent = 0 WHERE scope = ? AND threadId = ? AND taskId = ?")
+        this.db.prepare("UPDATE tracking SET prUrl = ?, prState = ?, prStateVerified = 1, legacyDoneBlocked = 0, prRevision = prRevision + 1, prUnsent = 0 WHERE scope = ? AND threadId = ? AND taskId = ?")
           .run(report.prUrl, report.prState, scope, report.externalThreadId, report.taskId);
       }
     })();

@@ -4,7 +4,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { activeTurn, answerInteraction, currentTurn, privateQuestionNotice, waitingProgress } from "./interactions.ts";
-import { discover, fitCatalog, type Defaults } from "./catalog.ts";
+import { discover, fitCatalog, listHosts, type Defaults } from "./catalog.ts";
 import { applyControl, planInput, retryAttemptKey, updateThread } from "./controls.ts";
 import { liveRead, redactPrivateLinks } from "./reads.ts";
 import { Journal, type ObservationCursor } from "./journal.ts";
@@ -13,9 +13,9 @@ import {
   beginAuthorization, exchange, isTimeout, loadBrowserAttempt, loadConnection, loopbackCallback, matchesBrowserState, revoke, runnerEndpoint,
   RunnerError, type Authorization, type Connection, type Fetch,
 } from "./oauth.ts";
-import { appendReplyGuidance, bounded, boundFullReport, boundSummary, canRecoverFailure, fingerprint, idleProgress, isAutomatedContinuationInitiator, isObservingTaskStatus, isPrivateLink, openStatus, pollInterval, redactSecrets, parsePrReference, projectTargets, repoAllowlist, resolvePullRequestState, threadLinkBase, threadUrl, type Progress, type Thread } from "./policy.ts";
+import { appendReplyGuidance, bounded, boundFullReport, boundSummary, canRecoverFailure, fingerprint, hasPrUrl, isAutomatedContinuationInitiator, isObservingTaskStatus, isPrivateLink, openStatus, pollInterval, redactSecrets, parsePrReference, projectTargets, repoAllowlist, resolvePullRequestState, threadLinkBase, threadUrl, type Progress, type Thread } from "./policy.ts";
 import {
-  CODING_AGENT_CONTRACT_VERSION as version, extendedThreadLimit, hostLimit, httpsUrl, LEGACY_SUMMARY_LIMIT, legacyThreadLimit,
+  CODING_AGENT_CONTRACT_VERSION as version, extendedThreadLimit, hostLimit, gitHubPullRequestUrl, httpsUrl, LEGACY_SUMMARY_LIMIT, legacyThreadLimit,
   settings, type Settings, startFailureCode, SUMMARY_LIMIT, targetLimit,
   type ClaimedCommand, type CodingRunnerReadRequest, type Command, type DirectoryRequest, type OpenThread, type Report, type RunOptions, type Workspace,
 } from "./protocol.ts";
@@ -87,9 +87,11 @@ type Config = Partial<typeof configDefaults>;
 const credentialsFile = "credentials";
 const pendingBrowserFile = "pendingBrowser";
 type Target = ReturnType<typeof projectTargets>[number];
-type TargetInventory = { projects: Target[]; uncertainTargetIds: string[] };
+type TargetInventory = { projects: Target[]; uncertainTargetIds: string[]; snapshot?: Awaited<ReturnType<typeof listHosts>> };
 type SyncCapabilities = Awaited<ReturnType<McpClient["syncCapabilities"]>>;
 type GitSupport = boolean | "unknown";
+const projectHostIds = (projects: Target[]) => new Set(projects.flatMap(project => project.sources.map(source => source.hostId)));
+const needsLegacySettlement = (row: Tracking) => !row.legacyDoneSent && !row.legacyDoneBlocked && !row.prUrl;
 const defaultSource = (target: Target) => target.sources.find(item => item.isDefault) ?? target.sources[0];
 function hostSource(project: Target, hostId: string) {
   const local = project.sources.filter(source => source.hostId === hostId && source.type === "local_path");
@@ -629,12 +631,26 @@ export class Runner {
     const allow = repoAllowlist(allowedRepos);
     const verified = new Set<string>();
     const uncertain = new Set<string>();
+    let snapshot: TargetInventory["snapshot"];
+    let enrolled: Set<string> | undefined;
     // A remote-only grant covers the project's threads across hosts, so every
     // source must be a Git checkout. An aggregate workspace needs its own ID.
     for (const project of projects) {
-      if (project.kind !== "standard" || !project.sources.length || allow.includes(project.id) ||
+      if (project.kind !== "standard" || allow.includes(project.id) ||
           !project.gitRemoteUrl || !allow.includes(project.gitRemoteUrl)) continue;
-      const checkouts = await Promise.all(project.sources.map(source => {
+      // Rank hosts only after the granted projects are known. A failed listing
+      // proves no removals, while a complete empty listing proves all of them.
+      if (!snapshot) {
+        snapshot = await listHosts(this.bb.sdk, signal);
+        enrolled = snapshot.allHosts && new Set(snapshot.allHosts.map(host => host.id));
+      }
+      const ids = enrolled;
+      const remaining = ids ? project.sources.filter(source => ids.has(source.hostId)) : project.sources;
+      if (!remaining.length) {
+        uncertain.add(project.id);
+        continue;
+      }
+      const checkouts = await Promise.all(remaining.map(source => {
         // A remote grant needs positive verification of every source, even on the same host.
         return source === hostSource(project, source.hostId)
           ? this.gitSupport(project, source.hostId, signal)
@@ -654,7 +670,7 @@ export class Runner {
     const uncertainTargetIds = [...uncertain].sort();
     const capacity = targetLimit - uncertainTargetIds.filter(id => previous.has(id)).length;
     if (eligible.length > capacity) eligible.sort(byPrevious);
-    return { projects: eligible.slice(0, capacity), uncertainTargetIds };
+    return { projects: eligible.slice(0, capacity), uncertainTargetIds, snapshot };
   }
 
   private async hostGitSupport(source: Target["sources"][number], signal: AbortSignal): Promise<GitSupport> {
@@ -1444,9 +1460,15 @@ export class Runner {
         extraObservation ??= `archived:${thread.archivedAt}`;
       }
     }
-    const legacyDoneUpgrade = tracked?.status === "done" && !tracked.prUrl &&
-      (progress.status === "idle" || progress.status === "running" || progress.status === "pr_opened");
-    if (!tracked || tracked.commandSeq === null || (!isObservingTaskStatus(tracked.status) && !(tracked.status === "done" && progress.status === "done") && !legacyDoneUpgrade)) return false;
+    if (!tracked || tracked.commandSeq === null) return false;
+    if (!isObservingTaskStatus(tracked.status)) {
+      if (tracked.status !== "done") return false;
+      const reopened = progress.status === "pr_opened" && progress.prUrl &&
+        (progress.prState === "open" || progress.prState === "draft");
+      const legacyDoneUpgrade = (!tracked.prUrl || !tracked.prStateVerified) &&
+        (progress.status === "idle" || progress.status === "running" || progress.status === "pr_opened");
+      if (progress.status !== "done" && !legacyDoneUpgrade && !reopened) return false;
+    }
     const signal = AbortSignal.any([this.stop.signal, this.connectionStop.signal]);
     const settings = await this.readConfig("require");
     const inventory = await this.targets(settings.allowedRepos, signal);
@@ -1494,7 +1516,7 @@ export class Runner {
       });
       const row = linkedPullRequests.parse(rows)[environmentId];
       const pr = row?.outcome === "available" ? row.pullRequest : undefined;
-      if (pr && idleProgress(pr.url).prUrl === pr.url) {
+      if (pr && gitHubPullRequestUrl.safeParse(pr.url).success) {
         const key = `${environmentId}:${pr.url}`;
         if (this.pullRequestLookups.has(key)) {
           this.pullRequestLookups.set(key, { checkedAt: Date.now(), result: { kind: "available", state: pr.state } });
@@ -1919,18 +1941,15 @@ export class Runner {
     // settlement. If a host read fails, retry both together.
     keepLaterTurnsInBb = tracked.failedSeq !== null,
   ) {
-    if (tracked.prUrl) {
-      const linked = await this.linkedPullRequest(thread.environmentId);
-      const prState = resolvePullRequestState({
-        prUrl: tracked.prUrl, linked, trackedUrl: tracked.prUrl, trackedState: tracked.prState,
-      });
+    const pr = tracked.prUrl && resolvePullRequestState(tracked, await this.linkedPullRequest(thread.environmentId), "", false);
+    if (pr) {
+      const { state: prState, changed } = pr;
       const terminalPr = prState === "merged" || prState === "closed";
       const status: Report["status"] = terminalPr ? "done" : "pr_opened";
-      const changed = tracked.prState !== prState || Boolean(tracked.prUnsent);
       const revision = changed ? `pr:${tracked.prRevision + 1}` : undefined;
       return this.observe(
         thread,
-        { status, prUrl: changed ? tracked.prUrl : undefined, prState },
+        { status, prUrl: changed ? pr.url : undefined, prState },
         `${status}:${seq ?? tracked.turn}:${tag}`,
         revision,
         tracked.taskId,
@@ -1939,7 +1958,7 @@ export class Runner {
     }
     const status = "idle";
     const legacyStatus: Report["status"] | undefined =
-      completed || tracked.idleSeq > 0 ? "done" : undefined;
+      tracked.legacyDoneBlocked || tracked.prUrl ? "running" : completed || tracked.idleSeq > 0 ? "done" : undefined;
     return this.observe(
       thread,
       { status },
@@ -2200,8 +2219,8 @@ export class Runner {
           const key = keyFor(observation + suffix);
           replies.add(key);
           const report = pending.find(entry => entry.key === key)?.report;
-          const pr = report && parsePrReference(report.fullReport ?? report.summary ?? "");
-          if (pr) sharedPrs.add(pr.prUrl);
+          const pr = report && parsePrReference(report.fullReport ?? report.summary ?? "", [row.prUrl]);
+          if (pr) sharedPrs.add(pr);
         }
       }
     }
@@ -2245,8 +2264,8 @@ export class Runner {
         // without text, which the metadata-only check below preserves.
         if (end.seq >= firstPrivate && !bound && !(earlier && await this.automatedContinuation(threadId, end, signal))) continue;
         const text = await this.turnAssistantText(threadId, end, signal, bound ? commandSeq : undefined);
-        const pr = parsePrReference(text ?? "");
-        if (pr) sharedPrs.add(pr.prUrl);
+        const pr = parsePrReference(text ?? "", [row.prUrl]);
+        if (pr) sharedPrs.add(pr);
         for (const status of ["idle", "done", "running"]) {
           const key = keyFor(`${status}:${end.seq}:${fingerprint(text)}`);
           if (end.seq >= firstPrivate && !bound && earlier) earlierKeys.set(key, earlier);
@@ -2844,33 +2863,17 @@ export class Runner {
     if (this.journal.hasReport(scope, fingerprint(thread.id, tracked.taskId, observation)) ||
       this.journal.hasReport(scope, fingerprint(thread.id, tracked.taskId, legacyObservation))) return true;
     const candidate = await this.linkedPullRequest(thread.environmentId);
-    const knownPrUrls = [tracked.prUrl, candidate?.url];
-    const progress = idleProgress(redacted, "done", knownPrUrls);
-    const parsedPr = parsePrReference(redacted, knownPrUrls);
-    const linked = !tracked.recoveredFollowUp || candidate?.url === (parsedPr?.prUrl ?? tracked.prUrl) ? candidate : undefined;
-    const stalePrTurn = Boolean(seq !== undefined && tracked.prSeq > 0 && seq < tracked.prSeq);
-    if (stalePrTurn && parsedPr?.explicit && (parsedPr.prUrl !== tracked.prUrl || parsedPr.prState !== tracked.prState)) return true;
-    const prUrl = stalePrTurn && tracked.prUrl ? tracked.prUrl : progress.prUrl ?? linked?.url ?? tracked.prUrl;
-    const prState = prUrl
-      ? (stalePrTurn && linked?.url !== prUrl && tracked.prState
-        ? tracked.prState
-        : resolvePullRequestState({
-          prUrl, linked, inferredState: progress.prState, inferredExplicit: parsedPr?.explicit,
-          trackedUrl: tracked.prUrl, trackedState: tracked.prState,
-        }))
-      : undefined;
-    const changed = Boolean(prUrl && (tracked.prUrl !== prUrl || tracked.prState !== prState || tracked.prUnsent));
-    const summary = progress.summary ?? (changed ? undefined : boundSummary(redacted, SUMMARY_LIMIT));
-    if (!summary && !changed) return true;
+    const pr = resolvePullRequestState(tracked, candidate, redacted, tracked.followUpClaimId === null && !tracked.recoveredFollowUp, seq);
+    const changed = pr?.changed;
+    const summary = changed && redacted === pr.url ? undefined : boundSummary(redacted, SUMMARY_LIMIT);
     const fullReport = summary ? boundFullReport(redacted) : undefined;
     const report: Progress = {
-      status: "done",
+      status: pr ? pr.state === "merged" || pr.state === "closed" ? "done" : "pr_opened" : "idle",
       ...(summary ? { summary, ...(fullReport ? { fullReport } : {}) } : {}),
-      ...(changed && prUrl ? { prUrl, prState } : {}),
+      ...(changed ? { prUrl: pr.url, prState: pr.state } : {}),
     };
     const revision = changed ? `pr:${tracked.prRevision + 1}` : undefined;
-    const advancesPrSeq = !stalePrTurn && Boolean(changed || (prUrl && (parsedPr?.explicit || linked?.url === prUrl)));
-    return this.observe(thread, report, observation, revision, tracked.taskId, advancesPrSeq ? { prSeq: seq } : undefined);
+    return this.observe(thread, report, observation, revision, tracked.taskId, pr?.advancesPrSeq ? { prSeq: seq } : undefined);
   }
 
   private async reportIdle(
@@ -2894,27 +2897,14 @@ export class Runner {
     const ownsEnvironment = tracked.followUpClaimId === null && !tracked.recoveredFollowUp;
     const shouldCheckLinked = ownsEnvironment || Boolean(tracked.prUrl || trimmed.includes("https://github.com/"));
     const candidate = shouldCheckLinked ? await this.linkedPullRequest(thread.environmentId) : undefined;
-    const knownPrUrls = [tracked.prUrl, candidate?.url];
-    const parsedPr = redacted === null ? undefined : parsePrReference(trimmed, knownPrUrls);
+    const pr = resolvePullRequestState(tracked, candidate, trimmed, ownsEnvironment, eventSeq);
     const summary = trimmed ? boundSummary(trimmed) : undefined;
     const fullReport = summary ? boundFullReport(trimmed) : undefined;
     const reply = summary ? { summary, ...(fullReport ? { fullReport } : {}) } : {};
-    const knownPr = parsedPr?.prUrl ?? tracked.prUrl;
-    const linked = ownsEnvironment || candidate?.url === knownPr ? candidate : undefined;
-    const stalePrTurn = Boolean(eventSeq !== undefined && tracked.prSeq > 0 && eventSeq < tracked.prSeq);
-    if (stalePrTurn && parsedPr?.explicit && (parsedPr.prUrl !== tracked.prUrl || parsedPr.prState !== tracked.prState)) return true;
-    const prUrl = stalePrTurn && tracked.prUrl ? tracked.prUrl : parsedPr?.prUrl ?? linked?.url ?? tracked.prUrl;
-    if (prUrl) {
-      const prState = stalePrTurn && linked?.url !== prUrl && tracked.prState
-        ? tracked.prState
-        : resolvePullRequestState({
-          prUrl, linked, inferredState: parsedPr?.prState, inferredExplicit: parsedPr?.explicit,
-          trackedUrl: tracked.prUrl, trackedState: tracked.prState,
-        });
-      const changed = tracked.prUrl !== prUrl || tracked.prState !== prState || Boolean(tracked.prUnsent);
+    if (pr) {
+      const { url: prUrl, state: prState, changed, advancesPrSeq } = pr;
       const terminalPr = prState === "merged" || prState === "closed";
       const nextStatus: Report["status"] = stillRunning ? "running" : terminalPr ? "done" : "pr_opened";
-      const advancesPrSeq = !stalePrTurn && Boolean(changed || parsedPr?.explicit || linked?.url === prUrl);
       const cursor = {
         ...(advancesPrSeq ? { prSeq: eventSeq } : {}),
         ...(stillRunning
@@ -2940,20 +2930,22 @@ export class Runner {
       return true;
     }
     const progress: Progress = { status: targetStatus, turnId, ...reply };
+    // Old servers have no idle state. Do not translate an unverified link into
+    // a completion, even on replay or downgrade. Never retain the cited URL.
+    const legacyDoneBlocked = Boolean(tracked.prUrl) || hasPrUrl(trimmed);
+    const legacyStatus = legacyDoneBlocked ? "running" : progress.status === "idle" && completed ? "done" : undefined;
     if (!seen) {
       const cursor = stillRunning
         ? { idleSeq: eventSeq, waitingBackground: true }
         : completed
           ? { idleSeq: eventSeq, waitingBackground: false }
           : { waitingBackground: false };
-      const legacyStatus: Report["status"] | undefined = progress.status === "idle" && completed ? "done" : undefined;
-      return this.observe(thread, progress, observation, undefined, tracked.taskId, cursor, legacyStatus);
+      return this.observe(thread, progress, observation, undefined, tracked.taskId, { ...cursor, legacyDoneBlocked }, legacyStatus);
     }
     if (stillRunning) {
       this.journal.setWaitingBackground(scope, thread.id, tracked.taskId, true, eventSeq ?? 0);
     } else if (tracked.status === "running" || tracked.waitingBackground) {
-      const legacyStatus: Report["status"] | undefined = progress.status === "idle" && completed ? "done" : undefined;
-      return this.observe(thread, { status: progress.status, turnId }, `${observation}:settled:${tracked.turn}`, undefined, tracked.taskId, { ...(completed ? { idleSeq: eventSeq } : {}), waitingBackground: false }, legacyStatus);
+      return this.observe(thread, { status: progress.status, turnId }, `${observation}:settled:${tracked.turn}`, undefined, tracked.taskId, { ...(completed ? { idleSeq: eventSeq } : {}), waitingBackground: false, legacyDoneBlocked }, legacyStatus);
     }
     return true;
   }
@@ -2969,16 +2961,13 @@ export class Runner {
     if (!tracked.prUrl) return;
     const pr = await this.linkedPullRequest(thread.environmentId);
     const state = pr?.url === tracked.prUrl ? pr.state : await this.exactPullRequestState(thread.environmentId, tracked.prUrl);
-    if (!state || state === tracked.prState) return;
+    if (!state || (tracked.prStateVerified && state === tracked.prState && !tracked.prUnsent)) return;
     const scope = this.connection?.scope;
     const isLatestTask = Boolean(scope && this.journal.tracked(scope, thread.id)?.taskId === tracked.taskId);
     const hasBackgroundAgents = isLatestTask && tracked.followUpClaimId === null &&
       ((thread.activeBackgroundAgentCount ?? thread.activity?.activeBackgroundAgentCount) ?? 0) > 0;
-    const status: Report["status"] = tracked.status === "done"
-      ? "done"
-      : hasBackgroundAgents
-        ? "running"
-        : state === "merged" || state === "closed" ? "done" : "pr_opened";
+    const status: Report["status"] = hasBackgroundAgents && tracked.status !== "done"
+      ? "running" : state === "merged" || state === "closed" ? "done" : "pr_opened";
     await this.observe(thread, {
       prUrl: tracked.prUrl, prState: state, status,
     }, `pr:${tracked.prRevision + 1}`, undefined, tracked.taskId, hasBackgroundAgents ? { waitingBackground: true } : undefined);
@@ -3677,10 +3666,12 @@ export class Runner {
         }
         continue;
       }
-      if (tracked.status === "pr_opened") {
+      if (tracked.status === "pr_opened" || tracked.status === "done" ||
+          (tracked.status === "idle" && tracked.prUrl && !tracked.prStateVerified)) {
         await this.refreshPullRequest(thread, tracked);
+        const current = this.journal.tracked(scope, thread.id, tracked.taskId);
+        if (tracked.status !== "pr_opened" && current?.status !== "pr_opened") continue;
         if (tracked.followUpClaimId === null) {
-          const current = this.journal.tracked(scope, thread.id, tracked.taskId);
           if (current && current.followUpClaimId === null && (current.status === "pr_opened" || current.status === "done")) {
             if (thread.status === "idle" && (!onlyPullRequests || this.pendingDoneThreads.has(tracked.threadId) || thread.updatedAt > current.reconcileUpdatedAt)) {
               await this.reconcileAutomatedContinuations(scope, thread, current, signal);
@@ -3698,10 +3689,6 @@ export class Runner {
             await this.reportArchived(thread, after);
           }
         }
-        continue;
-      }
-      if (tracked.status === "done") {
-        await this.refreshPullRequest(thread, tracked);
         continue;
       }
       if (tracked.followUpClaimId !== null) {
@@ -3812,7 +3799,7 @@ export class Runner {
       if (tracked.followUpClaimId === null || (extendedSync && !tracked.prUrl)) eligiblePending.add(tracked.threadId);
     }
     for (const tracked of idleCandidates) {
-      const needsLegacyDone = !extendedSync && !tracked.legacyDoneSent;
+      const needsLegacyDone = !extendedSync && needsLegacySettlement(tracked);
       const needsExtendedIdle = extendedSync && Boolean(tracked.legacyDoneSent);
       if (tracked.isLatest === 1 && (tracked.followUpClaimId === null || needsLegacyDone || needsExtendedIdle)) {
         eligiblePending.add(tracked.threadId);
@@ -3840,7 +3827,7 @@ export class Runner {
     }
     for (const tracked of idleCandidates) {
       const canContinue = tracked.followUpClaimId === null && tracked.isLatest === 1;
-      const needsLegacyDone = !extendedSync && tracked.isLatest === 1 && !tracked.legacyDoneSent;
+      const needsLegacyDone = !extendedSync && tracked.isLatest === 1 && needsLegacySettlement(tracked);
       const needsExtendedIdle = extendedSync && tracked.isLatest === 1 && Boolean(tracked.legacyDoneSent);
       const liveUpdatedAt = liveThreadUpdatedAt.get(tracked.threadId);
       if (liveUpdatedAt !== undefined) {
@@ -3901,7 +3888,7 @@ export class Runner {
       const blockedByContinuation = tracked.followUpClaimId === null && this.pendingDoneThreads.has(tracked.threadId);
       if (!extendedSync && tracked.status === "idle" && tracked.idleSeq > 0 && tracked.isLatest === 1) {
         const after = this.journal.tracked(scope, thread.id, tracked.taskId);
-        if (after && after.status === "idle" && !after.legacyDoneSent && !blockedByContinuation) {
+        if (after && after.status === "idle" && needsLegacySettlement(after) && !blockedByContinuation) {
           const dto = await this.bb.sdk.threads.get({ threadId: thread.id, signal });
           if (dto.status === "idle" && (dto.activeBackgroundAgentCount ?? 0) === 0) {
             if (await this.observe(dto, { status: "idle" }, `idle:${after.turn}:${after.idleSeq}:${after.wireRevision}:legacy-settled`, undefined, after.taskId, { idleSeq: after.idleSeq, waitingBackground: false }, "done") &&
@@ -4038,7 +4025,7 @@ export class Runner {
           await handleArchivedIdle(thread, tracked);
           continue;
         }
-        const needsLegacyDone = !extendedSync && tracked.status === "idle" && tracked.idleSeq > 0 && latest && !tracked.legacyDoneSent;
+        const needsLegacyDone = !extendedSync && tracked.status === "idle" && tracked.idleSeq > 0 && latest && needsLegacySettlement(tracked);
         const needsExtendedIdle = extendedSync && tracked.status === "idle" && tracked.idleSeq > 0 && latest && Boolean(tracked.legacyDoneSent);
         const needsUpgradeToIdle = extendedSync && tracked.status === "done" && !tracked.prUrl && thread.archivedAt === null;
         if (!latest || (tracked.followUpClaimId !== null && !needsLegacyDone && !needsExtendedIdle && !needsUpgradeToIdle)) continue;
@@ -4100,7 +4087,7 @@ export class Runner {
               continue;
             }
             const openThread = openById.get(tracked.threadId);
-            const needsLegacyDone = !extendedSync && tracked.isLatest === 1 && !tracked.legacyDoneSent;
+            const needsLegacyDone = !extendedSync && tracked.isLatest === 1 && needsLegacySettlement(tracked);
             const needsExtendedIdle = extendedSync && tracked.isLatest === 1 && Boolean(tracked.legacyDoneSent);
             if (!openThread || tracked.isLatest !== 1 || (tracked.followUpClaimId !== null && !needsLegacyDone && !needsExtendedIdle)) continue;
             if (openThread.updatedAt <= tracked.reconcileUpdatedAt && !this.pendingDoneThreads.has(tracked.threadId) &&
@@ -4133,7 +4120,7 @@ export class Runner {
 
   private async getCatalog(config: Defaults, signal: AbortSignal, projects?: Target[]) {
     return this.catalog ??= await discover(this.bb.sdk, config, signal,
-      projects && new Set(projects.flatMap(project => project.sources.map(source => source.hostId))));
+      projects && projectHostIds(projects));
   }
 
   private async runOptions(fields: Set<keyof RunOptions>, config: Defaults, signal: AbortSignal, projects: Target[]) {
@@ -4153,7 +4140,7 @@ export class Runner {
   }
 
   private async readSharingPolicy(
-    active: ConnectionState, { projects, uncertainTargetIds }: TargetInventory, config: typeof configDefaults,
+    active: ConnectionState, { projects, uncertainTargetIds, snapshot }: TargetInventory, config: typeof configDefaults,
     signal: AbortSignal, cached?: ConnectionState["inventory"],
   ) {
     const capabilities = cached?.capabilities ?? await active.client.syncCapabilities(signal);
@@ -4161,6 +4148,11 @@ export class Runner {
     const held = uncertainTargetIds.filter(id => previous.has(id));
     if ((!capabilities.uncertainTargetIds && held.length) || uncertainTargetIds.length > targetLimit) {
       throw new RunnerError("BB could not verify all shared projects. BB will retry the sync.");
+    }
+    if (snapshot && (active.client.supportsWorkspace || capabilities.runOptions.has("hosts"))) {
+      // Use exactly the enrollment result behind this grant decision, including a timeout.
+      this.catalog = await discover(this.bb.sdk, config, signal,
+        projectHostIds(projects), snapshot);
     }
     const runOptions = await this.runOptions(capabilities.runOptions, config, signal, projects);
     const workspaces = await this.advertisedWorkspaces(active, projects, config, signal);
