@@ -63,11 +63,22 @@ function describe(providerId: string, entry: Descriptor, tiers?: { id: string }[
   };
 }
 
-export async function discover(sdk: Sdk, config: Defaults, parent: AbortSignal, preferredHostIds?: ReadonlySet<string>) {
+export async function listHosts(sdk: Sdk, parent: AbortSignal) {
   const signal = AbortSignal.any([parent, AbortSignal.timeout(2500)]);
-  const [all, machines] = await Promise.all([
+  const machines = await Promise.resolve().then(() => sdk.hosts.list({ signal })).catch(() => undefined);
+  parent.throwIfAborted();
+  // Only the complete SDK result can establish enrollment. Bound the wire copy separately.
+  const allHosts = machines?.filter(h => h.lifecycle?.phase !== "destroyed")
+    .map(h => ({ id: h.id, name: bounded(h.name, 256) || h.id, online: h.status === "connected" }));
+  return { allHosts };
+}
+
+export async function discover(sdk: Sdk, config: Defaults, parent: AbortSignal, preferredHostIds?: ReadonlySet<string>,
+  snapshot?: Awaited<ReturnType<typeof listHosts>>) {
+  const signal = AbortSignal.any([parent, AbortSignal.timeout(2500)]);
+  const [all, { allHosts }] = await Promise.all([
     Promise.resolve().then(() => sdk.providers.list({ signal })).catch(() => undefined),
-    Promise.resolve().then(() => sdk.hosts.list({ signal })).catch(() => undefined),
+    snapshot ?? listHosts(sdk, parent),
   ]);
   const providers = (all ?? []).filter(available);
   const { provider, model, reasoningLevel, serviceTier, priorityChain } = config;
@@ -96,9 +107,6 @@ export async function discover(sdk: Sdk, config: Defaults, parent: AbortSignal, 
   }
   const selected = resolved && models.findIndex(m => m.id === resolved.model && m.providerId === resolved.providerId);
   if (selected !== undefined && selected >= runOptionModelLimit) models.unshift(...models.splice(selected, 1));
-  // Only the complete SDK result can establish enrollment. Bound the wire copy separately.
-  const allHosts = machines?.filter(h => h.lifecycle?.phase !== "destroyed")
-    .map(h => ({ id: h.id, name: bounded(h.name, 256) || h.id, online: h.status === "connected" }));
   const hostsTruncated = allHosts !== undefined && allHosts.length > hostLimit;
   const rank = (h: { id: string; online: boolean }) => (h.online ? 2 : 0) + Number(preferredHostIds?.has(h.id) ?? false);
   const hosts = hostsTruncated ? allHosts.slice().sort((a, b) => rank(b) - rank(a)).slice(0, hostLimit) : allHosts;

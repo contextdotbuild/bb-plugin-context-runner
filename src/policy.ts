@@ -4,21 +4,7 @@ import { FULL_REPORT_LIMIT, httpsUrl, SAFE_THREAD_PARAM_RE, SUMMARY_LIMIT, targe
 
 const SUMMARY_TRUNCATION_MARKER = "\n\n[… earlier detail omitted …]\n\n";
 const PR_URL_RE = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*(?=$|[\s)\]>,.!?#`"'])/gu;
-const PR_ACTION_RE = /^\s*(?:i(?:['’]ve|\s+have)?\s+)?(opened|created|pushed|submitted|merged|closed|reopened)(?:\s+(?:(?:(?:the|a)\s+)?(?:draft\s+)?(?:pr|pull\s+request)(?:\s+#([1-9]\d*))?|#([1-9]\d*)))?(?:\s+at|\s*:)?\s*$/iu;
-const PR_PRIOR_NEGATION_RE = /\b(?:not|never|none|without|cannot|would|could|should|if|unless)\b|n['’]t\b|\bno\s+one\b|\bno\s*$/iu;
-const PR_TRAILING_QUESTION_RE = /\?(?!\w)/u;
-const PR_TRAILING_CONDITIONAL_RE = /\b(?:if|unless)\b/iu;
-const PR_NON_GITHUB_PAREN_RE = /[(,]\s*not\s+on\s+github\b/iu;
-const PR_BASE_DIRECT_TERMINAL_RE = /^(?:i\s+)?[a-z]+(?:\s+the\s+pr:?)?\s*$/iu;
-const PR_SIMPLE_INTO_BRANCH_RE = /^>?\)?\s+into\s+[\w./-]+\s*$/iu;
-const PR_SIMPLE_CLOSE_REASON_RE = /^>?\)?\s+as\s+a\s+duplicate\s*$/iu;
-const PR_TRAILING_END_RE = /\.(?!\S)|[!;]|\n\n|\n\s*(?:[-*+]|\d+[.)])\s/gu;
-const PR_TRAILING_CLAUSE_SPLIT_RE = /\b(?:and|but)\s+(?:i|we|will|can|may|might|should|won['’]t)\b/iu;
-const NON_CONDITIONAL_PAREN_RE = /\((?!\s*(?:(?:and|but)\s+)?(?:if|unless)\b)(?![^()\n]*\bonly\s+(?:if|unless)\b)[^()\n]*\)/giu;
-const PR_FIXED_IN_RE = /^\s*fixed\s+in\s*$/iu;
 const QUOTE_PREFIX_RE = /^(?: {0,3}> ?)+/u;
-const LIST_MARKER_RE = /^(?:[-*+]|[*_]*\d+[*_]*[.)][*_]*)\s/u;
-
 export const OPENING_REPLY_GUIDANCE = "Open your final reply with the verdict, recommendations, and any decisions needed.";
 export const CLOSING_CHECK_GUIDANCE = "End your final reply with what you checked, where, and what you did not check.";
 export const CLOSING_CHECK_PROMPT = `${OPENING_REPLY_GUIDANCE} ${CLOSING_CHECK_GUIDANCE}`;
@@ -124,13 +110,8 @@ function stripInlineCode(paragraph: string): string {
     const closeIdx = nextSameLen.get(r);
     if (closeIdx === undefined) continue;
     const close = runs[closeIdx];
-    const inner = paragraph.slice(open.start + open.len, close.start).trim();
-    const match = inner.match(PR_URL_RE);
-    if (match) {
-      out += paragraph.slice(pos, open.start);
-      if (match[0] === inner) out += inner;
-      pos = close.start + close.len;
-    }
+    out += paragraph.slice(pos, open.start) + " ";
+    pos = close.start + close.len;
     r = closeIdx;
   }
   return out + paragraph.slice(pos);
@@ -185,128 +166,40 @@ function stripMarkdownCode(text: string): string {
   return out.join("\n").split("\n\n").map(stripInlineCode).join("\n\n").trim();
 }
 
-function normalizePrPrefix(raw: string): string {
-  return raw
-    .replace(/<$/u, "")
-    .replace(/(:\s*)?\[([^\]\n]*)\]\($/u, (_full, colon: string | undefined, label: string, offset: number, str: string) => {
-      const cleanLabel = label.replace(/`/gu, "");
-      const before = str.slice(0, offset);
-      const titleMatch = cleanLabel.match(/^((?:(?:the|a)\s+)?(?:pr|pull\s+request)(?:\s+#[1-9]\d*)?)\s*:/iu);
-      const headLabel = titleMatch ? titleMatch[1] : cleanLabel;
-      if (colon && /\b(?:pr|pull\s+request)\s*$/iu.test(before) && !PR_PRIOR_NEGATION_RE.test(headLabel)) return "";
-      if (/\b(?:opened|created|pushed|submitted|fixed\s+in)\s+$/iu.test(before) && !PR_PRIOR_NEGATION_RE.test(headLabel)) return "";
-      return colon ? ` ${headLabel}` : headLabel;
-    })
-    .replace(/\s\($/u, "");
+function prUrls(text: string) {
+  return stripMarkdownCode(text).matchAll(PR_URL_RE);
 }
 
-export function parsePrReference(
-  text: string,
-  knownPrUrls?: readonly (string | null | undefined)[],
-): { prUrl: string; prState: NonNullable<Report["prState"]>; explicit: boolean } | undefined {
-  const prose = stripMarkdownCode(text);
-  let fallbackUrl: string | undefined;
-  for (const match of prose.matchAll(PR_URL_RE)) {
-    const prUrl = match[0];
-    if (prose === prUrl || prose === `<${prUrl}>`) return { prUrl, prState: "open", explicit: false };
-    const urlEnd = match.index + prUrl.length;
-    const windowStart = Math.max(0, match.index - 256);
-    const rawPrefix = prose.slice(windowStart, match.index);
-    const prefix = normalizePrPrefix(rawPrefix);
-    const sentences = prefix.split(/(?<!^\s*[*_]*\d+[*_]*)\.(?!\s+[a-z])|[!?;]|\n\n/mu);
-    const rawLines = sentences.at(-1)!.split("\n");
-    const itemLines: string[] = [];
-    let isListItem = false;
-    let hasListBoundary = false;
-    for (let i = rawLines.length - 1; i >= 0 && itemLines.length < 8; i -= 1) {
-      const line = rawLines[i].trimStart();
-      itemLines.unshift(line.replace(LIST_MARKER_RE, "").replace(/[*_]/gu, ""));
-      if (LIST_MARKER_RE.test(line)) {
-        isListItem = true;
-        hasListBoundary = i > 0;
-        break;
-      }
-    }
-    if (windowStart === 0 || sentences.length > 1 || hasListBoundary) {
-      for (const [i] of itemLines.entries()) {
-        const phrase = itemLines.slice(i).join(" ");
-        const actionMatch = phrase.match(PR_ACTION_RE);
-        const action = actionMatch?.[1].toLowerCase();
-        const isTerminal = action === "merged" || action === "closed" || action === "reopened";
-        const isOpenAction = action === "opened" || action === "created" || action === "pushed" || action === "submitted";
-        if (!isTerminal && !isOpenAction && !PR_FIXED_IN_RE.test(phrase)) continue;
-        const mentionedNum = actionMatch?.[2] ?? actionMatch?.[3];
-        if (mentionedNum && mentionedNum !== prUrl.slice(prUrl.lastIndexOf("/") + 1)) break;
-        PR_TRAILING_END_RE.lastIndex = urlEnd;
-        const endMatch = PR_TRAILING_END_RE.exec(prose);
-        const trailingItem = prose.slice(urlEnd, endMatch ? endMatch.index : prose.length);
-        const trailingClause = trailingItem.split(PR_TRAILING_CLAUSE_SPLIT_RE)[0];
-        const trailingLineParts = trailingClause.split(/\n(?![a-z])/u)[0].split(NON_CONDITIONAL_PAREN_RE);
-        const trailingClauseParts = trailingClause.split(NON_CONDITIONAL_PAREN_RE);
-        const blockedByTrailing = trailingLineParts.some(part => PR_TRAILING_QUESTION_RE.test(part)) ||
-          trailingClauseParts.some(part => PR_TRAILING_CONDITIONAL_RE.test(part));
-        if (blockedByTrailing) break;
-        if (isTerminal) {
-          if (i === 0 && !trailingClauseParts.some(part => PR_TRAILING_QUESTION_RE.test(part)) &&
-            !trailingClauseParts.some(part => /\b(?:not|never)\b|n['’]t\b/iu.test(part)) &&
-            !PR_NON_GITHUB_PAREN_RE.test(trailingClause)) {
-            const trailingAfterQuery = trailingItem.replace(/^\?[^\s)\]>,.!?#`"']*/u, "");
-            const hasTrailingWords = /[a-z0-9]/iu.test(trailingAfterQuery);
-            const isAllowedNonBaseTrailing =
-              (action === "merged" && PR_SIMPLE_INTO_BRANCH_RE.test(trailingAfterQuery)) ||
-              (action === "closed" && PR_SIMPLE_CLOSE_REASON_RE.test(trailingAfterQuery));
-            if (
-              isListItem ||
-              (hasTrailingWords && (sentences.length > 1 || (!PR_BASE_DIRECT_TERMINAL_RE.test(rawPrefix) && !isAllowedNonBaseTrailing)))
-            ) {
-              fallbackUrl ??= prUrl;
-              break;
-            }
-            const prState = action === "reopened" ? "open" : action;
-            return { prUrl, prState, explicit: true };
-          }
-          break;
-        }
-        const prior = itemLines.slice(0, i).join(" ");
-        const continuesSentence = /^[a-z]/u.test(phrase) && Boolean(prior);
-        if (!continuesSentence && !PR_PRIOR_NEGATION_RE.test(prior)) {
-          return { prUrl, prState: "open", explicit: false };
-        }
-        break;
-      }
-    }
-    if (!fallbackUrl && knownPrUrls?.includes(prUrl)) fallbackUrl = prUrl;
+export function hasPrUrl(text: string) {
+  return !prUrls(text).next().done;
+}
+
+/** A mention can select an existing association, never create one or set its state. */
+export function parsePrReference(text: string, knownPrUrls: readonly (string | null | undefined)[]) {
+  if (!knownPrUrls.some(Boolean)) return;
+  for (const [prUrl] of prUrls(text)) {
+    if (knownPrUrls.includes(prUrl)) return prUrl;
   }
-  if (fallbackUrl) return { prUrl: fallbackUrl, prState: "open", explicit: false };
-  return undefined;
 }
 
-export function resolvePullRequestState(options: {
-  prUrl: string;
-  linked?: { url: string; state: NonNullable<Report["prState"]> };
-  inferredState?: Report["prState"];
-  inferredExplicit?: boolean;
-  trackedUrl?: string | null;
-  trackedState?: Report["prState"] | null;
-}): NonNullable<Report["prState"]> {
-  if (options.linked?.url === options.prUrl) return options.linked.state;
-  const sameTracked = options.trackedUrl === options.prUrl && options.trackedState ? options.trackedState : undefined;
-  if (sameTracked && !options.inferredExplicit) return sameTracked;
-  return options.inferredState ?? sameTracked ?? "open";
-}
+type LinkedPr = { url: string; state: NonNullable<Report["prState"]> };
+type TrackedPr = { prUrl: string | null; prState: Report["prState"] | null; prStateVerified: 0 | 1;
+  prSeq: number; prUnsent: 0 | 1 };
 
-export function idleProgress(
-  lastAssistantText: string | null,
-  status: "running" | "idle" | "done" = "idle",
-  knownPrUrls?: readonly (string | null | undefined)[],
-): Progress {
-  const text = lastAssistantText?.trim() ?? "";
-  const ref = parsePrReference(text, knownPrUrls);
-  if (ref) {
-    const summary = text === ref.prUrl ? undefined : boundSummary(text, SUMMARY_LIMIT);
-    return summary ? { status: "pr_opened", prUrl: ref.prUrl, prState: ref.prState, summary } : { status: "pr_opened", prUrl: ref.prUrl, prState: ref.prState };
-  }
-  return text ? { status, summary: boundSummary(text, SUMMARY_LIMIT) } : { status };
+/** Only an owned environment can introduce a PR without a scoped reference.
+ * A late turn can carry a summary but cannot replace the current PR or move its privacy cursor. */
+export function resolvePullRequestState(
+  tracked: TrackedPr, candidate: LinkedPr | undefined, text: string, ownsEnvironment: boolean, seq?: number,
+) {
+  const stale = seq !== undefined && seq < tracked.prSeq;
+  const mentioned = parsePrReference(text, [tracked.prUrl, candidate?.url]);
+  const url = stale ? tracked.prUrl : mentioned ?? (ownsEnvironment && candidate ? candidate.url : tracked.prUrl);
+  if (!url) return;
+  const linked = candidate?.url === url;
+  const state = linked ? candidate.state : tracked.prStateVerified && tracked.prUrl === url ? tracked.prState : undefined;
+  if (!state) return;
+  const changed = !tracked.prStateVerified || tracked.prUrl !== url || tracked.prState !== state || Boolean(tracked.prUnsent);
+  return { url, state, changed, advancesPrSeq: !stale && (changed || linked) };
 }
 
 export function openStatus(

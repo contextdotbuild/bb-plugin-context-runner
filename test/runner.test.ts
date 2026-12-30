@@ -496,6 +496,12 @@ function fake(t: TestContext, fetcher: Fetch, options: {
     requestTurn, acceptTurn, finishTurn, rejectTurn, exitTurn, failTurn, lastRequest };
 }
 
+function linkPr(harness: ReturnType<typeof fake>["harness"], thread: { environmentId: string | null },
+  url: string, state: "open" | "draft" | "merged" | "closed" = "open") {
+  thread.environmentId ??= "env_linked";
+  harness.sdk.stub("plugins.callRpc", () => ({ [thread.environmentId!]: { outcome: "available", pullRequest: { url, state } } }));
+}
+
 function authorization(output: string) {
   return new URL(output.match(/^https:\/\/\S+$/m)?.[0] ?? "");
 }
@@ -530,8 +536,8 @@ test("headless dynamically registers a public client, binds PKCE to the runner, 
   assert.equal(grant.get("code"), code);
   assert.equal(grant.get("resource"), runnerUrl);
   await cli("sync-now");
-  assert.deepEqual(observed.syncs[0], { ...fixture.sync, runnerVersion: "1.6.10", abilities: ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"] });
-  assert.equal(observed.clientVersion, "1.6.10");
+  assert.deepEqual(observed.syncs[0], { ...fixture.sync, runnerVersion: "1.6.11", abilities: ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"] });
+  assert.equal(observed.clientVersion, "1.6.11");
   observed.acceptedAccess = refreshedAccess;
   observed.rotatedRefresh = rotatedRefresh;
   await cli("sync-now");
@@ -547,7 +553,7 @@ test("headless dynamically registers a public client, binds PKCE to the runner, 
   assert.equal(observed.grants[2].get("refresh_token"), rotatedRefresh);
   assert.equal(observed.mcpHeaders.at(-1)?.bearer, `Bearer ${observed.acceptedAccess}`);
   const status = await cli("status");
-  assert.equal(JSON.parse(status).runnerVersion, "1.6.10");
+  assert.equal(JSON.parse(status).runnerVersion, "1.6.11");
   assert.equal(JSON.parse(status).runnerUrl, runnerUrl);
   assert.equal(JSON.parse(status).advertisedTargets, 1);
   const logs = firstLogs + JSON.stringify(harness.logEntries);
@@ -1109,6 +1115,7 @@ test("a Git remote allowlist does not authorize an aggregate workspace without a
   const timedOut = { ...project, id: "proj_timed_out", name: "Timed out" };
   observed.completeness = true;
   const { harness, cli, finish } = fake(t, fetcher, { extraProjects: [all, mixed, offline, timedOut] });
+  harness.sdk.stub("hosts.list", () => [hostTest, { ...hostTest, id: "host_other" }]);
   harness.sdk.stub("projects.branches", ({ projectId, hostId }: { projectId: string; hostId: string }) => {
     if (projectId === offline.id || projectId === timedOut.id) {
       throw Object.assign(new Error("Private host details"), {
@@ -1476,6 +1483,7 @@ for (const status of ["done", "failed", "cancelled", "pr_opened"] as const) {
       finishTurn(thread.id, "start", "Context task complete.");
       await emit("thread.idle", { thread, lastAssistantText: "Context task complete." });
     } else if (status === "pr_opened") {
+      linkPr(harness, thread, "https://github.com/example/test/pull/14");
       await emit("thread.idle", { thread, lastAssistantText: "Opened https://github.com/example/test/pull/14." });
     } else if (status === "failed") {
       await emit("thread.failed", { thread, error: "Authorization: Bearer private-provider-credential" });
@@ -1876,8 +1884,9 @@ test("upgrades pending SQLite progress without changing acknowledgements or obse
   const after = new Journal(storage);
   assert.equal(after.hasReport("scope", key), true);
   assert.equal(after.hasReport("scope", "already-valid"), true);
+  const { prUrl, prState, ...withoutPr } = progress;
   assert.deepEqual(after.pending("scope", 0).map(item => item.report), [
-    { ...progress, reportId: key }, fixture.report,
+    { ...withoutPr, status: "idle", reportId: key }, fixture.report,
   ]);
   assert.deepEqual(new Journal(storage).pending("scope", 0), after.pending("scope", 0));
   assert.ok(after.claim("scope", fixture.commands.commands[0], null).first);
@@ -2992,6 +3001,7 @@ test("preserves summary and closing verification section alongside a PR link", a
   await cli("sync-now");
   const thread = threads.get("thr_new")!;
   const prUrl = "https://github.com/example/test/pull/7447";
+  linkPr(harness, thread, prUrl);
   const report = `### Outcome\nFixed in ${prUrl}.\n\n${"details ".repeat(1400)}\n\n### Staging verification\nWalked push delivery (HTTP 201). Not walked: mobile phone display.\nReady for review on staging.`;
   assert.ok(report.length > 7500);
   finishTurn(thread.id, "start", report);
@@ -3025,6 +3035,7 @@ test("reports automated post-done and pr_opened continuations via client/turn/re
     });
   };
   const prUrl = "https://github.com/example/test/pull/7447";
+  linkPr(harness, idle, prUrl);
   finishTurn(thread.id, "start", `Opened ${prUrl}`);
   await emit("thread.idle", { thread: idle, lastAssistantText: `Opened ${prUrl}` });
   assert.equal(observed.posts.at(-1)?.status, "pr_opened");
@@ -3040,10 +3051,11 @@ test("reports automated post-done and pr_opened continuations via client/turn/re
   // Transition to done via merged PR using modern client/turn/requested.
   const mergeReq = requestTurn(thread.id, [{ type: "text", text: "merged", mentions: [] }], { initiator: "system" });
   acceptTurn(thread.id, mergeReq, "merge-turn");
+  linkPr(harness, idle, prUrl, "merged");
   finishTurn(thread.id, "merge-turn", `Merged ${prUrl}`);
   await emit("thread.idle", { thread: idle, lastAssistantText: `Merged ${prUrl}` });
   assert.equal(observed.posts.at(-1)?.status, "done");
-  assert.equal(observed.posts.at(-1)?.prState, "merged");
+  assert.equal(observed.posts.findLast(post => post.prUrl === prUrl)?.prState, "merged");
 
   // F6: Re-delivering the exact same idle event after done must NOT send a duplicate addendum.
   const afterDoneCount = observed.posts.length;
@@ -3130,6 +3142,7 @@ test("F4: recovers a missed automated continuation on an open-PR task after relo
   const idle = { ...thread, status: "idle" as const };
   threads.set(thread.id, idle);
   const prUrl = "https://github.com/example/test/pull/7726";
+  linkPr(harness, idle, prUrl);
   finishTurn(thread.id, "start", `Opened ${prUrl}`);
   await harness.behavior.emitThreadEvent("thread.idle", { thread: idle, lastAssistantText: `Opened ${prUrl}` });
   assert.equal(observed.posts.at(-1)?.status, "pr_opened");
@@ -3334,6 +3347,7 @@ test("sends fullReport on a done-task addendum", async t => {
   const thread = { ...threads.get("thr_new")!, status: "idle" as const };
   threads.set(thread.id, thread);
   const prUrl = "https://github.com/example/test/pull/7447";
+  linkPr(harness, thread, prUrl, "merged");
   finishTurn(thread.id, "start", `Merged ${prUrl}`);
   await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: `Merged ${prUrl}` });
   assert.equal(observed.posts.at(-1)?.status, "done");
@@ -3460,6 +3474,7 @@ test("F13, F14, F15, F16, F17, F18: recovers multiple missed continuations acros
     const thread = { ...threads.get("thr_new")!, status: "idle" as const };
     threads.set(thread.id, thread);
     const prUrl = "https://github.com/example/test/pull/7799";
+    linkPr(harness, thread, prUrl, "closed");
     finishTurn(thread.id, "start", `Closed ${prUrl}`);
     await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: `Closed ${prUrl}` });
     assert.equal(observed.posts.at(-1)?.status, "done");
@@ -3472,19 +3487,20 @@ test("F13, F14, F15, F16, F17, F18: recovers multiple missed continuations acros
     finishTurn(thread.id, "auto-1", "Offline automated check 1 passed.");
     const req2 = requestTurn(thread.id, [{ type: "text", text: "reopen", mentions: [] }], { initiator: "system" });
     acceptTurn(thread.id, req2, "auto-2");
+
     finishTurn(thread.id, "auto-2", `Reopened ${prUrl}`);
     const humanReq = requestTurn(thread.id, [{ type: "text", text: "human side chat", mentions: [] }], { initiator: "user" });
     acceptTurn(thread.id, humanReq, "human-3");
     finishTurn(thread.id, "human-3", "PRIVATE_AFTER_AUTOMATED_CHECKS");
 
     observed.commands = [];
-    await reload();
+    linkPr(await reload(), thread, prUrl);
     await cli("sync-now");
     const recovered = observed.posts.slice(basePosts);
-    assert.equal(recovered.length, 2);
-    assert.equal(recovered[0]?.summary, "Offline automated check 1 passed.");
-    assert.equal(recovered[1]?.summary, `Reopened ${prUrl}`);
-    assert.equal(recovered[1]?.prState, "open");
+    assert.equal(recovered.length, 3);
+    assert.deepEqual([recovered[0]?.prUrl, recovered[0]?.prState], [prUrl, "open"]);
+    assert.equal(recovered[1]?.summary, "Offline automated check 1 passed.");
+    assert.equal(recovered[2]?.summary, `Reopened ${prUrl}`);
     assert.equal(recovered.some(p => String(p.summary ?? "").includes("PRIVATE_AFTER_AUTOMATED_CHECKS")), false);
   }
 
@@ -3499,6 +3515,7 @@ test("F13, F14, F15, F16, F17, F18: recovers multiple missed continuations acros
     await cli("sync-now");
     const thread = { ...threads.get("thr_new")!, status: "idle" as const };
     threads.set(thread.id, thread);
+    linkPr(harness, thread, "https://github.com/example/test/pull/7788");
     finishTurn(thread.id, "start", "Opened https://github.com/example/test/pull/7788");
     await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Opened https://github.com/example/test/pull/7788" });
     assert.equal(observed.posts.at(-1)?.taskId, start.taskId);
@@ -3515,7 +3532,7 @@ test("F13, F14, F15, F16, F17, F18: recovers multiple missed continuations acros
 
     observed.commands = [];
     const postsBeforeReload = observed.posts.length;
-    await reload();
+    linkPr(await reload(), thread, "https://github.com/example/test/pull/7788");
     await cli("sync-now");
     const newTaskBPrPosts = observed.posts.slice(postsBeforeReload).filter(
       p => p.taskId === "task_b" && (p.prUrl || p.prState || p.status === "pr_opened"),
@@ -3561,11 +3578,12 @@ test("F13, F14, F15, F16, F17, F18: recovers multiple missed continuations acros
     await cli("sync-now");
     const baseThread = { ...threads.get("thr_new")!, status: "idle" as const };
     threads.set(baseThread.id, baseThread);
+    linkPr(harness, baseThread, prUrl, "closed");
     finishTurn(baseThread.id, "start", `Closed ${prUrl}`);
     await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(baseThread.id)!, lastAssistantText: `Closed ${prUrl}` });
     assert.equal(observed.posts.at(-1)?.prState, "closed");
 
-    // F34 + F24 + F31: Missed earlier automated check + missed older Close (with distinct summary), followed by live Reopen (NO live PR RPC!).
+    // F34 + F24 + F31: Missed earlier automated check + missed older Close (with distinct summary), followed by a provider-confirmed reopen.
     const missedCheckReq = requestTurn(baseThread.id, [{ type: "text", text: "missed check", mentions: [] }], { initiator: "system" });
     acceptTurn(baseThread.id, missedCheckReq, "missed-check");
     finishTurn(baseThread.id, "missed-check", "Earlier missed check before live reopen.");
@@ -3575,9 +3593,10 @@ test("F13, F14, F15, F16, F17, F18: recovers multiple missed continuations acros
     const reopenReq = requestTurn(baseThread.id, [{ type: "text", text: "reopen", mentions: [] }], { initiator: "system" });
     acceptTurn(baseThread.id, reopenReq, "live-reopen");
     finishTurn(baseThread.id, "live-reopen", `Reopened ${prUrl}`);
+    linkPr(harness, baseThread, prUrl);
     await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(baseThread.id)!, lastAssistantText: `Reopened ${prUrl}` });
     assert.equal(observed.posts.at(-1)?.prState, "open");
-    assert.equal(observed.posts.at(-1)?.status, "done");
+    assert.equal(observed.posts.at(-1)?.status, "pr_opened");
 
     // F23 + F26: Automated turn with legacy system/manager/user_message followed by 22 private human turns offline.
     const mgrReq = requestTurn(baseThread.id, [{ type: "text", text: "legacy mgr check", mentions: [] }], { initiator: "system" });
@@ -3600,19 +3619,19 @@ test("F13, F14, F15, F16, F17, F18: recovers multiple missed continuations acros
 
     observed.commands = [];
     const postsBefore = observed.posts.length;
-    await reload();
+    linkPr(await reload(), baseThread, prUrl);
     await cli("sync-now");
     const afterPosts = observed.posts.slice(postsBefore);
     assert.equal(afterPosts.some(p => p.summary === "Earlier missed check before live reopen."), true);
-    assert.equal(afterPosts.some(p => String(p.summary ?? "").includes("Old missed close note.")), false);
-    assert.equal(afterPosts.some(p => String(p.summary ?? "").includes(`Closed ${prUrl}`)), false);
+    assert.equal(afterPosts.some(p => String(p.summary ?? "").includes("Old missed close note.")), true);
+    assert.equal(afterPosts.some(p => String(p.summary ?? "").includes(`Closed ${prUrl}`)), true);
     assert.equal(afterPosts.some(p => p.summary === "Legacy manager verification passed."), true);
     assert.equal(afterPosts.some(p => p.prState === "closed"), false);
-    assert.deepEqual(afterPosts.filter(p => p.prState !== undefined), []);
+    assert.ok(afterPosts.every(p => p.prState === undefined || p.prState === "open"));
     assert.equal(afterPosts.some(p => String(p.summary ?? "").includes("PRIVATE_BURST_")), false);
   }
 
-  // F40 & F41: Older missed PR A does not replace newer live PR B, and live explicit Reopen on already-open PR blocks earlier missed Close.
+  // F40 & F41: Older missed PR A does not replace newer live PR B, and an earlier mention cannot override provider state.
   {
     const { observed, fetcher } = await contextMock(t);
     observed.disabledTargetIds = [];
@@ -3624,6 +3643,7 @@ test("F13, F14, F15, F16, F17, F18: recovers multiple missed continuations acros
     await cli("sync-now");
     const thread = { ...threads.get("thr_new")!, status: "idle" as const };
     threads.set(thread.id, thread);
+    linkPr(harness, thread, prA, "closed");
     finishTurn(thread.id, "start", `Closed ${prA}`);
     await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: `Closed ${prA}` });
 
@@ -3633,6 +3653,7 @@ test("F13, F14, F15, F16, F17, F18: recovers multiple missed continuations acros
     finishTurn(thread.id, "old-a", `Opened ${prA}\nOld PR A note.`);
     const rLiveB = requestTurn(thread.id, [{ type: "text", text: "new B", mentions: [] }], { initiator: "system" });
     acceptTurn(thread.id, rLiveB, "live-b");
+    linkPr(harness, thread, prB);
     finishTurn(thread.id, "live-b", `Opened ${prB}`);
     await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: `Opened ${prB}` });
     assert.equal(observed.posts.at(-1)?.prUrl, prB);
@@ -3649,10 +3670,11 @@ test("F13, F14, F15, F16, F17, F18: recovers multiple missed continuations acros
     observed.commands = [];
     const postsBefore = observed.posts.length;
     const f51Harness = await reload();
+    linkPr(f51Harness, thread, prB);
     await cli("sync-now");
     const recovered = observed.posts.slice(postsBefore);
     assert.equal(recovered.some(p => String(p.summary ?? "").includes("Old PR A note.")), true);
-    assert.equal(recovered.some(p => String(p.summary ?? "").includes("Missed close B note.")), false);
+    assert.equal(recovered.some(p => String(p.summary ?? "").includes("Missed close B note.")), true);
     assert.equal(recovered.some(p => p.prUrl === prA), false);
     assert.equal(recovered.some(p => p.prState === "closed"), false);
 
@@ -3662,11 +3684,11 @@ test("F13, F14, F15, F16, F17, F18: recovers multiple missed continuations acros
     finishTurn(thread.id, "missed-merge-b", `Merged ${prB}\nStaging verification failed on step 2.`);
     const rLiveMerge = requestTurn(thread.id, [{ type: "text", text: "live merge", mentions: [] }], { initiator: "system" });
     acceptTurn(thread.id, rLiveMerge, "live-merge-b");
+    linkPr(f51Harness, thread, prB, "merged");
     finishTurn(thread.id, "live-merge-b", `Merged ${prB}`);
     const beforeLiveMerge = observed.posts.length;
     await f51Harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: `Merged ${prB}` });
-    assert.equal(observed.posts.length, beforeLiveMerge + 1);
-    assert.equal(observed.posts.at(-1)?.prState, "merged");
+    assert.deepEqual(observed.posts.slice(beforeLiveMerge).map(p => p.prState), ["merged", undefined]);
     const beforeAgreeRecovery = observed.posts.length;
     await reload();
     await cli("sync-now");
@@ -3685,6 +3707,7 @@ test("F13, F14, F15, F16, F17, F18: recovers multiple missed continuations acros
     await cli("sync-now");
     const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 0 };
     threads.set(thread.id, thread);
+    linkPr(harness, thread, prUrl);
     finishTurn(thread.id, "start", `Opened ${prUrl}`);
     await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: `Opened ${prUrl}` });
 
@@ -3693,7 +3716,7 @@ test("F13, F14, F15, F16, F17, F18: recovers multiple missed continuations acros
     finishTurn(thread.id, "open-pr-bg", "Verification while PR open after child clears.");
     threads.set(thread.id, { ...threads.get(thread.id)!, activeBackgroundAgentCount: 1 });
     observed.commands = [];
-    await reload();
+    linkPr(await reload(), thread, prUrl);
     await cli("sync-now");
     assert.equal(observed.posts.at(-1)?.status, "running");
     assert.equal(observed.posts.at(-1)?.summary, "Verification while PR open after child clears.");
@@ -3711,6 +3734,7 @@ test("F13, F14, F15, F16, F17, F18: recovers multiple missed continuations acros
     const deferredUpdatedAt = threads.get(thread.id)!.updatedAt;
     threads.set(thread.id, { ...threads.get(thread.id)!, activeBackgroundAgentCount: 1 });
     const f47Reloaded = await reload();
+    linkPr(f47Reloaded, thread, prUrl);
     await cli("sync-now");
     assert.equal(observed.posts.at(-1)?.status, "running");
     assert.equal(observed.posts.at(-1)?.summary, "Paused open-PR check that then errors.");
@@ -4120,6 +4144,7 @@ test("keeps quiet resumable turns idle across archives until a PR is terminal, s
 
     // Now an automated continuation opens its own PR, and a subsequent continuation casually cites PR #7657 -> tracked PR stays #8001!
     const ownPr = "https://github.com/example/test/pull/8001";
+    linkPr(harness, threads.get(thread.id)!, ownPr);
     const openReq = requestTurn(thread.id, [{ type: "text", text: "open pr", mentions: [] }], { initiator: "system" });
     acceptTurn(thread.id, openReq, "open-own");
     finishTurn(thread.id, "open-own", `Opened ${ownPr}`);
@@ -4402,7 +4427,7 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
     assert.deepEqual(new Set(archiveReports.map(r => r.taskId)), new Set([start.taskId, "task-b-f7"]));
   }
 
-  // F8: Negated merge phrase on an open PR without linked PR status does NOT flip the PR to merged/done!
+  // F8: A negated merge phrase cannot change the linked PR state.
   {
     const { observed, fetcher } = await contextMock(t);
     observed.disabledTargetIds = [];
@@ -4413,6 +4438,7 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
     const thread = { ...threads.get("thr_new")!, status: "idle" as const };
     threads.set(thread.id, thread);
     const prUrl = "https://github.com/example/test/pull/12";
+    linkPr(harness, thread, prUrl);
     finishTurn(thread.id, "start", `Opened ${prUrl}`);
     await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: `Opened ${prUrl}` });
     assert.equal(observed.posts.at(-1)?.status, "pr_opened");
@@ -4637,7 +4663,7 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
     assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE_F21/);
   }
 
-  // F22 & F23: Questions about open PR do not merge/close it, and "Opened [#12](url)." associates the PR!
+  // F22 & F23: Questions and Markdown links cannot override the linked PR.
   {
     const { observed, fetcher } = await contextMock(t);
     observed.disabledTargetIds = [];
@@ -4648,6 +4674,7 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
     const thread = { ...threads.get("thr_new")!, status: "idle" as const };
     threads.set(thread.id, thread);
     const prUrl = "https://github.com/example/test/pull/12";
+    linkPr(harness, thread, prUrl);
     finishTurn(thread.id, "start", `Opened [#12](${prUrl}).`);
     await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: `Opened [#12](${prUrl}).` });
     assert.equal(observed.posts.at(-1)?.status, "pr_opened");
@@ -4863,6 +4890,7 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
     const prUrl = "https://github.com/example/test/pull/31";
     const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 1 };
     threads.set(thread.id, thread);
+    linkPr(harness, thread, prUrl, "merged");
     finishTurn(thread.id, "start", `Merged ${prUrl}`);
     await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: `Merged ${prUrl}` });
     assert.equal(observed.posts.at(-1)?.status, "running");
@@ -4874,7 +4902,7 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
     assert.equal(observed.posts.at(-1)?.prState, "merged");
   }
 
-  // F32: "I opened a PR: <url>" associates the PR and reports pr_opened!
+  // F32: An environment-linked PR is reported alongside the summary.
   {
     const { observed, fetcher } = await contextMock(t);
     observed.disabledTargetIds = [];
@@ -4885,6 +4913,7 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
     const prUrl = "https://github.com/example/test/pull/32";
     const thread = { ...threads.get("thr_new")!, status: "idle" as const };
     threads.set(thread.id, thread);
+    linkPr(harness, thread, prUrl);
     finishTurn(thread.id, "start", `I opened a PR: ${prUrl}`);
     await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: `I opened a PR: ${prUrl}` });
     assert.equal(observed.posts.at(-1)?.status, "pr_opened");
@@ -5016,6 +5045,7 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
     const prUrl = "https://github.com/example/test/pull/37";
     const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 1 };
     threads.set(thread.id, thread);
+    linkPr(harness, thread, prUrl);
     finishTurn(thread.id, "start", `- Opened PR #37: ${prUrl}`);
     await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: `- Opened PR #37: ${prUrl}` });
     assert.equal(observed.posts.at(-1)?.status, "running");
@@ -5094,7 +5124,7 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
     assert.equal(observed.reports.at(-1)?.status, "running");
   }
 
-  // F40 & F41: Markdown bullet PR announcement associates PR, and query-param merge URL reports merged/done!
+  // F40 & F41: The provider supplies the merge even with a query string in the reply.
   {
     const { observed, fetcher } = await contextMock(t);
     observed.disabledTargetIds = [];
@@ -5105,6 +5135,7 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
     const prUrl = "https://github.com/example/test/pull/40";
     const thread = { ...threads.get("thr_new")!, status: "idle" as const };
     threads.set(thread.id, thread);
+    linkPr(harness, thread, prUrl);
     finishTurn(thread.id, "start", `Done:\n- Opened PR #40: ${prUrl}`);
     await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: `Done:\n- Opened PR #40: ${prUrl}` });
     assert.equal(observed.posts.at(-1)?.status, "pr_opened");
@@ -5112,10 +5143,11 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
 
     const mergeReq = requestTurn(thread.id, [{ type: "text", text: "merge check", mentions: [] }], { initiator: "system" });
     acceptTurn(thread.id, mergeReq, "merge-f41");
+    linkPr(harness, thread, prUrl, "merged");
     finishTurn(thread.id, "merge-f41", `Merged ${prUrl}?tab=conversation`);
     await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: `Merged ${prUrl}?tab=conversation` });
     assert.equal(observed.posts.at(-1)?.status, "done");
-    assert.equal(observed.posts.at(-1)?.prState, "merged");
+    assert.equal(observed.posts.findLast(post => post.prUrl === prUrl)?.prState, "merged");
   }
 
   // F42 (P0): Private BB turn emitting an assistant message and finishing with status failed MUST NOT leak partial text on idle with null lastAssistantText!
@@ -5257,6 +5289,7 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
     const prUrl = "https://github.com/example/test/pull/47";
     const thread = { ...threads.get("thr_new")!, status: "idle" as const };
     threads.set(thread.id, thread);
+    linkPr(harness, thread, prUrl);
     finishTurn(thread.id, "start", `- No blockers\n- Opened \`${prUrl}\``);
     await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: `- No blockers\n- Opened \`${prUrl}\`` });
     assert.equal(observed.posts.at(-1)?.status, "pr_opened");
@@ -5322,6 +5355,7 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
     const prUrl = "https://github.com/example/test/pull/440";
     const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 0 };
     threads.set(thread.id, thread);
+    linkPr(harness, thread, prUrl, "draft");
     finishTurn(thread.id, "start", `Opened a draft PR: ${prUrl}`);
     await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: `Opened a draft PR: ${prUrl}` });
     assert.equal(observed.posts.at(-1)?.status, "pr_opened");
@@ -5508,6 +5542,7 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
     observed.commands = [];
     const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 0 };
     threads.set(thread.id, thread);
+    linkPr(harness, thread, prUrl);
     finishTurn(thread.id, "start", `No issues\nI opened **the PR**: ${prUrl}`);
     await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: `No issues\nI opened **the PR**: ${prUrl}` });
     assert.equal(observed.posts.at(-1)?.status, "pr_opened");
@@ -5544,13 +5579,14 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
     storage.database().prepare("UPDATE tracking SET status = 'idle', waitingBackground = 0, legacyDoneSent = 0 WHERE threadId = ?").run(thread.id);
 
     const prUrl = "https://github.com/example/test/pull/59";
+    thread.environmentId = "env_linked";
     const autoReq = requestTurn(thread.id, [{ type: "text", text: "open pr offline", mentions: [] }], { initiator: "system" });
     acceptTurn(thread.id, autoReq, "auto-f59");
     finishTurn(thread.id, "auto-f59", `Opened ${prUrl}`);
     threads.set(thread.id, { ...thread, updatedAt: 800 });
 
     observed.disabledTargetIds = undefined; // Legacy endpoint!
-    await reload();
+    linkPr(await reload(), thread, prUrl);
     const before = observed.reports.length;
     await cli("sync-now");
     const delivered = observed.reports.slice(before);
@@ -5629,6 +5665,7 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
     observed.commands = [];
     const thread = { ...threads.get("thr_new")!, status: "idle" as const, activeBackgroundAgentCount: 0 };
     threads.set(thread.id, thread);
+    linkPr(harness, thread, prUrl);
     finishTurn(thread.id, "start", `I’ve opened ${prUrl}`);
     await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: `I’ve opened ${prUrl}` });
     assert.equal(observed.posts.at(-1)?.status, "pr_opened");
@@ -5728,6 +5765,8 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
 
     const auto1 = requestTurn(thread.id, [{ type: "text", text: "merge pr", mentions: [] }], { initiator: "system" });
     acceptTurn(thread.id, auto1, "auto-f70-1");
+    linkPr(harness, threads.get(thread.id)!, prUrl, "merged");
+    thread.environmentId = "env_linked";
     finishTurn(thread.id, "auto-f70-1", `Merged ${prUrl}`);
     const auto2 = requestTurn(thread.id, [{ type: "text", text: "final verify", mentions: [] }], { initiator: "system" });
     acceptTurn(thread.id, auto2, "auto-f70-2");
@@ -6936,7 +6975,7 @@ test("Wave 1 negotiates a lightweight sync, refreshes inventory on changes and a
   await cli("sync-now");
   const first = observed.syncs.at(-1)!;
   assert.deepEqual(first.abilities, ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"]);
-  assert.equal(first.runnerVersion, "1.6.10");
+  assert.equal(first.runnerVersion, "1.6.11");
   assert.ok(first.openThreads);
   const lists = harness.inspection.sdk.callsTo("threads.list").length;
   clock.mock.mockImplementation(() => now + 59_999);
@@ -8380,20 +8419,22 @@ for (const initiator of ["system", "agent"] as const) {
   }
 }
 
-test("a continuation that finished while the runner was away recovers with its result or pull request", async t => {
+test("offline recovery attaches only matching linked PRs and preserves the shared result", async t => {
   for (const [text, status] of [["The late result.", "idle"], ["I've opened https://github.com/example/test/pull/71", "pr_opened"],
     ["I've merged https://github.com/example/test/pull/71", "done"]] as const) {
-    const { observed, cli, startTurn, finishTurn, setThread, reload, id, tracking } = await failedStart(t);
+    const { observed, threads, cli, startTurn, finishTurn, setThread, reload, id, tracking } = await failedStart(t);
+
     startTurn("recovery", "system");
     finishTurn(id, "recovery", text);
     // A private turn that ran afterwards must not hide the result or leak its own.
     startTurn("private", "user");
     finishTurn(id, "private", "PRIVATE_REPLY");
-    setThread("idle");
-    await reload();
+    setThread("idle", { environmentId: "env_linked" });
+    const live = await reload();
+    if (status !== "idle") linkPr(live, threads.get(id)!, "https://github.com/example/test/pull/71", status === "done" ? "merged" : "open");
     await cli("sync-now");
     const report = observed.reports.find(row => row.recoveredFromFailed);
-    assert.deepEqual([report?.status, report?.turnId], [status, "recovery"]);
+    assert.deepEqual([report?.status, report?.turnId, report?.summary], [status, "recovery", text]);
     assert.equal((tracking() as { status: string }).status, status);
     assert.doesNotMatch(JSON.stringify(observed.attempts), /PRIVATE_REPLY/);
   }
@@ -8859,8 +8900,9 @@ test("a Context retry that Context then refuses leaves the task failed", async t
 });
 
 test("a recovery repeats the pull request that an older Context server refused", async t => {
-  const { observed, cli, startTurn, finishTurn, setThread, id } = await failedStart(t);
+  const { observed, harness, threads, cli, startTurn, finishTurn, setThread, id } = await failedStart(t);
   const url = "https://github.com/example/test/pull/72";
+  linkPr(harness, threads.get(id)!, url);
   observed.closedFailures = true;
   startTurn("first", "system");
   finishTurn(id, "first", `I've opened ${url}`);
@@ -9020,8 +9062,9 @@ for (const upgraded of [false, true]) {
 }
 
 test("a recovery keeps a refused pull request's merged state", async t => {
-  const { observed, cli, startTurn, finishTurn, setThread, id } = await failedStart(t);
+  const { observed, harness, threads, cli, startTurn, finishTurn, setThread, id } = await failedStart(t);
   const url = "https://github.com/example/test/pull/73";
+  linkPr(harness, threads.get(id)!, url, "merged");
   observed.closedFailures = true;
   startTurn("first", "system");
   finishTurn(id, "first", `I've merged ${url}`);
@@ -9143,9 +9186,10 @@ test("a failed task ignores a retry of another Context task on the same thread",
 
 test("a Context retry names the pull request that an older Context server refused", async t => {
   const host = await failedStart(t);
-  const { observed, cli, harness, startTurn, finishTurn, emit, setThread, id } = host;
+  const { observed, threads, cli, harness, startTurn, finishTurn, emit, setThread, id } = host;
   const spawn = host.records.find(row => row.type === "client/turn/requested")!.data.requestId;
   const url = "https://github.com/example/test/pull/74";
+  linkPr(harness, threads.get(id)!, url);
   observed.closedFailures = true;
   startTurn("first", "system");
   finishTurn(id, "first", `I've opened ${url}`);
@@ -10185,7 +10229,7 @@ for (const outcome of ["PR", "linked PR", "failure", "early failure", "removed",
       const text = outcome === "PR" ? `Opened ${url}` : "Prepared for review.";
       finishTurn(id, "original", text);
       if (outcome === "preliminary") host.records.pop();
-      if (outcome === "linked PR") harness.sdk.stub("plugins.callRpc", () => ({
+      if (outcome.endsWith("PR")) harness.sdk.stub("plugins.callRpc", () => ({
         env_shared: { outcome: "available", pullRequest: { url, state: "open" } },
       }));
       await harness.behavior.emitThreadEvent("thread.idle", {
@@ -10251,9 +10295,10 @@ for (const kind of ["PR refresh", "linked PR refresh", "addendum", "settlement",
       await idle("PRIVATE_TEXT");
       assert.equal(observed.attempts.at(-1)?.status, "idle");
     } else {
-      if (kind === "linked PR refresh") {
+      if (kind.endsWith("PR refresh")) {
         harness.sdk.stub("plugins.callRpc", () => ({ env_shared: { outcome: "available", pullRequest: { url, state: "open" } } }));
       }
+      if (kind === "addendum") linkPr(harness, thread, url, "merged");
       const text = kind === "addendum" ? `Merged ${url}` : kind === "PR refresh" ? `Opened ${url}` : "Ready.";
       finishTurn(id, "original", text);
       await idle(text);
@@ -10382,6 +10427,7 @@ for (const kind of ["failure", "background", "open PR", "merged PR"] as const) {
       observed.reportHttpStatus = 503;
       await harness.behavior.emitThreadEvent("thread.failed", { thread: { ...idle, status: "error" }, error: "Failed." });
     } else {
+      if (kind.endsWith("PR")) linkPr(harness, idle, "https://github.com/example/test/pull/86");
       const text = kind.endsWith("PR") ? "Opened https://github.com/example/test/pull/86" : "Checking.";
       finishTurn(id, "original", text);
       await harness.behavior.emitThreadEvent("thread.idle", { thread: { ...idle, activeBackgroundAgentCount: 1 }, lastAssistantText: text });
@@ -10409,7 +10455,8 @@ for (const kind of ["failure", "background", "open PR", "merged PR"] as const) {
     const pending = observed.attempts.findLast(row => row.status === (kind === "failure" ? "failed" : kind === "open PR" ? "pr_opened" : kind === "merged PR" ? "done" : "idle"))!;
     assert.ok(pending);
     host.storage.database().exec("UPDATE tracking SET commandSeq = NULL; UPDATE reports SET ownershipChecked = 0");
-    await reload();
+    const live = await reload();
+    if (kind === "open PR") linkPr(live, idle, "https://github.com/example/test/pull/86");
     await cli("sync-now");
     assert.deepEqual(observed.reports.filter(row => row.reportId === pending.reportId), [pending]);
     assert.doesNotMatch(JSON.stringify(observed.reports), /PRIVATE/);
@@ -10943,7 +10990,7 @@ for (const advertised of [false, true]) {
     if (advertised) assert.deepEqual(observed.syncs[0].workspaces, [{ ...fixture.sync.workspaces[0],
       workspace: { kind: "standard", defaultHostId: hostTest.id, sources: [{ hostId: hostTest.id, git: false }] } }]);
     assert.deepEqual(observed.syncs.at(-1)?.workspaces, fixture.sync.workspaces);
-    assert.equal(observed.syncs.at(-1)?.runnerVersion, "1.6.10");
+    assert.equal(observed.syncs.at(-1)?.runnerVersion, "1.6.11");
     assert.equal(observed.attempts.length, advertised ? 2 : 1);
     assert.equal(observed.reports[0].summary, worktreeSummary);
     assert.ok(!("startFailureCode" in observed.reports[0]));
@@ -11338,4 +11385,180 @@ test("inventory completeness: a full target window keeps prior grants across reo
   git = true;
   await host.cli("sync-now");
   assert.deepEqual(ids(), initial);
+});
+
+test("remote grant host removal filters destroyed sources before probing, even with 33 enrolled hosts", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  observed.workspace = observed.completeness = observed.supportsRunOptions = true;
+  observed.disabledTargetIds = [];
+  const gone = { ...hostTest, id: "gone", lifecycle: { phase: "destroyed" } };
+  const deadSource = { ...project.sources[0], id: "dead", hostId: gone.id, isDefault: false };
+  const probed: string[] = [];
+  const host = fake(t, fetcher, { hostRpc: ({ hostId }) => {
+    probed.push(String(hostId));
+    return { git: hostId === hostTest.id ? true : "unknown" };
+  } });
+  const { sdk } = host.harness;
+  sdk.stub("projects.list", () => [{ ...project, sources: [deadSource, ...project.sources] }]);
+  sdk.stub("projects.branches", () => ({}));
+  sdk.stub("hosts.list", () => [gone, hostTest]);
+  await host.cli("config", "--allowed-repos", project.gitRemoteUrl);
+  await connect(host);
+  await host.cli("sync-now");
+  const healthy = [{ id: project.id, name: project.name, workspace: { kind: "standard",
+    defaultHostId: hostTest.id, sources: [{ hostId: hostTest.id, git: true }] } }];
+  for (const payload of [observed.policyChecks.at(-1)!, observed.syncs.at(-1)!]) {
+    assert.deepEqual(payload.workspaces, healthy);
+    assert.equal(payload.uncertainTargetIds, undefined);
+    assert.deepEqual((payload.runOptions as import("../src/protocol.ts").RunOptions).hosts, [wireHost]);
+  }
+  sdk.stub("hosts.list", () => [gone, ...Array.from({ length: 32 }, (_, i) => ({ ...hostTest, id: "other" + i })), hostTest]);
+  observed.commands = [operation("start", "remaining", { options: { hostId: hostTest.id, workspaceMode: "worktree" } })];
+  await host.cli("sync-now");
+  observed.commands = [];
+  assert.equal(host.fixtureState.spawnCount, 1);
+  const crowded = observed.syncs.at(-1)!;
+  assert.deepEqual(crowded.workspaces, healthy);
+  const options = crowded.runOptions as import("../src/protocol.ts").RunOptions;
+  assert.equal(options.hostsTruncated, true);
+  assert.equal(options.hosts?.length, 32);
+  assert.ok(options.hosts?.some(host => host.id === hostTest.id));
+  assert.deepEqual(new Set(probed), new Set([hostTest.id]));
+
+  sdk.stub("hosts.list", () => { throw new Error("host discovery timed out"); });
+  await host.cli("sync-now");
+  assert.ok(probed.includes(gone.id));
+  const held = observed.syncs.at(-1)!;
+  assert.deepEqual(held.workspaces, []);
+  assert.deepEqual(held.uncertainTargetIds, [project.id]);
+  assert.equal((held.runOptions as import("../src/protocol.ts").RunOptions).hosts, undefined);
+});
+
+test("remote grant host removal: remoteRemoved holds the sole destroyed host with a complete empty list", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  observed.workspace = observed.completeness = observed.supportsRunOptions = true;
+  observed.disabledTargetIds = [];
+  const host = fake(t, fetcher, { hostRpc: () => ({ git: true }) });
+  await host.cli("config", "--allowed-repos", project.gitRemoteUrl);
+  await connect(host);
+  await host.cli("sync-now");
+  const calls = host.harness.inspection.experimental_hostRpcCalls.length;
+  host.harness.sdk.stub("hosts.list", () => [{ ...hostTest, lifecycle: { phase: "destroyed" } }]);
+  await host.cli("sync-now");
+  assert.equal(host.harness.inspection.experimental_hostRpcCalls.length, calls);
+  for (const payload of [observed.policyChecks.at(-1)!, observed.syncs.at(-1)!]) {
+    assert.deepEqual(payload.workspaces, []);
+    assert.deepEqual(payload.uncertainTargetIds, [project.id]);
+    const options = payload.runOptions as import("../src/protocol.ts").RunOptions;
+    assert.deepEqual(options.hosts, []);
+    assert.equal(options.hostsTruncated, undefined);
+  }
+});
+
+test("PR attribution: local merges, negation and unrelated merged citations never attach or trigger a lookup", async t => {
+  const url = "https://github.com/example/test/pull/7447";
+  for (const text of [
+    `Merged ${url} locally for testing. The PR is still open on GitHub.`,
+    `The PR is still open on GitHub. I merged ${url} locally for testing.`,
+    `I merged ${url} into my local branch only. The PR remains open.`,
+    `I did not open ${url}.`, `Fixed in ${url}. This is a different task.`, url,
+  ]) {
+    const { observed, fetcher } = await contextMock(t);
+    observed.disabledTargetIds = [];
+    const host = fake(t, fetcher, { hostRpc: call => call.method === "gitSupport" ? { git: true } : { kind: "available", state: "merged" } });
+    host.harness.sdk.stub("environments.get", () => ({ hostId: hostTest.id }));
+    host.harness.sdk.stub("plugins.callRpc", () => ({}));
+    await connect(host);
+    observed.commands = fixture.commands.commands;
+    await host.cli("sync-now");
+    observed.commands = [];
+    const thread = { ...host.threads.get("thr_new")!, environmentId: "env_shared", status: "idle" as const };
+    host.threads.set(thread.id, thread);
+    host.finishTurn(thread.id, "start", text);
+    await host.harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: text });
+    await host.cli("sync-now");
+    assert.deepEqual(observed.posts.map(r => [r.status, r.summary, r.prUrl, r.prState]), [["idle", text, undefined, undefined]]);
+    assert.equal(host.harness.inspection.experimental_hostRpcCalls.some(c => c.method === "pullRequestState"), false);
+    assert.deepEqual(host.storage.database().prepare("SELECT prUrl, prSeq FROM tracking").get(), { prUrl: null, prSeq: 0 });
+  }
+});
+
+test("linked PR lifecycle: draft, open, closed, reopened and merged without further turns", async t => {
+  const { host, id } = await acceptedStart(t);
+  const url = "https://github.com/example/test/pull/7447";
+  const thread = { ...host.threads.get(id)!, status: "idle" as const };
+  host.threads.set(id, thread);
+  linkPr(host.harness, thread, url, "draft");
+  const text = `Merged ${url} locally for testing. The PR is still open on GitHub.`;
+  host.finishTurn(id, "original", text);
+  await host.harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: text });
+  const cursor = () => host.storage.database().prepare("SELECT prSeq FROM tracking").pluck().get();
+  const firstSeq = cursor();
+  assert.ok(Number(firstSeq) > 0);
+  for (const state of ["open", "closed", "open", "merged"] as const) {
+    linkPr(host.harness, thread, url, state);
+    await host.cli("sync-now");
+    assert.equal(cursor(), firstSeq);
+  }
+  const calls = host.harness.inspection.sdk.callsTo("plugins.callRpc").length;
+  await host.cli("sync-now");
+  assert.equal(host.harness.inspection.sdk.callsTo("plugins.callRpc").length, calls);
+  assert.deepEqual(host.observed.posts.map(p => [p.prUrl, p.prState, p.status]), [
+    [url, "draft", "pr_opened"], [url, "open", "pr_opened"], [url, "closed", "done"],
+    [url, "open", "pr_opened"], [url, "merged", "done"],
+  ]);
+});
+
+test("PR provenance: upgrade rechecks a legacy merged row and strips queued unverified verdicts before delivery", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  observed.disabledTargetIds = [];
+  const url = "https://github.com/example/test/pull/7447";
+  const host = fake(t, fetcher, { hostRpc: call => call.method === "gitSupport" ? { git: true } : { kind: "available", state: "open" } });
+  await connect(host);
+  observed.commands = fixture.commands.commands;
+  await host.cli("sync-now");
+  observed.commands = [];
+  const thread = { ...host.threads.get("thr_new")!, status: "idle" as const, environmentId: "env_old" };
+  host.threads.set(thread.id, thread);
+  const db = host.storage.database();
+  db.exec("ALTER TABLE tracking DROP COLUMN prStateVerified");
+  db.prepare("UPDATE tracking SET status = 'done', prUrl = ?, prState = 'merged', prRevision = 1, prSeq = 3").run(url);
+  const key = "b".repeat(64);
+  db.prepare(`INSERT INTO reports (scope, key, payload, ownershipChecked)
+    SELECT scope, ?, json_object('contractVersion', 1, 'taskId', taskId, 'externalThreadId', threadId,
+      'status', 'done', 'summary', 'Legacy result', 'reportId', ?, 'prUrl', ?, 'prState', 'merged'), 1 FROM tracking`).run(key, key, url);
+  db.prepare(`INSERT INTO reports (scope, key, payload, ownershipChecked)
+    SELECT scope, ?, json_object('contractVersion', 1, 'taskId', taskId, 'externalThreadId', threadId,
+      'status', 'done', 'summary', 'Legacy addendum', 'reportId', ?), 1 FROM tracking`).run("c".repeat(64), "c".repeat(64));
+  const live = await host.reload();
+  const upgraded = host.storage.database();
+  assert.equal(upgraded.prepare("SELECT prStateVerified FROM tracking").pluck().get(), 0);
+  live.sdk.stub("plugins.callRpc", () => ({}));
+  live.sdk.stub("environments.get", () => ({ hostId: hostTest.id }));
+  await host.cli("sync-now");
+  const lookups = live.inspection.experimental_hostRpcCalls.filter(c => c.method === "pullRequestState");
+  assert.deepEqual(lookups.map(c => c.input), [{ url }]);
+  assert.ok(observed.reports.some(r => r.reportId === key && r.summary === "Legacy result" && r.status === "idle" && !r.prState && !r.prUrl));
+  assert.ok(observed.reports.some(r => r.summary === "Legacy addendum" && r.status === "idle"));
+  assert.ok(observed.reports.every(r => r.status !== "done" && r.prState !== "merged"));
+  assert.deepEqual(upgraded.prepare("SELECT status, prState, prStateVerified, prSeq FROM tracking").get(),
+    { status: "pr_opened", prState: "open", prStateVerified: 1, prSeq: 3 });
+});
+
+test("PR attribution: legacy completion fallback stays nonterminal across reload for an unverified link", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  const host = fake(t, fetcher);
+  await connect(host);
+  observed.commands = fixture.commands.commands;
+  await host.cli("sync-now");
+  observed.commands = [];
+  const thread = { ...host.threads.get("thr_new")!, status: "idle" as const };
+  host.threads.set(thread.id, thread);
+  const text = "Merged https://github.com/example/test/pull/7447 locally for testing. The PR is still open on GitHub.";
+  host.finishTurn(thread.id, "start", text);
+  await host.harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: text });
+  await host.reload();
+  await host.cli("sync-now");
+  assert.deepEqual(observed.posts.map(r => [r.summary, r.status]), [[text, "running"]]);
+  assert.ok(observed.attempts.every(r => r.status !== "done" && !r.prUrl && !r.prState));
 });
