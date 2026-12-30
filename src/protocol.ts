@@ -41,6 +41,8 @@ const startOptions = executionOptions.extend({
 });
 export const runOptionModelLimit = 100;
 export const runOptionNameLimit = 120;
+export const hostLimit = 32;
+export const targetLimit = 100;
 const runOptions = z.strictObject({
   models: z.array(z.strictObject({
     id: runOptionId,
@@ -55,7 +57,8 @@ const runOptions = z.strictObject({
       values: z.array(runOptionId).min(1).max(16).optional(),
     }).refine(option => (option.kind === "select") === !!option.values)).max(12).optional(),
   })).max(runOptionModelLimit).optional(),
-  hosts: z.array(z.strictObject({ id, name, online: z.boolean().optional() })).max(32).optional(),
+  hosts: z.array(z.strictObject({ id, name, online: z.boolean().optional() })).max(hostLimit).optional(),
+  hostsTruncated: z.boolean().optional(),
   priorityChain: priorityChain.optional(), resolvedDefault: executionOptions.optional(),
   supportsServiceTier: z.boolean().optional(), supportsWorkspaceMode: z.boolean().optional(),
   supportsPlan: z.boolean().optional(), supportsFork: z.boolean().optional(),
@@ -81,7 +84,7 @@ const workspace = z.strictObject({
     kind: z.enum(["standard", "personal"]),
     defaultHostId: id.optional(),
     sources: z.array(z.strictObject({ hostId: id, git: z.union([z.boolean(), z.literal("unknown")]) }))
-      .max(32).refine(rows => new Set(rows.map(row => row.hostId)).size === rows.length).optional(),
+      .max(hostLimit).refine(rows => new Set(rows.map(row => row.hostId)).size === rows.length).optional(),
   }).optional(),
 });
 const openThread = z.strictObject({
@@ -111,7 +114,8 @@ export const syncInput = z.strictObject({
   runnerVersion: bounded(64).optional(),
   abilities: z.array(z.enum(["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"])).max(6).optional(),
   waitMs: epoch.max(20_000).optional(), claimOnly: z.boolean().optional(),
-  workspaces: z.array(workspace).max(100).optional(),
+  workspaces: z.array(workspace).max(targetLimit).optional(),
+  uncertainTargetIds: z.array(id).max(targetLimit).optional(),
   openThreads: advertisedThreads(extendedThreadLimit).optional(),
   runOptions: runOptions.optional(),
   threadDirectoryPage: z.strictObject({
@@ -119,7 +123,7 @@ export const syncInput = z.strictObject({
   }).optional(),
   claimLimit: z.number().int().min(0).max(20),
 }).refine(input => input.claimOnly
-  ? !input.workspaces && !input.openThreads && !input.runOptions && !input.threadDirectoryPage
+  ? !input.workspaces && !input.uncertainTargetIds && !input.openThreads && !input.runOptions && !input.threadDirectoryPage
   : !!input.workspaces && new Set(input.workspaces.map(item => item.id)).size === input.workspaces.length);
 const commandFields = {
   outboxId: id,

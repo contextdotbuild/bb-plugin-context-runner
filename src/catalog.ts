@@ -1,6 +1,6 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { bounded } from "./policy.ts";
-import { reasoningLevelOption, runOptionId, runOptionModelLimit, runOptionNameLimit,
+import { hostLimit, reasoningLevelOption, runOptionId, runOptionModelLimit, runOptionNameLimit,
   type PriorityChain, type RunOptions } from "./protocol.ts";
 
 type Sdk = BbPluginApi["sdk"];
@@ -63,7 +63,7 @@ function describe(providerId: string, entry: Descriptor, tiers?: { id: string }[
   };
 }
 
-export async function discover(sdk: Sdk, config: Defaults, parent: AbortSignal) {
+export async function discover(sdk: Sdk, config: Defaults, parent: AbortSignal, preferredHostIds?: ReadonlySet<string>) {
   const signal = AbortSignal.any([parent, AbortSignal.timeout(2500)]);
   const [all, machines] = await Promise.all([
     Promise.resolve().then(() => sdk.providers.list({ signal })).catch(() => undefined),
@@ -96,11 +96,15 @@ export async function discover(sdk: Sdk, config: Defaults, parent: AbortSignal) 
   }
   const selected = resolved && models.findIndex(m => m.id === resolved.model && m.providerId === resolved.providerId);
   if (selected !== undefined && selected >= runOptionModelLimit) models.unshift(...models.splice(selected, 1));
-  const hosts = machines?.filter(h => h.lifecycle?.phase !== "destroyed" && h.id && h.id.length <= 256)
-    .slice(0, 32).map(h => ({ id: h.id, name: bounded(h.name, 256) || h.id, online: h.status === "connected" }));
+  // Only the complete SDK result can establish enrollment. Bound the wire copy separately.
+  const allHosts = machines?.filter(h => h.lifecycle?.phase !== "destroyed")
+    .map(h => ({ id: h.id, name: bounded(h.name, 256) || h.id, online: h.status === "connected" }));
+  const hostsTruncated = allHosts !== undefined && allHosts.length > hostLimit;
+  const rank = (h: { id: string; online: boolean }) => (h.online ? 2 : 0) + Number(preferredHostIds?.has(h.id) ?? false);
+  const hosts = hostsTruncated ? allHosts.slice().sort((a, b) => rank(b) - rank(a)).slice(0, hostLimit) : allHosts;
   const resolvedDefault: NonNullable<RunOptions["resolvedDefault"]> = Object.fromEntries(
     Object.entries(resolved ?? defaults).filter(([, value]) => value !== undefined));
-  return { models: models.slice(0, runOptionModelLimit), hosts, priorityChain, resolvedDefault };
+  return { models: models.slice(0, runOptionModelLimit), allHosts, hosts, hostsTruncated, priorityChain, resolvedDefault };
 }
 
 

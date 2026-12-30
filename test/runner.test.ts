@@ -72,6 +72,7 @@ async function contextMock(t: TestContext, origin = staging) {
     legacySummaryServer: false,
     strictLegacy: false,
     supportsRunOptions: false,
+    completeness: false,
     workspace: false,
     startFailure: false,
     rejectWorkspace: false,
@@ -175,7 +176,9 @@ async function contextMock(t: TestContext, origin = staging) {
         workspaces: { items: { properties: observed.workspace ? { workspace: { type: "object" } } : {} } },
         ...(observed.disabledTargetIds !== undefined ? { openThreads: { items: { properties: { targetId: { type: "string" } } } } } : {}),
         ...(observed.directoryRequest ? { threadDirectoryPage: { type: "object" } } : {}),
-        ...(observed.supportsRunOptions ? { runOptions: { type: "object" } } : {}),
+        ...(observed.completeness ? { uncertainTargetIds: { type: "array" } } : {}),
+        ...(observed.supportsRunOptions ? { runOptions: { type: "object",
+          properties: observed.completeness ? { hostsTruncated: { type: "boolean" } } : {} } } : {}),
         ...(observed.forbidsRunOptions ? { runOptions: false } : {}),
         ...(observed.legacyRunOptions ? { runOptions: { type: "object", additionalProperties: false,
           properties: { supportsReasoningLevel: { type: "boolean" }, supportsBaseBranch: { type: "boolean" } },
@@ -340,6 +343,8 @@ const project = {
   sources: [{ id: "source", path: "/code/repo", hostId: "host_test", projectId: "proj_test", isDefault: true,
     createdAt: 0, updatedAt: 0, type: "local_path" as const }],
 };
+const hostTest = { id: "host_test", name: "Test", status: "connected" };
+const wireHost = { id: hostTest.id, name: hostTest.name, online: true };
 function fake(t: TestContext, fetcher: Fetch, options: {
   pluginId?: string; appUrl?: string | null; extraProjects?: typeof project[];
   hostRpc?: NonNullable<Parameters<typeof createFakePluginHost>[0]>["experimental_callHostRpc"];
@@ -404,7 +409,7 @@ function fake(t: TestContext, fetcher: Fetch, options: {
     loopbackBaseUrl: "http://127.0.0.1:38886",
     dataDir, experimental_callHostRpc: options.hostRpc,
     sdk: {
-      hosts: { list: async () => [] },
+      hosts: { list: async () => [hostTest] },
       projects: {
         list: async () => {
           if (fixtureState.unavailableProjects) throw new Error("Synthetic project inventory failure.");
@@ -525,8 +530,8 @@ test("headless dynamically registers a public client, binds PKCE to the runner, 
   assert.equal(grant.get("code"), code);
   assert.equal(grant.get("resource"), runnerUrl);
   await cli("sync-now");
-  assert.deepEqual(observed.syncs[0], { ...fixture.sync, runnerVersion: "1.6.9", abilities: ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"] });
-  assert.equal(observed.clientVersion, "1.6.9");
+  assert.deepEqual(observed.syncs[0], { ...fixture.sync, runnerVersion: "1.6.10", abilities: ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"] });
+  assert.equal(observed.clientVersion, "1.6.10");
   observed.acceptedAccess = refreshedAccess;
   observed.rotatedRefresh = rotatedRefresh;
   await cli("sync-now");
@@ -542,7 +547,7 @@ test("headless dynamically registers a public client, binds PKCE to the runner, 
   assert.equal(observed.grants[2].get("refresh_token"), rotatedRefresh);
   assert.equal(observed.mcpHeaders.at(-1)?.bearer, `Bearer ${observed.acceptedAccess}`);
   const status = await cli("status");
-  assert.equal(JSON.parse(status).runnerVersion, "1.6.9");
+  assert.equal(JSON.parse(status).runnerVersion, "1.6.10");
   assert.equal(JSON.parse(status).runnerUrl, runnerUrl);
   assert.equal(JSON.parse(status).advertisedTargets, 1);
   const logs = firstLogs + JSON.stringify(harness.logEntries);
@@ -1102,6 +1107,7 @@ test("a Git remote allowlist does not authorize an aggregate workspace without a
   const mixed = { ...all, id: "proj_mixed", sources: [...project.sources, { ...all.sources[0], hostId: "host_other" }] };
   const offline = { ...project, id: "proj_offline", name: "Offline" };
   const timedOut = { ...project, id: "proj_timed_out", name: "Timed out" };
+  observed.completeness = true;
   const { harness, cli, finish } = fake(t, fetcher, { extraProjects: [all, mixed, offline, timedOut] });
   harness.sdk.stub("projects.branches", ({ projectId, hostId }: { projectId: string; hostId: string }) => {
     if (projectId === offline.id || projectId === timedOut.id) {
@@ -1207,7 +1213,7 @@ test("advertises bounded reasoning and models from the public SDK and applies ev
   assert.deepEqual(runOptions, {
     supportsModel: true, supportsProviderId: true, supportsReasoningLevel: true, supportsBaseBranch: true,
     supportsPlan: true, supportsFork: true, supportsWorkspaceMode: true, supportsServiceTier: true,
-    hosts: [], priorityChain: [], resolvedDefault: { providerId: "default-provider", model: "default-model", reasoningLevel: "low" },
+    hosts: [wireHost], priorityChain: [], resolvedDefault: { providerId: "default-provider", model: "default-model", reasoningLevel: "low" },
     models: [
       { id: "default-model", providerId: "default-provider", defaultReasoningLevel: "low", reasoningLevels: ["low"] },
       { id: "acme/model-v1", providerId: "acp-custom", name: "Acme model", reasoningLevels: ["high", "xhigh", "max"], defaultReasoningLevel: "high" },
@@ -1270,7 +1276,7 @@ test("advertises capability flags when the public catalog is unavailable, and om
   host.harness.sdk.stub("providers.list", async () => { throw new Error("synthetic catalog failure"); });
   await host.cli("sync-now");
   assert.deepEqual(observed.syncs.at(-1)?.runOptions, { supportsModel: true, supportsProviderId: true, supportsReasoningLevel: true, supportsBaseBranch: true,
-    supportsFork: true, supportsPlan: true, supportsServiceTier: true, supportsWorkspaceMode: true, priorityChain: [], hosts: [],
+    supportsFork: true, supportsPlan: true, supportsServiceTier: true, supportsWorkspaceMode: true, priorityChain: [], hosts: [wireHost],
     resolvedDefault: {} });
   assert.equal(host.harness.inspection.sdk.callsTo("providers.list").length, 1);
 });
@@ -1316,7 +1322,7 @@ test("a known unavailable configured provider is excluded from advertised models
   await connect(host);
   await host.cli("sync-now");
   assert.deepEqual(observed.syncs.at(-1)?.runOptions, { supportsModel: true, supportsProviderId: true, supportsReasoningLevel: true, supportsBaseBranch: true,
-    supportsFork: true, supportsPlan: true, supportsServiceTier: true, supportsWorkspaceMode: true, priorityChain: [], hosts: [],
+    supportsFork: true, supportsPlan: true, supportsServiceTier: true, supportsWorkspaceMode: true, priorityChain: [], hosts: [wireHost],
     resolvedDefault: { providerId: "offline", model: "offline-model" } });
   assert.equal(host.harness.inspection.sdk.callsTo("providers.models").length, 0);
 });
@@ -6930,7 +6936,7 @@ test("Wave 1 negotiates a lightweight sync, refreshes inventory on changes and a
   await cli("sync-now");
   const first = observed.syncs.at(-1)!;
   assert.deepEqual(first.abilities, ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"]);
-  assert.equal(first.runnerVersion, "1.6.9");
+  assert.equal(first.runnerVersion, "1.6.10");
   assert.ok(first.openThreads);
   const lists = harness.inspection.sdk.callsTo("threads.list").length;
   clock.mock.mockImplementation(() => now + 59_999);
@@ -7608,9 +7614,10 @@ test("Wave 2 catalogs 100 models, session controls and enrolled hosts and resolv
     { id: "disabled", available: true, enabled: false }, { id: "codex", available, family: "openai" },
     { id: "agent", available: true, family: "anthropic" },
   ]);
-  sdk.stub("hosts.list", () => Array.from({ length: 35 }, (_, i) => ({
-    id: "host_" + i, name: "Host " + i, status: i ? "disconnected" : "connected",
-  })));
+  observed.completeness = true;
+  sdk.stub("hosts.list", () => [hostTest, ...Array.from({ length: 34 }, (_, i) => ({
+    id: "host_" + i, name: "Host " + i, status: "disconnected",
+  }))]);
   sdk.stub("providers.models", ({ providerId }: { providerId: string }) => ({
     models: Array.from({ length: providerId === "agent" ? 1 : 104 }, (_, i) => ({
       model: providerId === "agent" ? "opus-1" : "astra-" + i, displayName: "Model " + i,
@@ -7631,7 +7638,8 @@ test("Wave 2 catalogs 100 models, session controls and enrolled hosts and resolv
   const options = observed.syncs.at(-1)!.runOptions as import("../src/protocol.ts").RunOptions;
   assert.equal(options.models?.length, 100);
   assert.equal(options.hosts?.length, 32);
-  assert.deepEqual(options.hosts?.[0], { id: "host_0", name: "Host 0", online: true });
+  assert.deepEqual(options.hosts?.[0], wireHost);
+  assert.equal(options.hostsTruncated, true);
   assert.equal(options.hosts?.[1].online, false);
   assert.deepEqual(options.models?.[9].reasoningLevels, ["max", "custom:1"]);
   assert.deepEqual(options.models?.[9].serviceTiers, ["default", "fast"]);
@@ -10680,7 +10688,6 @@ for (const scenario of ["waiting", "recovering"] as const) {
 }
 
 const notGit = () => { throw Object.assign(new Error("Folder"), { code: "not_git_repo" }); };
-const hostTest = { id: "host_test", name: "Test", status: "connected" };
 const worktreeSummary = "A Git checkout is required to use a Git worktree.";
 
 for (const [name, git, options, expected] of [
@@ -10936,7 +10943,7 @@ for (const advertised of [false, true]) {
     if (advertised) assert.deepEqual(observed.syncs[0].workspaces, [{ ...fixture.sync.workspaces[0],
       workspace: { kind: "standard", defaultHostId: hostTest.id, sources: [{ hostId: hostTest.id, git: false }] } }]);
     assert.deepEqual(observed.syncs.at(-1)?.workspaces, fixture.sync.workspaces);
-    assert.equal(observed.syncs.at(-1)?.runnerVersion, "1.6.9");
+    assert.equal(observed.syncs.at(-1)?.runnerVersion, "1.6.10");
     assert.equal(observed.attempts.length, advertised ? 2 : 1);
     assert.equal(observed.reports[0].summary, worktreeSummary);
     assert.ok(!("startFailureCode" in observed.reports[0]));
@@ -11105,4 +11112,230 @@ test("healthy policy traffic cannot mask failed claims past ten minutes and reco
   await host.cli("sync-now");
   assert.equal(host.fixtureState.spawnCount, 1);
   assert.equal(observed.reports.length, 1);
+});
+
+test("inventory completeness: remoteGood -> remoteUnknown -> remoteRestored preserves authorization boundaries", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  observed.workspace = observed.completeness = observed.wave1 = observed.supportsRunOptions = true;
+  observed.disabledTargetIds = [];
+  let git: boolean | "unknown" = true;
+  const host = fake(t, fetcher, { hostRpc: () => ({ git }) });
+  host.harness.sdk.stub("projects.branches", () => ({ checkout: { kind: "unknown", reason: "PRIVATE_STDERR" } }));
+  await host.cli("config", "--allowed-repos", project.gitRemoteUrl);
+  await connect(host);
+  await host.cli("sync-now");
+  const verified = [{ id: project.id, name: project.name, workspace: { kind: "standard",
+    defaultHostId: hostTest.id, sources: [{ hostId: hostTest.id, git: true }] } }];
+  function check(workspaces: object[], uncertainTargetIds?: string[]) {
+    for (const payload of [observed.policyChecks.at(-1)!, observed.syncs.at(-1)!]) {
+      assert.deepEqual(payload.workspaces, workspaces);
+      assert.deepEqual(payload.uncertainTargetIds, uncertainTargetIds);
+      assert.doesNotMatch(JSON.stringify(payload), /PRIVATE_STDERR|\/code\/repo|example\/test\.git/);
+    }
+  }
+  check(verified);
+  git = "unknown";
+  await host.cli("sync-now");
+  check([], [project.id]);
+  assert.deepEqual(observed.syncs.at(-1)?.openThreads, []);
+  observed.commands = [operation("start", "remote", { options: { workspaceMode: "worktree" } })];
+  const stale = await host.run("sync-now");
+  assert.match(stale.stderr!, /outside the runner's current targets/);
+  check([], [project.id]);
+  assert.equal(host.fixtureState.spawnCount, 0);
+  assert.deepEqual(observed.attempts, []);
+  git = true;
+  await host.cli("sync-now");
+  check(verified);
+  await host.cli("sync-now");
+  assert.equal(host.fixtureState.spawnCount, 1);
+  observed.commands = [];
+  git = false;
+  await host.cli("sync-now");
+  check([]);
+  git = "unknown";
+  await host.cli("config", "--allowed-repos", "proj_other");
+  await host.cli("sync-now");
+  check([]);
+});
+
+test("inventory completeness: remote grants sort uncertain IDs and let a confirmed non-Git source win", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  observed.completeness = true;
+  const host = fake(t, fetcher, { hostRpc: ({ input }) => ({
+    git: (input as { path: string }).path === "/private/folder" ? false : "unknown",
+  }) });
+  host.harness.sdk.stub("projects.branches", () => ({}));
+  host.harness.sdk.stub("projects.list", () => [
+    { ...project, id: "z" }, { ...project, id: "a" }, project,
+    { ...project, id: "changed", gitRemoteUrl: "https://example.org/other.git" },
+    { ...project, id: "mixed", sources: [...project.sources,
+      { ...project.sources[0], id: "folder", isDefault: false, path: "/private/folder" }] },
+  ]);
+  await host.cli("config", "--allowed-repos", [project.gitRemoteUrl, project.id].join(","));
+  await connect(host);
+  await host.cli("sync-now");
+  assert.deepEqual(observed.syncs.at(-1)?.uncertainTargetIds, ["a", "z"]);
+  assert.deepEqual(observed.syncs.at(-1)?.workspaces, [{ id: project.id, name: project.name }]);
+});
+
+test("inventory completeness: legacy sync holds a previously advertised grant across reload until verified", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  observed.disabledTargetIds = [];
+  let git: boolean | "unknown" = true;
+  const host = fake(t, fetcher, { hostRpc: () => ({ git }) });
+  await host.cli("config", "--allowed-repos", project.gitRemoteUrl);
+  await connect(host);
+  await host.cli("sync-now");
+  const counts = [observed.policyChecks.length, observed.syncs.length];
+  const next = await host.reload();
+  next.sdk.stub("projects.branches", () => ({}));
+  git = "unknown";
+  const deferred = await host.run("sync-now");
+  assert.match(deferred.stderr!, /could not verify all shared projects/);
+  assert.deepEqual([observed.policyChecks.length, observed.syncs.length], counts);
+  git = true;
+  await host.cli("sync-now");
+  assert.deepEqual(observed.syncs.at(-1)?.workspaces, [{ id: project.id, name: project.name }]);
+  git = false;
+  await host.cli("sync-now");
+  assert.deepEqual(observed.syncs.at(-1)?.workspaces, []);
+  git = "unknown";
+  await host.cli("sync-now");
+  assert.deepEqual(observed.syncs.at(-1)?.workspaces, []);
+  assert.ok([...observed.policyChecks, ...observed.syncs].every(row => !("uncertainTargetIds" in row)));
+});
+
+for (const completeness of [true, false]) {
+  test("inventory completeness: host 33 survives the wire limit on " + (completeness ? "current" : "legacy") + " servers", async t => {
+    const { observed, fetcher } = await contextMock(t);
+    observed.workspace = observed.wave1 = observed.supportsRunOptions = true;
+    observed.completeness = completeness;
+    observed.disabledTargetIds = [];
+    const host = fake(t, fetcher, { hostRpc: () => ({ git: true }) });
+    const others = Array.from({ length: 32 }, (_, i) => ({ ...hostTest, id: "other" + i }));
+    let crowded = false;
+    host.harness.sdk.stub("hosts.list", () => crowded ? [...others, hostTest] : [hostTest]);
+    await connect(host);
+    await host.cli("sync-now");
+    crowded = true;
+    observed.commands = [operation("start", "crowded", { options: { hostId: hostTest.id, workspaceMode: "worktree" } })];
+    await host.cli("sync-now");
+    await host.cli("sync-now");
+    assert.equal(host.fixtureState.spawnCount, 1);
+    const last = observed.syncs.at(-1)!;
+    assert.equal(last.openThreads, undefined);
+    const options = last.runOptions as import("../src/protocol.ts").RunOptions;
+    assert.equal(options.hostsTruncated, completeness ? true : undefined);
+    assert.equal(options.hosts?.length, completeness ? 32 : undefined);
+    assert.deepEqual(options.hosts?.[0], completeness ? wireHost : undefined);
+    assert.ok(!("allHosts" in options));
+    assert.deepEqual(last.workspaces, [{ id: project.id, name: project.name, workspace: { kind: "standard",
+      defaultHostId: hostTest.id, sources: [{ hostId: hostTest.id, git: true }] } }]);
+    crowded = false;
+    observed.commands = [];
+    await host.cli("sync-now");
+    const recovered = observed.syncs.at(-1)!.runOptions as typeof options;
+    assert.deepEqual(recovered.hosts, [wireHost]);
+    assert.ok(!("hostsTruncated" in recovered));
+  });
+}
+
+test("inventory completeness: overflow across 33 project hosts preserves off-page sources and dispatch", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  observed.workspace = observed.completeness = observed.supportsRunOptions = true;
+  observed.disabledTargetIds = [];
+  const host = fake(t, fetcher, { hostRpc: () => ({ git: true }) });
+  const machines = [...Array.from({ length: 32 }, (_, i) => ({ ...hostTest, id: "other" + i })), hostTest];
+  const sources = machines.map(({ id }) => ({ ...project.sources[0], hostId: id, isDefault: id === hostTest.id }));
+  host.harness.sdk.stub("hosts.list", () => machines);
+  host.harness.sdk.stub("projects.list", () => [
+    ...sources.slice(0, 32).map(source => ({ ...project, id: "project_" + source.hostId, sources: [source] })),
+    project, { ...project, id: "many", sources },
+  ]);
+  await connect(host);
+  await host.cli("sync-now");
+  observed.commands = [operation("start", "overflow", { options: { hostId: hostTest.id, workspaceMode: "worktree" } })];
+  await host.cli("sync-now");
+  for (const payload of [observed.policyChecks.at(-1)!, observed.syncs.at(-1)!]) {
+    const options = payload.runOptions as import("../src/protocol.ts").RunOptions;
+    assert.equal(options.hostsTruncated, true);
+    assert.equal(options.hosts?.length, 32);
+    assert.ok(!options.hosts?.some(host => host.id === hostTest.id));
+    const rows = payload.workspaces as import("../src/protocol.ts").Workspace[];
+    assert.deepEqual(rows[32].workspace, { kind: "standard", defaultHostId: hostTest.id,
+      sources: [{ hostId: hostTest.id, git: true }] });
+    assert.deepEqual(rows[33].workspace, { kind: "standard", defaultHostId: hostTest.id });
+  }
+  assert.equal(host.fixtureState.spawnCount, 1);
+});
+
+test("inventory completeness: default host timeout and offline retry, confirmed removal refuses", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  observed.workspace = observed.completeness = observed.supportsRunOptions = observed.startFailure = true;
+  observed.disabledTargetIds = [];
+  const host = fake(t, fetcher, { hostRpc: () => ({ git: true }) });
+  let state = "connected";
+  host.harness.sdk.stub("hosts.list", () => {
+    if (state === "timeout") throw Object.assign(new Error("PRIVATE_STDERR"), { code: "command_timeout" });
+    if (state === "removed") return [{ ...hostTest, lifecycle: { phase: "destroyed" } }];
+    return [{ ...hostTest, status: state }];
+  });
+  await connect(host);
+  await host.cli("sync-now");
+  observed.commands = [operation("start", "default", { options: { workspaceMode: "worktree" } })];
+  for (const [next, reason] of [["timeout", /could not confirm enrolled hosts/], ["disconnected", /selected host is offline/]] as const) {
+    state = next;
+    const result = await host.run("sync-now");
+    assert.match(result.stderr!, reason);
+    assert.equal(host.fixtureState.spawnCount, 0);
+    assert.deepEqual(observed.attempts, []);
+    assert.equal(host.storage.database().prepare("SELECT retryAllowed FROM claims").pluck().get(), 1);
+    const options = observed.syncs.at(-1)!.runOptions as import("../src/protocol.ts").RunOptions;
+    assert.deepEqual(options.hosts, state === "timeout" ? undefined : [{ ...wireHost, online: false }]);
+  }
+  state = "connected";
+  await host.cli("sync-now");
+  await host.cli("sync-now");
+  assert.equal(host.fixtureState.spawnCount, 1);
+  state = "removed";
+  observed.commands = [operation("start", "removed-default", { taskId: "removed", options: { workspaceMode: "worktree" } })];
+  await host.cli("sync-now");
+  for (const payload of [observed.policyChecks.at(-1)!, observed.syncs.at(-1)!]) {
+    const options = payload.runOptions as import("../src/protocol.ts").RunOptions;
+    assert.deepEqual(options.hosts, []);
+    assert.ok(!("hostsTruncated" in options));
+    assert.deepEqual(payload.workspaces, [{ id: project.id, name: project.name, workspace: { kind: "standard", sources: [] } }]);
+  }
+  assert.equal(observed.reports.at(-1)?.startFailureCode, "invalid_host");
+  assert.equal(observed.reports.at(-1)?.summary, "That host is no longer available.");
+  assert.equal(host.fixtureState.spawnCount, 1);
+});
+
+test("inventory completeness: a full target window keeps prior grants across reordering and remote recovery", async t => {
+  const { observed, fetcher } = await contextMock(t);
+  observed.completeness = true;
+  let git: boolean | "unknown" = true;
+  const host = fake(t, fetcher, { hostRpc: () => ({ git }) });
+  const other = Array.from({ length: 100 }, (_, i) => ({ ...project, id: "other" + i }));
+  let projects = [project, ...other];
+  host.harness.sdk.stub("projects.list", () => projects);
+  host.harness.sdk.stub("projects.branches", () => ({}));
+  await host.cli("config", "--allowed-repos", [project.gitRemoteUrl, ...other.map(p => p.id)].join(","));
+  await connect(host);
+  const ids = () => (observed.syncs.at(-1)!.workspaces as { id: string }[]).map(row => row.id).sort();
+  await host.cli("sync-now");
+  const initial = ids();
+  assert.equal(initial.length, 100);
+  assert.ok(initial.includes(project.id));
+  projects = [...other, project];
+  await host.cli("sync-now");
+  assert.deepEqual(ids(), initial);
+  git = "unknown";
+  await host.cli("sync-now");
+  assert.deepEqual(ids(), initial.filter(id => id !== project.id));
+  assert.deepEqual(observed.syncs.at(-1)?.uncertainTargetIds, [project.id]);
+  git = true;
+  await host.cli("sync-now");
+  assert.deepEqual(ids(), initial);
 });
