@@ -196,7 +196,8 @@ export function resolvePullRequestState(
   const url = stale ? tracked.prUrl : mentioned ?? (ownsEnvironment && candidate ? candidate.url : tracked.prUrl);
   if (!url) return;
   const linked = candidate?.url === url;
-  const state = linked ? candidate.state : tracked.prStateVerified && tracked.prUrl === url ? tracked.prState : undefined;
+  const known = tracked.prStateVerified && tracked.prUrl === url ? tracked.prState : undefined;
+  const state = linked && known !== "merged" ? candidate.state : known;
   if (!state) return;
   const changed = !tracked.prStateVerified || tracked.prUrl !== url || tracked.prState !== state || Boolean(tracked.prUnsent);
   return { url, state, changed, advancesPrSeq: !stale && (changed || linked) };

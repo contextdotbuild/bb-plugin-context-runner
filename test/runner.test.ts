@@ -536,8 +536,8 @@ test("headless dynamically registers a public client, binds PKCE to the runner, 
   assert.equal(grant.get("code"), code);
   assert.equal(grant.get("resource"), runnerUrl);
   await cli("sync-now");
-  assert.deepEqual(observed.syncs[0], { ...fixture.sync, runnerVersion: "1.6.11", abilities: ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"] });
-  assert.equal(observed.clientVersion, "1.6.11");
+  assert.deepEqual(observed.syncs[0], { ...fixture.sync, runnerVersion: "1.6.12", abilities: ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"] });
+  assert.equal(observed.clientVersion, "1.6.12");
   observed.acceptedAccess = refreshedAccess;
   observed.rotatedRefresh = rotatedRefresh;
   await cli("sync-now");
@@ -553,7 +553,7 @@ test("headless dynamically registers a public client, binds PKCE to the runner, 
   assert.equal(observed.grants[2].get("refresh_token"), rotatedRefresh);
   assert.equal(observed.mcpHeaders.at(-1)?.bearer, `Bearer ${observed.acceptedAccess}`);
   const status = await cli("status");
-  assert.equal(JSON.parse(status).runnerVersion, "1.6.11");
+  assert.equal(JSON.parse(status).runnerVersion, "1.6.12");
   assert.equal(JSON.parse(status).runnerUrl, runnerUrl);
   assert.equal(JSON.parse(status).advertisedTargets, 1);
   const logs = firstLogs + JSON.stringify(harness.logEntries);
@@ -3596,7 +3596,7 @@ test("F13, F14, F15, F16, F17, F18: recovers multiple missed continuations acros
     linkPr(harness, baseThread, prUrl);
     await harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(baseThread.id)!, lastAssistantText: `Reopened ${prUrl}` });
     assert.equal(observed.posts.at(-1)?.prState, "open");
-    assert.equal(observed.posts.at(-1)?.status, "pr_opened");
+    assert.equal(observed.posts.at(-1)?.status, "done");
 
     // F23 + F26: Automated turn with legacy system/manager/user_message followed by 22 private human turns offline.
     const mgrReq = requestTurn(baseThread.id, [{ type: "text", text: "legacy mgr check", mentions: [] }], { initiator: "system" });
@@ -3688,7 +3688,7 @@ test("F13, F14, F15, F16, F17, F18: recovers multiple missed continuations acros
     finishTurn(thread.id, "live-merge-b", `Merged ${prB}`);
     const beforeLiveMerge = observed.posts.length;
     await f51Harness.behavior.emitThreadEvent("thread.idle", { thread: threads.get(thread.id)!, lastAssistantText: `Merged ${prB}` });
-    assert.deepEqual(observed.posts.slice(beforeLiveMerge).map(p => p.prState), ["merged", undefined]);
+    assert.deepEqual(observed.posts.slice(beforeLiveMerge).map(p => [p.status, p.prState, p.summary]), [["done", "merged", `Merged ${prB}`]]);
     const beforeAgreeRecovery = observed.posts.length;
     await reload();
     await cli("sync-now");
@@ -6975,7 +6975,7 @@ test("Wave 1 negotiates a lightweight sync, refreshes inventory on changes and a
   await cli("sync-now");
   const first = observed.syncs.at(-1)!;
   assert.deepEqual(first.abilities, ["live_read", "steer", "interactions", "lifecycle", "queue_control", "settings_update"]);
-  assert.equal(first.runnerVersion, "1.6.11");
+  assert.equal(first.runnerVersion, "1.6.12");
   assert.ok(first.openThreads);
   const lists = harness.inspection.sdk.callsTo("threads.list").length;
   clock.mock.mockImplementation(() => now + 59_999);
@@ -10990,7 +10990,7 @@ for (const advertised of [false, true]) {
     if (advertised) assert.deepEqual(observed.syncs[0].workspaces, [{ ...fixture.sync.workspaces[0],
       workspace: { kind: "standard", defaultHostId: hostTest.id, sources: [{ hostId: hostTest.id, git: false }] } }]);
     assert.deepEqual(observed.syncs.at(-1)?.workspaces, fixture.sync.workspaces);
-    assert.equal(observed.syncs.at(-1)?.runnerVersion, "1.6.11");
+    assert.equal(observed.syncs.at(-1)?.runnerVersion, "1.6.12");
     assert.equal(observed.attempts.length, advertised ? 2 : 1);
     assert.equal(observed.reports[0].summary, worktreeSummary);
     assert.ok(!("startFailureCode" in observed.reports[0]));
@@ -11490,6 +11490,7 @@ test("PR attribution: local merges, negation and unrelated merged citations neve
 
 test("linked PR lifecycle: draft, open, closed, reopened and merged without further turns", async t => {
   const { host, id } = await acceptedStart(t);
+  assert.equal(host.observed.reports.at(-1)?.status, "running");
   const url = "https://github.com/example/test/pull/7447";
   const thread = { ...host.threads.get(id)!, status: "idle" as const };
   host.threads.set(id, thread);
@@ -11500,7 +11501,7 @@ test("linked PR lifecycle: draft, open, closed, reopened and merged without furt
   const cursor = () => host.storage.database().prepare("SELECT prSeq FROM tracking").pluck().get();
   const firstSeq = cursor();
   assert.ok(Number(firstSeq) > 0);
-  for (const state of ["open", "closed", "open", "merged"] as const) {
+  for (const state of ["open", "closed", "open", "draft", "merged"] as const) {
     linkPr(host.harness, thread, url, state);
     await host.cli("sync-now");
     assert.equal(cursor(), firstSeq);
@@ -11510,7 +11511,7 @@ test("linked PR lifecycle: draft, open, closed, reopened and merged without furt
   assert.equal(host.harness.inspection.sdk.callsTo("plugins.callRpc").length, calls);
   assert.deepEqual(host.observed.posts.map(p => [p.prUrl, p.prState, p.status]), [
     [url, "draft", "pr_opened"], [url, "open", "pr_opened"], [url, "closed", "done"],
-    [url, "open", "pr_opened"], [url, "merged", "done"],
+    [url, "open", "done"], [url, "draft", "done"], [url, "merged", "done"],
   ]);
 });
 
@@ -11545,9 +11546,9 @@ test("PR provenance: upgrade rechecks a legacy merged row and strips queued unve
   assert.deepEqual(lookups.map(c => c.input), [{ url }]);
   assert.ok(observed.reports.some(r => r.reportId === key && r.summary === "Legacy result" && r.status === "idle" && !r.prState && !r.prUrl));
   assert.ok(observed.reports.some(r => r.summary === "Legacy addendum" && r.status === "idle"));
-  assert.ok(observed.reports.every(r => r.status !== "done" && r.prState !== "merged"));
+  assert.ok(observed.reports.every(r => r.status !== "pr_opened" && r.prState !== "merged"));
   assert.deepEqual(upgraded.prepare("SELECT status, prState, prStateVerified, prSeq FROM tracking").get(),
-    { status: "pr_opened", prState: "open", prStateVerified: 1, prSeq: 3 });
+    { status: "done", prState: "open", prStateVerified: 1, prSeq: 3 });
 });
 
 test("PR attribution: legacy completion fallback stays nonterminal across reload for an unverified link", async t => {
@@ -11566,4 +11567,111 @@ test("PR attribution: legacy completion fallback stays nonterminal across reload
   await host.cli("sync-now");
   assert.deepEqual(observed.posts.map(r => [r.summary, r.status]), [[text, "running"]]);
   assert.ok(observed.attempts.every(r => r.status !== "done" && !r.prUrl && !r.prState));
+});
+
+for (const [scenario, survivors, git, hostId] of [
+  ["implicit Git", ["second"], true, undefined],
+  ["named Git", ["second"], true, "second"],
+  ["two Git hosts", ["second", "third"], true, undefined],
+  ["implicit folder", ["second"], false, undefined],
+  ["explicit removed host", ["second"], true, hostTest.id],
+] as const) {
+  test(`surviving workspace after default removal: ${scenario}`, async t => {
+    const { observed, fetcher } = await contextMock(t);
+    observed.workspace = observed.supportsRunOptions = observed.startFailure = true;
+    observed.disabledTargetIds = [];
+    const host = fake(t, fetcher, { hostRpc: () => ({ git }) });
+    const { sdk, inspection } = host.harness;
+    const sources = [...survivors, "second"].map((id, i) => ({
+      ...project.sources[0], id: String(i), hostId: id, path: "/checkout/" + i, isDefault: false,
+    }));
+    sdk.stub("projects.list", () => [{ ...project, sources: [...project.sources, ...sources] }]);
+    sdk.stub("hosts.list", () => [{ ...hostTest, lifecycle: { phase: "destroyed" } },
+      ...survivors.map(id => ({ ...hostTest, id })).reverse()]);
+    await connect(host);
+    observed.commands = [operation("start", "start", { options: git ? { workspaceMode: "worktree", hostId } : {} })];
+    await host.cli("sync-now");
+    assert.deepEqual(observed.syncs.at(-1)?.workspaces, [{ id: project.id, name: project.name, workspace: {
+      kind: "standard", defaultHostId: "second", sources: survivors.map(hostId => ({ hostId, git })),
+    } }]);
+    const calls = inspection.sdk.callsTo("threads.spawn");
+    if (hostId === hostTest.id) {
+      assert.equal(calls.length, 0);
+      assert.equal(observed.reports.at(-1)?.startFailureCode, "invalid_host");
+      return;
+    }
+    assert.equal(calls.length, 1);
+    assert.deepEqual((calls[0][0] as { environment: unknown }).environment, {
+      type: "host", hostId: "second", workspace: git
+        ? { type: "managed-worktree", baseBranch: { kind: "default" } }
+        : { type: "unmanaged", path: "/checkout/0" },
+    });
+  });
+}
+
+for (const state of ["open", "draft"] as const) {
+  test(`PR journal upgrade replays ${state} exactly once`, async t => {
+    const { host, id } = await acceptedStart(t);
+    const thread = { ...host.threads.get(id)!, status: "idle" as const };
+    host.threads.set(id, thread);
+    const url = "https://github.com/example/test/pull/234";
+    linkPr(host.harness, thread, url, state);
+    host.finishTurn(id, "original", "Ready.");
+    await host.harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Ready." });
+    const row = () => host.storage.database().prepare("SELECT status, prState, prUnsent FROM tracking").get();
+    const sent = { status: "pr_opened", prState: state, prUnsent: 0 };
+    assert.deepEqual(row(), sent);
+    host.storage.database().exec("PRAGMA user_version = 0");
+    linkPr(await host.reload(), thread, url, state);
+    assert.deepEqual(row(), { ...sent, prUnsent: 1 });
+    await host.cli("sync-now");
+    assert.deepEqual(row(), sent);
+    linkPr(await host.reload(), thread, url, state);
+    assert.deepEqual(row(), sent);
+    await host.cli("sync-now");
+    const reports = host.observed.posts.filter(p => p.prUrl === url);
+    assert.equal(reports.length, 2);
+    assert.notEqual(reports[0].reportId, reports[1].reportId);
+    assert.deepEqual([reports[1].prState, reports[1].status, reports[1].summary], [state, "pr_opened", undefined]);
+  });
+}
+
+test("mixed journal removes an unshared PR but preserves done execution", async t => {
+  const { host, id } = await acceptedStart(t);
+  const thread = { ...host.threads.get(id)!, status: "idle" as const };
+  host.threads.set(id, thread);
+  const url = "https://github.com/example/test/pull/81";
+  linkPr(host.harness, thread, url, "closed");
+  host.finishTurn(id, "original", "Shared result.");
+  host.observed.reportHttpStatus = 503;
+  await host.harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Shared result." });
+  const pending = host.observed.attempts.at(-1)!;
+  assert.deepEqual([pending.status, pending.prUrl], ["done", url]);
+  host.acceptTurn(id, host.requestTurn(id, plain("PRIVATE")), "manual");
+  host.finishTurn(id, "manual", "PRIVATE_REPLY");
+  // The old journal associated the PR after the private input.
+  host.storage.database().prepare("UPDATE tracking SET commandSeq = NULL, prSeq = ?").run(host.records.at(-1)!.seq);
+  host.storage.database().exec("UPDATE reports SET ownershipChecked = 0");
+  await host.reload();
+  await host.cli("sync-now");
+  const delivered = host.observed.reports.find(p => p.reportId === pending.reportId)!;
+  assert.deepEqual([delivered.status, delivered.summary, delivered.prUrl, delivered.prState],
+    ["done", "Shared result.", undefined, undefined]);
+});
+
+test("verified merged PR ignores stale open, draft and closed responses during later addenda", async t => {
+  const { host, id } = await acceptedStart(t);
+  const thread = { ...host.threads.get(id)!, status: "idle" as const };
+  host.threads.set(id, thread);
+  const url = "https://github.com/example/test/pull/82";
+  for (const state of ["merged", "open", "draft", "closed"] as const) {
+    linkPr(host.harness, thread, url, state);
+    if (state !== "merged") host.acceptTurn(id, host.requestTurn(id, plain("Check"), { initiator: "system" }), state);
+    host.finishTurn(id, state === "merged" ? "original" : state, "Check " + state);
+    await host.harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Check " + state });
+    assert.deepEqual(host.storage.database().prepare("SELECT status, prState, prStateVerified FROM tracking").get(),
+      { status: "done", prState: "merged", prStateVerified: 1 });
+    assert.equal(host.observed.posts.at(-1)?.summary, "Check " + state);
+  }
+  assert.deepEqual(host.observed.posts.filter(p => p.prState).map(p => p.prState), ["merged"]);
 });

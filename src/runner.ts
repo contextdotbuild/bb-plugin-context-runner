@@ -92,13 +92,32 @@ type SyncCapabilities = Awaited<ReturnType<McpClient["syncCapabilities"]>>;
 type GitSupport = boolean | "unknown";
 const projectHostIds = (projects: Target[]) => new Set(projects.flatMap(project => project.sources.map(source => source.hostId)));
 const needsLegacySettlement = (row: Tracking) => !row.legacyDoneSent && !row.legacyDoneBlocked && !row.prUrl;
-const defaultSource = (target: Target) => target.sources.find(item => item.isDefault) ?? target.sources[0];
+const isLocalSource = (source: Target["sources"][number]) => source.type === "local_path";
+
+function resolveWorkspace(target: Target, enrolled: ReadonlyMap<string, boolean> | undefined, hostId?: string) {
+  const rawDefault = target.sources.find(item => item.isDefault) ?? target.sources[0];
+  const ids = new Set<string>();
+  for (const source of target.sources) {
+    if (isLocalSource(source) && (!enrolled || enrolled.has(source.hostId))) ids.add(source.hostId);
+  }
+  const selected = hostId ?? (rawDefault && ids.has(rawDefault.hostId) ? rawDefault.hostId : ids.values().next().value);
+  return { ids, rawDefault, source: selected === undefined ? undefined : hostSource(target, selected) };
+}
+
 function hostSource(project: Target, hostId: string) {
-  const local = project.sources.filter(source => source.hostId === hostId && source.type === "local_path");
+  const local = project.sources.filter(source => source.hostId === hostId && isLocalSource(source));
   return local.find(source => source.isDefault) ?? local[0];
 }
+
 type Interaction = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["interactions"]["get"]>>;
 type Tracking = NonNullable<ReturnType<Journal["tracked"]>>;
+
+function reportStatusForPrState(tracked: Tracking, state: NonNullable<Report["prState"]>, stillRunning = false): Report["status"] {
+  if (tracked.status === "done") return "done";
+  if (stillRunning) return "running";
+  return state === "merged" || state === "closed" ? "done" : "pr_opened";
+}
+
 type ThreadEvents = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["events"]["list"]>>;
 const recoveryRefusals = new Set(["runner_report_unavailable", "runner_command_required"]);
 type FailurePoint = { seq: number; turnId?: string; requestId?: string };
@@ -714,13 +733,13 @@ export class Runner {
     const probes: (() => Promise<void>)[] = [];
     let budget = 192 * 1024 - Buffer.byteLength(JSON.stringify(rows));
     for (const [i, project] of projects.entries()) {
-      const defaultId = defaultSource(project)?.hostId;
       const workspace: NonNullable<Workspace["workspace"]> = { kind: project.kind };
-      if (defaultId && (!enrolled || enrolled.has(defaultId))) workspace.defaultHostId = defaultId;
       rows[i].workspace = workspace;
-      if (!enrolled || project.kind === "personal") continue;
+      if (project.kind === "personal") continue;
+      const { ids, source } = resolveWorkspace(project, enrolled);
+      if (source) workspace.defaultHostId = source.hostId;
+      if (!enrolled) continue;
       const inventory = fingerprint(project.id, project.updatedAt, project.sources);
-      const ids = new Set(project.sources.map(source => source.hostId).filter(id => enrolled.has(id)));
       // Missing sources means unknown. A partial (or spuriously empty) array would assert removal.
       if (ids.size > hostLimit) continue;
       const sources = [...ids].map(hostId => ({ hostId, git: "unknown" as GitSupport }));
@@ -845,12 +864,14 @@ export class Runner {
     if (baseBranch && (personal || workspaceMode === "checkout")) {
       throw new RunnerError("A Git worktree is required to use a base branch.", true, "invalid_workspace");
     }
-    const source = hostId ? hostSource(target, hostId)
-      : defaultSource(target);
     if ((!personal || hostId) && !allHosts) {
       throw new RunnerError("BB could not confirm enrolled hosts right now. BB will retry the start.");
     }
-    if (!personal && !source) throw new RunnerError("The project has no checkout on that host.", true, "invalid_host");
+    const workspace = personal ? undefined : resolveWorkspace(target, new Map(allHosts?.map(h => [h.id, h.online])), hostId);
+    const source = workspace?.source;
+    if (!personal && !source) {
+      throw new RunnerError(hostId === undefined ? "That host is no longer available." : "The project has no checkout on that host.", true, "invalid_host");
+    }
     const effectiveHostId = personal ? hostId : source!.hostId;
     if (effectiveHostId) {
       const host = allHosts?.find(h => h.id === effectiveHostId);
@@ -875,7 +896,7 @@ export class Runner {
       ? { type: "host", hostId, workspace: { type: "personal" } }
       : git === true ? { type: "host", hostId: source!.hostId, workspace: {
         type: "managed-worktree", baseBranch: baseBranch ? { kind: "named", name: baseBranch } : { kind: "default" },
-      } } : hostId || workspaceMode === "checkout"
+      } } : hostId || workspaceMode === "checkout" || source !== workspace?.rawDefault
         ? { type: "host", hostId: source!.hostId, workspace: { type: "unmanaged", path: source!.path } }
         : { type: "project-default" };
     const pluginMetadata = {
@@ -1463,11 +1484,9 @@ export class Runner {
     if (!tracked || tracked.commandSeq === null) return false;
     if (!isObservingTaskStatus(tracked.status)) {
       if (tracked.status !== "done") return false;
-      const reopened = progress.status === "pr_opened" && progress.prUrl &&
-        (progress.prState === "open" || progress.prState === "draft");
       const legacyDoneUpgrade = (!tracked.prUrl || !tracked.prStateVerified) &&
-        (progress.status === "idle" || progress.status === "running" || progress.status === "pr_opened");
-      if (progress.status !== "done" && !legacyDoneUpgrade && !reopened) return false;
+        (progress.status === "idle" || progress.status === "running");
+      if (progress.status !== "done" && !legacyDoneUpgrade) return false;
     }
     const signal = AbortSignal.any([this.stop.signal, this.connectionStop.signal]);
     const settings = await this.readConfig("require");
@@ -1944,8 +1963,7 @@ export class Runner {
     const pr = tracked.prUrl && resolvePullRequestState(tracked, await this.linkedPullRequest(thread.environmentId), "", false);
     if (pr) {
       const { state: prState, changed } = pr;
-      const terminalPr = prState === "merged" || prState === "closed";
-      const status: Report["status"] = terminalPr ? "done" : "pr_opened";
+      const status = reportStatusForPrState(tracked, prState);
       const revision = changed ? `pr:${tracked.prRevision + 1}` : undefined;
       return this.observe(
         thread,
@@ -2342,7 +2360,7 @@ export class Runner {
       }
       // An ambient PR can belong to a different, private turn.
       return { id, report: report.prUrl && !sharedPrs.has(report.prUrl)
-        ? { ...report, prUrl: undefined, prState: undefined, status: report.status === "running" ? "running" as const : "idle" as const }
+        ? { ...report, prUrl: undefined, prState: undefined, status: report.status === "running" ? "running" : row.status === "done" ? "done" : "idle" }
         : report };
     });
     // Append settlement after every retained report, including a shared
@@ -2868,7 +2886,7 @@ export class Runner {
     const summary = changed && redacted === pr.url ? undefined : boundSummary(redacted, SUMMARY_LIMIT);
     const fullReport = summary ? boundFullReport(redacted) : undefined;
     const report: Progress = {
-      status: pr ? pr.state === "merged" || pr.state === "closed" ? "done" : "pr_opened" : "idle",
+      status: pr ? reportStatusForPrState(tracked, pr.state) : "idle",
       ...(summary ? { summary, ...(fullReport ? { fullReport } : {}) } : {}),
       ...(changed ? { prUrl: pr.url, prState: pr.state } : {}),
     };
@@ -2903,8 +2921,7 @@ export class Runner {
     const reply = summary ? { summary, ...(fullReport ? { fullReport } : {}) } : {};
     if (pr) {
       const { url: prUrl, state: prState, changed, advancesPrSeq } = pr;
-      const terminalPr = prState === "merged" || prState === "closed";
-      const nextStatus: Report["status"] = stillRunning ? "running" : terminalPr ? "done" : "pr_opened";
+      const nextStatus = reportStatusForPrState(tracked, prState, stillRunning);
       const cursor = {
         ...(advancesPrSeq ? { prSeq: eventSeq } : {}),
         ...(stillRunning
@@ -2966,11 +2983,10 @@ export class Runner {
     const isLatestTask = Boolean(scope && this.journal.tracked(scope, thread.id)?.taskId === tracked.taskId);
     const hasBackgroundAgents = isLatestTask && tracked.followUpClaimId === null &&
       ((thread.activeBackgroundAgentCount ?? thread.activity?.activeBackgroundAgentCount) ?? 0) > 0;
-    const status: Report["status"] = hasBackgroundAgents && tracked.status !== "done"
-      ? "running" : state === "merged" || state === "closed" ? "done" : "pr_opened";
+    const status = reportStatusForPrState(tracked, state, hasBackgroundAgents);
     await this.observe(thread, {
       prUrl: tracked.prUrl, prState: state, status,
-    }, `pr:${tracked.prRevision + 1}`, undefined, tracked.taskId, hasBackgroundAgents ? { waitingBackground: true } : undefined);
+    }, `pr:${tracked.prRevision + 1}`, undefined, tracked.taskId, status === "running" ? { waitingBackground: true } : undefined);
   }
 
   private async exactPullRequestState(environmentId: string | null, url: string) {
