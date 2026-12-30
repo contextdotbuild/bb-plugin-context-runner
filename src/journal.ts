@@ -234,6 +234,14 @@ export class Journal {
                 AND t.threadId = json_extract(payload, '$.externalThreadId')
                 AND t.taskId = json_extract(payload, '$.taskId'))))`).run();
       })();
+      // prUnsent was added after the SDK migrations. Version this repair only
+      // once the column exists, including on a fresh install.
+      this.db.transaction(() => {
+        if (this.db.pragma("user_version", { simple: true }) !== 0) return;
+        this.db.prepare(`UPDATE tracking SET prUnsent = 1
+          WHERE status = 'pr_opened' AND prState IN ('open', 'draft')`).run();
+        this.db.pragma("user_version = 1");
+      })();
     }
   }
 
@@ -814,9 +822,12 @@ export class Journal {
     failure?: { seq: number; turnId?: string; requestId?: string },
   ) {
     this.db.transaction(() => {
-      const current = this.db.prepare(
-        "SELECT turn, idleSeq FROM tracking WHERE scope = ? AND threadId = ? AND taskId = ?",
-      ).get(scope, report.externalThreadId, report.taskId) as { turn: number; idleSeq: number } | undefined;
+      const current = this.tracked(scope, report.externalThreadId, report.taskId);
+      // A provider lookup can finish after a newer observation. Check the
+      // latest row inside the same transaction as the outbox write.
+      if (current?.status === "done" && report.status === "pr_opened") return;
+      if (current?.prStateVerified && current.prState === "merged" && report.prState && report.prState !== "merged" &&
+          (!report.prUrl || report.prUrl === current.prUrl)) return;
       const reportTurn = current?.turn ?? null;
       const reportIdleSeq = current ? Math.max(current.idleSeq, cursor?.idleSeq ?? 0) : null;
       if (!this.enqueue(
