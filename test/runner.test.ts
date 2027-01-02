@@ -6950,8 +6950,8 @@ test("v1.2.2 Astra findings F1-F10: restart privacy, periodic idle=0 recovery, v
 
 test("uses only the public BB plugin SDK", () => {
   const packageRoot = new URL("..", import.meta.url).pathname;
-  /* The panel (app.tsx) uses React, which BB provides to every plugin app. */
-  const result = experimental_scanPublicSdkOnly(packageRoot, { allow: [/^react$/u, /^jsdom$/u, /^tsx\/esm$/u, /^@testing-library\/react$/u] });
+  // The app uses React and the disposable admission proof opens its own BB database.
+  const result = experimental_scanPublicSdkOnly(packageRoot, { allow: [/^react$/u, /^better-sqlite3$/u, /^jsdom$/u, /^tsx\/esm$/u, /^@testing-library\/react$/u] });
   assert.deepEqual(result.violations, []);
   assert.deepEqual(result.privateDependencies, []);
 });
