@@ -1,6 +1,6 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { boundSummary, canRecoverFailure, FAILED_RECOVERY_WINDOW_MS, fingerprint, redactWebhookUrls } from "./policy.ts";
-import type { ClaimedCommand, Report, ThreadReport } from "./protocol.ts";
+import { delegation, type ClaimedCommand, type Report, type ThreadReport } from "./protocol.ts";
 import { RunnerError } from "./oauth.ts";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
@@ -194,6 +194,9 @@ export class Journal {
       if (!columns.has("failedRequestId")) this.db.prepare("ALTER TABLE tracking ADD COLUMN failedRequestId TEXT").run();
       this.db.prepare("CREATE INDEX IF NOT EXISTS tracking_scope_status_thread ON tracking (scope, status, threadId)").run();
     }
+    this.db.prepare(`CREATE TABLE IF NOT EXISTS runner_targets (
+      scope TEXT NOT NULL, taskId TEXT NOT NULL, softwareTargetId TEXT NOT NULL, PRIMARY KEY(scope, taskId)
+    )`).run();
     this.db.prepare(`CREATE TABLE IF NOT EXISTS runner_controls (
       scope TEXT NOT NULL, threadId TEXT NOT NULL, archived INTEGER, serviceTier TEXT, PRIMARY KEY(scope, threadId)
     )`).run();
@@ -296,6 +299,11 @@ export class Journal {
     if (command.kind === "message" && (command.options || command.sendAt !== undefined || command.compactFirst !== undefined)) {
       control.push({ options: command.options, sendAt: command.sendAt, compactFirst: command.compactFirst });
     }
+    // Preserve existing v1 fingerprints when there was no delegation metadata.
+    const identity = delegation(command);
+    if (identity.authority !== "runner" || identity.initiatorUserId || identity.grantRevision !== undefined) {
+      control.push(identity);
+    }
     const signature = fingerprint(command.kind, command.taskId, command.targetId, command.text,
       command.workUrl, command.authorName, "externalThreadId" in command ? command.externalThreadId : null, ...control);
     const extra = options && (options.serviceTier || options.sessionOptions || options.workspaceMode || options.hostId ||
@@ -327,6 +335,12 @@ export class Journal {
     const { keys, signature, optionsSignature } = this.identity(command);
     return this.db.transaction(() => {
       const previous = this.lookup(scope, command);
+      if (command.taskId && command.softwareTargetId) {
+        this.db.prepare("INSERT OR IGNORE INTO runner_targets VALUES (?, ?, ?)").run(scope, command.taskId, command.softwareTargetId);
+        if (this.softwareTarget(scope, command.taskId) !== command.softwareTargetId) {
+          throw new RunnerError("Context changed the software target of an existing task.");
+        }
+      }
       // An empty string records an untitled start. NULL represents an older
       // claim whose title was never tracked, or a command that is not a start.
       const startTitle = command.kind === "start" ? command.title ?? "" : null;
@@ -761,6 +775,11 @@ export class Journal {
     `).get(scope));
   }
 
+  private softwareTarget(scope: string, taskId: string) {
+    return this.db.prepare("SELECT softwareTargetId FROM runner_targets WHERE scope = ? AND taskId = ?")
+      .pluck().get(scope, taskId) as string | undefined;
+  }
+
   enqueue(
     scope: string,
     key: string,
@@ -771,6 +790,7 @@ export class Journal {
     trackingTurn: number | null = null,
     trackingIdleSeq: number | null = null,
   ): boolean {
+    if (report.taskId) report = { ...report, softwareTargetId: this.softwareTarget(scope, report.taskId) };
     return Boolean(this.db.prepare(
       "INSERT OR IGNORE INTO reports (scope, key, payload, projectId, legacyCommand, legacyStatus, trackingTurn, trackingIdleSeq, ownershipChecked) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)",
     ).run(scope, key, JSON.stringify(withRecoveryId(key, report)), projectId ?? null, Number(legacyCommand), legacyStatus, trackingTurn, trackingIdleSeq).changes);

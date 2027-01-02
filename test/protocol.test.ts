@@ -340,3 +340,30 @@ test("only failed start acknowledgements accept the five start failure codes", (
   }
   assert.ok(!reportInput.safeParse({ ...failure, startFailureCode: "raw_failure" }).success);
 });
+
+test("delegation requires a consistent identity and cannot come from session settings", () => {
+  const start = fixture.commands.commands[0];
+  const parse = (fields: object) => parseClaimedSync({ ...fixture.commands, commands: [{ ...start, ...fields }] })!;
+  for (const fields of [{ authority: "teammate" }, { grantRevision: 7 }, { softwareTargetId: "target" },
+    { initiatorUserId: "--authority" }, { softwareGrantUserId: "u", softwareGrantRevision: 2 },
+    { softwareTargetId: "target", softwareGrantUserId: "u", softwareGrantRevision: 1.5 }]) {
+    assert.equal(parse(fields).invalidCommands.length, 1);
+  }
+  for (const key of ["authority", "BO_CHECK_AUTHORITY", "timiSaysRun"]) {
+    const result = parse({ options: { sessionOptions: { [key]: "founder" } } });
+    assert.ok(result.commands[0].optionRefusal);
+    assert.ok(!("options" in result.commands[0]));
+  }
+});
+
+test("only matching report modes and full commit IDs pass wire validation", () => {
+  for (const [status, mode] of Object.entries({
+    queued: "progress", running: "progress", idle: "progress", pr_opened: "progress", waiting_for_input: "needs_input",
+    done: "terminal", cancelled: "terminal", failed: "terminal",
+  })) {
+    const report = { ...fixture.report, status, reportMode: mode, eventKind: mode };
+    assert.ok(reportInput.safeParse(report).success);
+    assert.ok(!reportInput.safeParse({ ...report, eventKind: mode === "terminal" ? "progress" : "terminal" }).success);
+  }
+  assert.ok(!reportInput.safeParse({ ...fixture.prReport, commitSha: "unknown" }).success);
+});

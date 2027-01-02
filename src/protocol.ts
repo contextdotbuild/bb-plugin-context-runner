@@ -31,10 +31,15 @@ export const settings = z.strictObject({
   reasoningLevel: reasoningLevelOption.nullish(), serviceTier: runOptionId.nullish(),
 });
 export type Settings = z.infer<typeof settings>;
+// Session settings are forwarded to the host. They must never supply delegation.
+const reservedSessionOptions = new Set([
+  "authority", "initiatorUserId", "grantRevision", "softwareTargetId", "founderOverride", "timiSaysRun", "timiSaid",
+  "BO_CHECK_AUTHORITY", "BO_CHECK_INITIATOR_USER_ID", "BO_CHECK_GRANT_REVISION", "BO_CHECK_SOFTWARE_TARGET_ID",
+]);
 const startOptions = executionOptions.extend({
   baseBranch: baseBranch.optional(),
   sessionOptions: z.record(runOptionId, z.union([z.string().max(256), z.boolean()]))
-    .refine(value => Object.keys(value).length <= 12).optional(),
+    .refine(value => Object.keys(value).length <= 12 && !Object.keys(value).some(key => reservedSessionOptions.has(key))).optional(),
   workspaceMode: z.enum(["worktree", "checkout", "personal"]).optional(),
   hostId: id.optional(), plan: z.boolean().optional(),
   forkFrom: z.strictObject({ externalThreadId: threadId, upToSeq: epoch.optional() }).optional(),
@@ -87,6 +92,7 @@ const workspace = z.strictObject({
       .max(hostLimit).refine(rows => new Set(rows.map(row => row.hostId)).size === rows.length).optional(),
   }).optional(),
 });
+const taskStatus = z.enum(["queued", "running", "idle", "waiting_for_input", "pr_opened", "done", "failed", "cancelled"]);
 const openThread = z.strictObject({
   externalThreadId: threadId,
   title: name,
@@ -94,7 +100,7 @@ const openThread = z.strictObject({
   targetName: name.optional(),
   targetId: id.optional(),
   url: httpsUrl.optional(),
-  status: z.enum(["queued", "running", "idle", "waiting_for_input", "pr_opened", "done", "failed", "cancelled"]),
+  status: taskStatus,
   updatedAt: z.number().int().nonnegative(),
 });
 const directoryOffset = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
@@ -125,7 +131,21 @@ export const syncInput = z.strictObject({
 }).refine(input => input.claimOnly
   ? !input.workspaces && !input.uncertainTargetIds && !input.openThreads && !input.runOptions && !input.threadDirectoryPage
   : !!input.workspaces && new Set(input.workspaces.map(item => item.id)).size === input.workspaces.length);
+// The authenticated runner connection can delegate work, never grant founder priority.
+const delegationId = z.string().min(1).max(256).regex(/^(?!--)[^\s\p{Cc}]+$/u);
+const revision = z.union([z.number().int().positive(), delegationId]);
+export const commitSha = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/iu);
 const commandFields = {
+  authority: z.enum(["runner", "teammate"]).optional(),
+  initiatorUserId: delegationId.optional(),
+  grantRevision: revision.optional(),
+  softwareTargetId: delegationId.optional(),
+  softwareGrantUserId: delegationId.optional(),
+  softwareGrantRevision: z.number().int().positive().optional(),
+  BO_CHECK_AUTHORITY: z.never().optional(),
+  founderOverride: z.literal(false).optional(),
+  timiSaysRun: z.literal(false).optional(),
+  timiSaid: z.never().optional(),
   outboxId: id,
   taskId: id,
   targetId: id,
@@ -176,7 +196,27 @@ const command = z.discriminatedUnion("kind", [
   }),
   z.object({ ...threadCommand, kind: z.literal("cancel"), createdAt: z.number().int().nonnegative().optional() }),
   z.object({ ...threadCommand, kind: z.literal("answer_interaction"), interactionId: id, interactionResponse }),
-]);
+]).refine(c => {
+  const user = c.initiatorUserId ?? c.softwareGrantUserId;
+  const grant = c.grantRevision ?? c.softwareGrantRevision;
+  return (!c.softwareGrantUserId || user === c.softwareGrantUserId) &&
+    (c.softwareGrantRevision === undefined || String(grant) === String(c.softwareGrantRevision)) &&
+    ((c.authority !== "teammate" && grant === undefined) || !!user) &&
+    (!c.softwareTargetId || (!!user && grant !== undefined)) &&
+    (!!c.softwareTargetId || (!c.softwareGrantUserId && c.softwareGrantRevision === undefined));
+});
+
+export function delegation(c: Command) {
+  const initiatorUserId = c.initiatorUserId ?? c.softwareGrantUserId;
+  const grantRevision = c.grantRevision ?? c.softwareGrantRevision;
+  return {
+    authority: c.authority ?? "runner",
+    ...(initiatorUserId && { initiatorUserId }),
+    ...(grantRevision !== undefined && { grantRevision }),
+    ...(c.softwareTargetId && { softwareTargetId: c.softwareTargetId }),
+  };
+}
+
 const readRequest = z.object({
   requestId: id, kind: z.enum(["search", "inspect"]),
   query: z.string().trim().max(256).optional(), targetIds: z.array(id).max(100).optional(),
@@ -253,24 +293,31 @@ export const startFailureCode = z.enum([
   "worktree_requires_git", "branch_requires_git", "invalid_workspace", "invalid_host", "invalid_run_option",
 ]);
 
+const mode = z.enum(["progress", "terminal", "needs_input"]);
 export const reportInput = z.strictObject({
+  reportMode: mode.optional(),
+  eventKind: mode.optional(),
   contractVersion: version,
   outboxId: id.optional(),
   taskId: id.optional(),
   reportId: id.optional(),
   externalThreadId: id.optional(),
   externalThreadUrl: httpsUrl.optional(),
-  status: z.enum(["queued", "running", "idle", "waiting_for_input", "pr_opened", "done", "failed", "cancelled"]),
+  status: taskStatus,
   summary: bounded(SUMMARY_LIMIT).optional(),
   startFailureCode: startFailureCode.optional(),
   fullReport: z.string().max(FULL_REPORT_LIMIT).trim().min(1).optional(),
   question: bounded(2000).optional(),
   archived: z.boolean().optional(), turnStartedAt: epoch.optional(),
   turnId: id.optional(), pendingInteraction: pendingInteraction.optional(),
+  softwareTargetId: delegationId.optional(),
+  commitSha: commitSha.optional(),
   prUrl: httpsUrl.optional(),
   prState: z.enum(["open", "draft", "merged", "closed"]).optional(),
   recoveredFromFailed: z.boolean().optional(),
-}).refine(input => !input.pendingInteraction || (input.status === "waiting_for_input" &&
+}).refine(input => (!input.reportMode || input.reportMode === reportMode(input.status)) &&
+  (!input.eventKind || input.eventKind === reportMode(input.status)))
+  .refine(input => !input.pendingInteraction || (input.status === "waiting_for_input" &&
   (!input.turnId || !input.pendingInteraction.turnId || input.turnId === input.pendingInteraction.turnId)))
   .refine(input => !input.startFailureCode || (input.status === "failed" && !!input.outboxId && !input.externalThreadId))
   .refine(input => Boolean(input.taskId || input.outboxId))
@@ -279,6 +326,14 @@ export const reportInput = z.strictObject({
   .refine(input => input.externalThreadId !== undefined ||
     ((input.status === "failed" || input.status === "done") && !!input.outboxId && !!input.summary &&
       input.turnId === undefined && input.turnStartedAt === undefined && input.archived === undefined && input.externalThreadUrl === undefined && input.prUrl === undefined && input.prState === undefined && input.question === undefined));
+
+export function reportMode(status: z.infer<typeof taskStatus>): z.infer<typeof mode> {
+  switch (status) {
+    case "waiting_for_input": return "needs_input";
+    case "failed": case "done": case "cancelled": return "terminal";
+    case "queued": case "running": case "idle": case "pr_opened": return "progress";
+  }
+}
 
 export type RunOptions = z.infer<typeof runOptions>;
 export type DirectoryRequest = z.infer<typeof directoryRequest>;

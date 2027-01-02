@@ -8,12 +8,12 @@ import { createServer as createHttpsServer, get } from "node:https";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import Database from "better-sqlite3";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Journal } from "../src/journal.ts";
-import { fingerprint } from "../src/policy.ts";
+import { appendReplyGuidance, fingerprint } from "../src/policy.ts";
 
 assert.ok(process.argv[2], "Pass the installed bb-app package directory.");
 const app = join(resolve(process.argv[2]), "dist/bb-app.js");
@@ -90,7 +90,7 @@ const context = createHttpsServer({ key: await readFile(key), cert: await readFi
 await new Promise(accept => context.listen(0, "127.0.0.1", accept));
 const contextUrl = `https://127.0.0.1:${context.address().port}`;
 const runnerUrl = `${contextUrl}/mcp/runner`;
-const environment = { PATH: process.env.PATH, BB_TELEMETRY: "false", NODE_EXTRA_CA_CERTS: cert };
+const environment = { HOME: directory, PATH: process.env.PATH, BB_TELEMETRY: "false", NODE_EXTRA_CA_CERTS: cert };
 const cliEnv = { ...environment, BB_DATA_DIR: directory, BB_SERVER_URL: bbUrl };
 const launcher = spawn(process.execPath, [app, ...args, "--server-bind-host", "127.0.0.1", "--no-in-app-updates"], {
   env: environment, stdio: ["ignore", "ignore", "inherit"],
@@ -144,6 +144,9 @@ export default function plugin(bb) {
     await bb.storage.kv.set("receipt", {
       persistedBeforeHook: thread.status === "pending",
       metadataPersisted: metadata?.contextTaskId === "proof-task",
+      delegated: thread.originPluginId === ${JSON.stringify(runnerPluginId)} &&
+        metadata?.authority === "runner" && metadata.initiatorUserId === "proof-user" &&
+        metadata.grantRevision === 7 && metadata.softwareTargetId === "proof-target",
       submitted: submission.pluginId === ${JSON.stringify(runnerPluginId)} && typeof submission.data?.attemptToken === "string",
       attempt: context.attempt,
     });
@@ -241,15 +244,16 @@ export default function plugin(bb) {
 
   const work = { kind: "start", outboxId: "proof-outbox", idempotencyKey: "proof-operation", taskId: "proof-task",
     targetId: project.id, targetName: project.name, authorName: "Test Author", workUrl: "https://staging.context.build/work/example",
+    softwareGrantUserId: "proof-user", softwareGrantRevision: 7, softwareTargetId: "proof-target",
     title: "Fix parser recovery",
     text: "Update the parser." };
   const scope = fingerprint(runnerUrl, "proof-connection");
-  const db = new DatabaseSync(join(directory, "plugins", runnerPluginId, "data.db"));
+  const db = new Database(join(directory, "plugins", runnerPluginId, "data.db"));
   let claim;
   try {
     db.exec("BEGIN");
     const journal = new Journal({
-      database: () => ({ prepare: db.prepare.bind(db), transaction: callback => callback }),
+      database: () => db,
       migrate: () => {},
     });
     ({ claim } = journal.claim(scope, work, null));
@@ -286,12 +290,12 @@ export default function plugin(bb) {
   assert.equal(started.title, work.title);
   const actual = JSON.parse(await bb(["admission-proof", "read", ack.externalThreadId]));
   assert.deepEqual(actual, {
-    receipt: { persistedBeforeHook: true, metadataPersisted: true, submitted: true, attempt: "start-turn" },
-    brief: `Context task: ${work.title}\nContext Huddle: ${work.workUrl}\nRequested by: ${work.authorName}\n\n${work.text}`,
+    receipt: { persistedBeforeHook: true, metadataPersisted: true, delegated: true, submitted: true, attempt: "start-turn" },
+    brief: `Context task: ${work.title}\nContext Huddle: ${work.workUrl}\nRequested by: ${work.authorName}\n\n${appendReplyGuidance(work.text)}`,
   });
   const old = await fetch(bbUrl + "/api/v1/threads/" + pending.id).then(value => value.json());
   assert.ok(old.archivedAt);
-  const readback = new DatabaseSync(join(directory, "plugins", runnerPluginId, "data.db"), { readOnly: true });
+  const readback = new Database(join(directory, "plugins", runnerPluginId, "data.db"), { readonly: true });
   try {
     const recorded = new Journal({ database: () => readback, migrate: () => {} }).lookup(scope, work);
     assert.equal(recorded?.threadObserved, ack.externalThreadId);

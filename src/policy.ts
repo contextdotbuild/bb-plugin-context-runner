@@ -21,7 +21,7 @@ export function appendReplyGuidance(text: string): string {
 type Sdk = BbPluginApi["sdk"];
 type Project = Awaited<ReturnType<Sdk["projects"]["list"]>>[number];
 export type Thread = Awaited<ReturnType<Sdk["threads"]["get"]>>;
-export type Progress = Pick<Report, "status" | "summary" | "fullReport" | "question" | "turnId" | "turnStartedAt" | "archived" | "pendingInteraction" | "prUrl" | "prState">;
+export type Progress = Pick<Report, "status" | "summary" | "fullReport" | "question" | "turnId" | "turnStartedAt" | "archived" | "pendingInteraction" | "prUrl" | "prState" | "commitSha">;
 
 export function fingerprint(...parts: unknown[]): string {
   return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
@@ -182,7 +182,7 @@ export function parsePrReference(text: string, knownPrUrls: readonly (string | n
   }
 }
 
-type LinkedPr = { url: string; state: NonNullable<Report["prState"]> };
+type LinkedPr = { url: string; commitSha?: string; state: NonNullable<Report["prState"]> };
 type TrackedPr = { prUrl: string | null; prState: Report["prState"] | null; prStateVerified: 0 | 1;
   prSeq: number; prUnsent: 0 | 1 };
 
@@ -200,7 +200,7 @@ export function resolvePullRequestState(
   const state = linked && known !== "merged" ? candidate.state : known;
   if (!state) return;
   const changed = !tracked.prStateVerified || tracked.prUrl !== url || tracked.prState !== state || Boolean(tracked.prUnsent);
-  return { url, state, changed, advancesPrSeq: !stale && (changed || linked) };
+  return { url, state, changed, ...(linked && !stale && candidate.commitSha && { commitSha: candidate.commitSha }), advancesPrSeq: !stale && (changed || linked) };
 }
 
 export function openStatus(

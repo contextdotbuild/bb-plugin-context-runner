@@ -1,6 +1,6 @@
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { gitHubPullRequestUrl, executionOptions, httpsUrl, priorityChain, settings } from "./protocol.ts";
+import { commitSha, gitHubPullRequestUrl, executionOptions, httpsUrl, priorityChain, settings } from "./protocol.ts";
 
 export const hostContract = defineRpcContract({
   gitSupport: {
@@ -11,7 +11,7 @@ export const hostContract = defineRpcContract({
     experimental_retryable: true,
     input: z.strictObject({ url: gitHubPullRequestUrl }),
     output: z.discriminatedUnion("kind", [
-      z.object({ kind: z.literal("available"), state: z.enum(["draft", "open", "closed", "merged"]) }),
+      z.object({ kind: z.literal("available"), commitSha: commitSha.optional(), state: z.enum(["draft", "open", "closed", "merged"]) }),
       z.object({ kind: z.enum(["missing_cli", "auth_required", "timeout", "unavailable"]) }),
     ]),
   },
