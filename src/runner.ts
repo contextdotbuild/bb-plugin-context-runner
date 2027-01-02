@@ -16,7 +16,7 @@ import {
 import { appendReplyGuidance, bounded, boundFullReport, boundSummary, canRecoverFailure, fingerprint, hasPrUrl, isAutomatedContinuationInitiator, isObservingTaskStatus, isPrivateLink, openStatus, pollInterval, redactSecrets, parsePrReference, projectTargets, repoAllowlist, resolvePullRequestState, threadLinkBase, threadUrl, type Progress, type Thread } from "./policy.ts";
 import {
   CODING_AGENT_CONTRACT_VERSION as version, extendedThreadLimit, hostLimit, gitHubPullRequestUrl, httpsUrl, LEGACY_SUMMARY_LIMIT, legacyThreadLimit,
-  settings, type Settings, startFailureCode, SUMMARY_LIMIT, targetLimit,
+  commitSha, delegation, settings, type Settings, startFailureCode, SUMMARY_LIMIT, targetLimit,
   type ClaimedCommand, type CodingRunnerReadRequest, type Command, type DirectoryRequest, type OpenThread, type Report, type RunOptions, type Workspace,
 } from "./protocol.ts";
 import { hostContract, type RunnerStatus, type StartConnect } from "./rpc.ts";
@@ -77,7 +77,10 @@ function providerFailure(category?: string) {
 
 const linkedPullRequests = z.record(z.string(), z.object({
   outcome: z.string(),
-  pullRequest: z.object({ state: z.enum(["draft", "open", "merged", "closed"]), url: httpsUrl }).optional(),
+  pullRequest: z.object({
+    state: z.enum(["draft", "open", "merged", "closed"]), url: httpsUrl,
+    headRefOid: commitSha.optional().catch(undefined), commitSha: commitSha.optional().catch(undefined),
+  }).optional(),
 }));
 
 const configDefaults: Defaults & { baseUrl: string; allowedRepos: string } = {
@@ -900,6 +903,7 @@ export class Runner {
         ? { type: "host", hostId: source!.hostId, workspace: { type: "unmanaged", path: source!.path } }
         : { type: "project-default" };
     const pluginMetadata = {
+      ...delegation(command),
       contextTaskId: command.taskId, workUrl: command.workUrl, runnerUrl: this.connection!.credentials.runnerUrl,
       targetId: target.id, contextClaim: fingerprint(scope, claimId),
     };
@@ -921,7 +925,7 @@ export class Runner {
         sourceThreadId: original.id, sourceSeqEnd: forkFrom.upToSeq, title: command.title, pluginMetadata,
         ...(workspaceMode || hostId || baseBranch ? { environment } : {}),
       });
-      if (fork.projectId !== target.id || fork.id === original.id || fork.visibility !== "visible" ||
+      if (fork.originPluginId !== this.bb.pluginId || fork.projectId !== target.id || fork.id === original.id || fork.visibility !== "visible" ||
           fork.deletedAt !== null || fork.archivedAt !== null) throw new RunnerError("BB returned an unexpected fork.", true);
       this.journal.saveFork(claimId, fork.id);
       signal.throwIfAborted();
@@ -1537,10 +1541,11 @@ export class Runner {
       const pr = row?.outcome === "available" ? row.pullRequest : undefined;
       if (pr && gitHubPullRequestUrl.safeParse(pr.url).success) {
         const key = `${environmentId}:${pr.url}`;
+        const commitSha = pr.headRefOid ?? pr.commitSha;
         if (this.pullRequestLookups.has(key)) {
-          this.pullRequestLookups.set(key, { checkedAt: Date.now(), result: { kind: "available", state: pr.state } });
+          this.pullRequestLookups.set(key, { checkedAt: Date.now(), result: { kind: "available", state: pr.state, commitSha } });
         }
-        return pr;
+        return { url: pr.url, state: pr.state, commitSha };
       }
     } catch {
       // A BB installation can omit GitHub PR Status, or its workspace can be offline.
@@ -1967,7 +1972,7 @@ export class Runner {
       const revision = changed ? `pr:${tracked.prRevision + 1}` : undefined;
       return this.observe(
         thread,
-        { status, prUrl: changed ? pr.url : undefined, prState },
+        { status, prUrl: changed ? pr.url : undefined, commitSha: changed ? pr.commitSha : undefined, prState },
         `${status}:${seq ?? tracked.turn}:${tag}`,
         revision,
         tracked.taskId,
@@ -2360,7 +2365,7 @@ export class Runner {
       }
       // An ambient PR can belong to a different, private turn.
       return { id, report: report.prUrl && !sharedPrs.has(report.prUrl)
-        ? { ...report, prUrl: undefined, prState: undefined, status: report.status === "running" ? "running" : row.status === "done" ? "done" : "idle" }
+        ? { ...report, prUrl: undefined, prState: undefined, commitSha: undefined, status: report.status === "running" ? "running" : row.status === "done" ? "done" : "idle" }
         : report };
     });
     // Append settlement after every retained report, including a shared
@@ -2888,7 +2893,7 @@ export class Runner {
     const report: Progress = {
       status: pr ? reportStatusForPrState(tracked, pr.state) : "idle",
       ...(summary ? { summary, ...(fullReport ? { fullReport } : {}) } : {}),
-      ...(changed ? { prUrl: pr.url, prState: pr.state } : {}),
+      ...(changed ? { prUrl: pr.url, prState: pr.state, commitSha: pr.commitSha } : {}),
     };
     const revision = changed ? `pr:${tracked.prRevision + 1}` : undefined;
     return this.observe(thread, report, observation, revision, tracked.taskId, pr?.advancesPrSeq ? { prSeq: seq } : undefined);
@@ -2933,7 +2938,7 @@ export class Runner {
       if (!seen || changed) {
         const report: Progress = {
           status: nextStatus, turnId,
-          prUrl: changed ? prUrl : undefined, prState, ...(seen ? {} : reply),
+          prUrl: changed ? prUrl : undefined, commitSha: changed ? pr.commitSha : undefined, prState, ...(seen ? {} : reply),
         };
         const revision = `pr:${tracked.prRevision + 1}`;
         if (seen) return this.observe(thread, report, revision, undefined, tracked.taskId, cursor);
@@ -2977,7 +2982,8 @@ export class Runner {
   ) {
     if (!tracked.prUrl) return;
     const pr = await this.linkedPullRequest(thread.environmentId);
-    const state = pr?.url === tracked.prUrl ? pr.state : await this.exactPullRequestState(thread.environmentId, tracked.prUrl);
+    const evidence = pr?.url === tracked.prUrl ? pr : await this.exactPullRequestState(thread.environmentId, tracked.prUrl);
+    const state = evidence?.state;
     if (!state || (tracked.prStateVerified && state === tracked.prState && !tracked.prUnsent)) return;
     const scope = this.connection?.scope;
     const isLatestTask = Boolean(scope && this.journal.tracked(scope, thread.id)?.taskId === tracked.taskId);
@@ -2985,7 +2991,7 @@ export class Runner {
       ((thread.activeBackgroundAgentCount ?? thread.activity?.activeBackgroundAgentCount) ?? 0) > 0;
     const status = reportStatusForPrState(tracked, state, hasBackgroundAgents);
     await this.observe(thread, {
-      prUrl: tracked.prUrl, prState: state, status,
+      prUrl: tracked.prUrl, prState: state, commitSha: evidence.commitSha, status,
     }, `pr:${tracked.prRevision + 1}`, undefined, tracked.taskId, status === "running" ? { waitingBackground: true } : undefined);
   }
 
@@ -3003,7 +3009,7 @@ export class Runner {
       this.pullRequestLookups.set(key, cached);
     }
     const { result } = cached;
-    if (result.kind === "available") return result.state;
+    if (result.kind === "available") return result;
     this.reportError ??= result.kind === "missing_cli" ? "GitHub CLI is unavailable on the BB project host."
       : result.kind === "auth_required" ? "GitHub CLI needs you to sign in on the BB project host."
       : result.kind === "timeout" ? "BB timed out checking the original pull request."
@@ -3469,6 +3475,10 @@ export class Runner {
     this.bb.experimental_hooks.on("message.dispatch", context => {
       const submission = context.experimental_submission;
       if (submission?.pluginId !== this.bb.pluginId) return { action: "proceed" };
+      // bo-check uses BB's immutable plugin origin, including for parentless threads.
+      if (context.thread.originPluginId !== this.bb.pluginId) {
+        return { action: "reject", message: "BB could not verify the origin of this Context start." };
+      }
       const parsed = submissionSchema.safeParse(submission.data);
       if (parsed.success && this.journal.admitSpawn(parsed.data.claimId, parsed.data.scope, parsed.data.attemptToken, context.thread.id)) {
         return { action: "proceed" };

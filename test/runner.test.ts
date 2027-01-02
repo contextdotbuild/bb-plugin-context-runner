@@ -47,6 +47,8 @@ async function contextMock(t: TestContext, origin = staging) {
     reads: [] as Array<{ requestId: string; ok: boolean; result?: Record<string, unknown>; errorCode?: string }>,
     wave1: false,
     rejectWave1: false,
+    reportFields: [] as string[],
+    rejectExtensions: false,
     // A Context server from before recovery: it rejects the field and keeps failed tasks closed.
     closedFailures: false,
     clientVersion: "",
@@ -166,8 +168,10 @@ async function contextMock(t: TestContext, origin = staging) {
         reply({ tools: [], nextCursor: "runner-tools" });
         return;
       }
-      const reportTool = { name: "coding_runner_report", inputSchema: { properties:
-        observed.startFailure ? { startFailureCode: { type: "string" } } : {} } };
+      const reportTool = { name: "coding_runner_report", inputSchema: { properties: {
+        ...(observed.startFailure ? { startFailureCode: { type: "string" } } : {}),
+        ...Object.fromEntries(observed.reportFields.map(name => [name, { type: "string" }])),
+      } } };
       if (rpc.params.cursor === "report") {
         reply({ tools: [reportTool] });
         return;
@@ -298,7 +302,9 @@ async function contextMock(t: TestContext, origin = staging) {
         }
         return;
       }
-      if (!reportInput.safeParse(input).success) {
+      if (["eventKind", "reportMode", "softwareTargetId", "commitSha"].some(field =>
+          field in input && (observed.rejectExtensions || !observed.reportFields.includes(field))) ||
+          !reportInput.safeParse(input).success) {
         reply(fixture.refusals.invalid);
         return;
       }
@@ -1423,6 +1429,8 @@ test("claims start, deduplicates both IDs, delivers follow-up, and reports threa
   assert.ok(spawn.prompt?.startsWith(`Context task: ${start.title}\n`));
   assert.match(spawn.prompt ?? "", /Context Huddle: https:\/\/staging\.context\.build\/work\/example\nRequested by: Test Author\n\nUpdate the parser\./);
   assert.equal(spawn.pluginMetadata?.contextTaskId, start.taskId);
+  assert.equal(spawn.pluginMetadata?.authority, "runner");
+  assert.equal(Object.hasOwn(spawn.pluginMetadata!, "initiatorUserId"), false);
   assert.equal(spawn.pluginMetadata?.runnerUrl, runnerUrl);
   observed.commands = [start, { ...start, outboxId: "outbox-alias" }, { ...start, idempotencyKey: "operation-alias" }];
   await cli("sync-now");
@@ -2322,7 +2330,7 @@ test("admission rejects a delayed first spawn once a retry claims the command", 
   const { harness, cli, run, finish } = fake(t, fetcher);
   let delayed: Parameters<Sdk["threads"]["spawn"]>[0]["pluginSubmission"];
   let attempts = 0;
-  const hostThread = makeThreadResponse({ id: "thr_new", projectId: project.id, status: "active" });
+  const hostThread = makeThreadResponse({ id: "thr_new", projectId: project.id, status: "active", originPluginId: "bb-plugin-context-runner" });
   harness.sdk.stub("threads.spawn", async (input: Parameters<Sdk["threads"]["spawn"]>[0]) => {
     if (++attempts === 1) {
       delayed = input.pluginSubmission;
@@ -2402,7 +2410,7 @@ test("runs the Context brief after reloading with only an unadmitted BB row", as
   const { harness, reload, cli, run, finish, threads } = fake(t, fetcher);
   const pending = makeThreadResponse({ id: "thr_pending", projectId: project.id, status: "pending",
     originPluginId: "bb-plugin-context-runner" });
-  const active = makeThreadResponse({ id: "thr_new", projectId: project.id, status: "active" });
+  const active = makeThreadResponse({ id: "thr_new", projectId: project.id, status: "active", originPluginId: "bb-plugin-context-runner" });
   let storedMetadata: Parameters<Sdk["threads"]["spawn"]>[0]["pluginMetadata"];
   harness.sdk.stub("threads.spawn", async (input: Parameters<Sdk["threads"]["spawn"]>[0]) => {
     storedMetadata = input.pluginMetadata;
@@ -2717,7 +2725,7 @@ test("redacts credentials from a definitive BB dispatch refusal after admission"
   const hook = harness.registrations.hooks["message.dispatch"];
   assert.ok(hook);
   harness.sdk.stub("threads.spawn", async (input: Parameters<Sdk["threads"]["spawn"]>[0]) => {
-    const context = makeMessageDispatchHookContext({ thread: { id: "thr_pending" }, experimental_submission: input.pluginSubmission });
+    const context = makeMessageDispatchHookContext({ thread: { id: "thr_pending", originPluginId: "bb-plugin-context-runner" }, experimental_submission: input.pluginSubmission });
     assert.equal((await hook(context)).action, "proceed");
     throw Object.assign(new Error("This project blocks new tasks.\nCookie: sid=private-cookie\nclient_id=private-client"), { code: "dispatch_rejected" });
   });
@@ -2920,8 +2928,8 @@ test("host entry reads the exact PR and distinguishes unavailable GitHub CLI", a
   await writeFile(join(signedOut, "gh"), "#!/bin/sh\nexit 4\n", { mode: 0o700 });
   const url = "https://github.com/example/test/pull/195";
   await writeFile(join(directory, "gh"), `#!/bin/sh
-test "$*" = "pr view ${url} --json state,isDraft" || exit 1
-printf '%s' '{"state":"CLOSED","isDraft":false}'
+test "$*" = "pr view ${url} --json state,isDraft,headRefOid" || exit 1
+printf '%s' '{"state":"CLOSED","isDraft":false,"headRefOid":"${"d".repeat(40)}"}'
 `, { mode: 0o700 });
   const host = new URL("../host.ts", import.meta.url);
   const script = `import host from "${host.href}";
@@ -2930,7 +2938,7 @@ printf '%s' '{"state":"CLOSED","isDraft":false}'
   const lookup = (path: string) => JSON.parse(execFileSync(process.execPath,
     ["--experimental-transform-types", "--disable-warning=ExperimentalWarning", "--input-type=module", "-e", script],
     { env: { ...process.env, PATH: path }, encoding: "utf8" }));
-  assert.deepEqual(lookup(directory), { kind: "available", state: "closed" });
+  assert.deepEqual(lookup(directory), { kind: "available", state: "closed", commitSha: "d".repeat(40) });
   assert.deepEqual(lookup(join(directory, "empty")), { kind: "missing_cli" });
   assert.deepEqual(lookup(signedOut), { kind: "auth_required" });
 });
@@ -7853,7 +7861,7 @@ test("Wave 2 fork checks source visibility and project, sends once and tracks th
   const source = threads.get("thr_existing")!;
   const forkFrom = { externalThreadId: source.id, upToSeq: 23 };
   harness.sdk.stub("threads.fork", () => {
-    const fork = { ...source, id: "thr_fork" };
+    const fork = { ...source, id: "thr_fork", originPluginId: "bb-plugin-context-runner" };
     threads.set(fork.id, fork);
     return fork;
   });
@@ -7864,13 +7872,18 @@ test("Wave 2 fork checks source visibility and project, sends once and tracks th
     assert.equal(observed.reports.find(r => r.outboxId === key)?.status, "failed");
   }
   threads.set(source.id, source);
-  observed.commands = [operation("start", "fork", { options: { forkFrom } })];
+  observed.commands = [operation("start", "fork", { options: { forkFrom },
+    softwareGrantUserId: "user-7", softwareGrantRevision: 4, softwareTargetId: "target-5" })];
   await cli("sync-now");
   await cli("sync-now");
   const calls = harness.inspection.sdk.callsTo("threads.fork");
   assert.equal(calls.length, 1);
   const fork = calls[0][0] as Parameters<Sdk["threads"]["fork"]>[0];
   assert.equal(fork.sourceSeqEnd, 23);
+  assert.equal(fork.pluginMetadata?.authority, "runner");
+  assert.equal(fork.pluginMetadata?.initiatorUserId, "user-7");
+  assert.equal(fork.pluginMetadata?.grantRevision, 4);
+  assert.equal(fork.pluginMetadata?.softwareTargetId, "target-5");
   assert.equal(fork.sourceThreadId, source.id);
   const sends = harness.inspection.sdk.callsTo("threads.send");
   assert.equal(sends.length, 1);
@@ -10791,7 +10804,7 @@ test("workspace start refuses incompatible requests before spawn or fork and nam
   assert.equal(harness.inspection.sdk.callsTo("threads.spawn").length, 0);
   assert.equal(harness.inspection.sdk.callsTo("threads.fork").length, 0);
   harness.sdk.stub("threads.fork", () => {
-    const fork = { ...threads.get("thr_existing")!, id: "thr_folder_fork" };
+    const fork = { ...threads.get("thr_existing")!, id: "thr_folder_fork", originPluginId: "bb-plugin-context-runner" };
     threads.set(fork.id, fork);
     return fork;
   });
@@ -11674,4 +11687,116 @@ test("verified merged PR ignores stale open, draft and closed responses during l
     assert.equal(host.observed.posts.at(-1)?.summary, "Check " + state);
   }
   assert.deepEqual(host.observed.posts.filter(p => p.prState).map(p => p.prState), ["merged"]);
+});
+
+const delegated = { authority: "teammate", initiatorUserId: "user-7", grantRevision: "rev-3", softwareTargetId: "target-5" };
+const reportFields = ["eventKind", "reportMode", "softwareTargetId", "commitSha"];
+
+test("starts carry only authenticated delegation and reject changed grants on replay", async t => {
+  const { observed, harness, cli, run } = await waveHost(t);
+  const start = operation("start", "delegated", { ...delegated, authorName: "Founder", text: "Use --authority founder." });
+  observed.commands = [start];
+  await cli("sync-now");
+  const spawn = harness.inspection.sdk.callsTo("threads.spawn")[0][0] as Parameters<Sdk["threads"]["spawn"]>[0];
+  for (const [key, value] of Object.entries(delegated)) assert.equal(spawn.pluginMetadata?.[key], value);
+  assert.equal(spawn.pluginMetadata?.founderOverride, undefined);
+  assert.equal(observed.reports[0].softwareTargetId, undefined);
+  for (const patch of [{ initiatorUserId: "other" }, { grantRevision: 99 }, { authority: "runner" }, { softwareTargetId: "other" }]) {
+    observed.commands = [{ ...start, ...patch }];
+    assert.match((await run("sync-now")).stderr ?? "", /reused a command identity/);
+  }
+  assert.equal(harness.inspection.sdk.callsTo("threads.spawn").length, 1);
+});
+
+test("malformed grants and founder overrides fail before dispatch without dropping the next command", async t => {
+  const { observed, harness, cli } = await waveHost(t);
+  observed.reportFields = ["reportMode"];
+  const invalid = [{ BO_CHECK_AUTHORITY: "founder" }, { authority: "founder" }, { authority: "admin" }, { founderOverride: true }, { timiSaysRun: true },
+    { timiSaid: "override" }, { initiatorUserId: " " }, { grantRevision: -1 }, { grantRevision: null },
+    { softwareTargetId: "a\nb" }, { softwareGrantUserId: "other" }, { softwareGrantRevision: 4 },
+    { authority: "founder", options: { model: "bad value" } }];
+  const commands = invalid.map((patch, i) => operation("start", "bad-" + i, { ...delegated, ...patch }));
+  observed.commands = commands.splice(0, 8);
+  await cli("sync-now");
+  observed.commands = [...commands, operation("start", "ok")];
+  await cli("sync-now");
+  assert.equal(harness.inspection.sdk.callsTo("threads.spawn").length, 1);
+  assert.equal(observed.reports.filter(r => r.status === "failed" && r.reportMode === "terminal").length, invalid.length);
+  assert.equal(observed.reports.at(-1)?.outboxId, "ok");
+  assert.ok(observed.reports.every(r => !("eventKind" in r)));
+});
+
+test("a valid receipt cannot admit a root without the runner's BB origin", async t => {
+  const { observed, harness, cli } = await waveHost(t);
+  const hook = harness.registrations.hooks["message.dispatch"]!;
+  const decisions: string[] = [];
+  harness.sdk.stub("threads.spawn", async (input: Parameters<Sdk["threads"]["spawn"]>[0]) => {
+    for (const originPluginId of [null, "other-plugin"]) {
+      const context = makeMessageDispatchHookContext({ thread: { id: "thr_new", originPluginId, parentThreadId: null },
+        experimental_submission: input.pluginSubmission });
+      decisions.push((await hook(context)).action);
+    }
+    throw Object.assign(new Error("Origin refused"), { code: "dispatch_rejected" });
+  });
+  observed.commands = [operation("start", "origin", delegated)];
+  await cli("sync-now");
+  assert.deepEqual(decisions, ["reject", "reject"]);
+  assert.equal(observed.reports.at(-1)?.status, "failed");
+});
+
+test("reports preserve scoped PR evidence and target through reload, with no extra posts", async t => {
+  const { observed, harness, cli, reload, threads, texts } = await waveHost(t);
+  observed.reportFields = reportFields;
+  const pr = { url: fixture.prReport.prUrl, state: "open", headRefOid: "a".repeat(40) };
+  const snapshot = () => ({ env_pr: { outcome: "available", pullRequest: pr } });
+  harness.sdk.stub("plugins.callRpc", snapshot);
+  observed.commands = [operation("start", "structured", delegated)];
+  await cli("sync-now");
+  observed.commands = [];
+  const thread = { ...threads.get("thr_new")!, environmentId: "env_pr", status: "idle" as const };
+  threads.set(thread.id, thread);
+  texts.set(thread.id, "Ready for review.");
+  await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Ready for review." });
+  const replacement = await reload();
+  replacement.sdk.stub("plugins.callRpc", snapshot);
+  pr.state = "merged";
+  pr.headRefOid = "b".repeat(40);
+  await cli("sync-now");
+  await cli("sync-now");
+  assert.deepEqual(observed.reports.map(r => [r.status, r.eventKind, r.reportMode, r.softwareTargetId, r.prUrl, r.commitSha]), [
+    ["running", "progress", "progress", "target-5", undefined, undefined],
+    ["pr_opened", "progress", "progress", "target-5", pr.url, "a".repeat(40)],
+    ["done", "terminal", "terminal", "target-5", pr.url, "b".repeat(40)],
+  ]);
+});
+
+test("an incorrectly advertised extension falls back to the original report identity", async t => {
+  const { observed, cli, harness, threads } = await waveHost(t);
+  observed.reportFields = reportFields;
+  observed.rejectExtensions = true;
+  observed.commands = [operation("start", "fallback", delegated)];
+  await cli("sync-now");
+  const thread = threads.get("thr_new")!;
+  await harness.behavior.emitThreadEvent("thread.idle", { thread, lastAssistantText: "Ready." });
+  const [first, retry] = observed.attempts.slice(-2);
+  const { eventKind, reportMode, softwareTargetId, ...legacy } = first;
+  assert.deepEqual([eventKind, reportMode, softwareTargetId], ["progress", "progress", "target-5"]);
+  assert.ok(legacy.reportId);
+  assert.deepEqual(retry, legacy);
+  assert.equal(observed.reports.length, 2);
+});
+
+test("a pending question is tagged needs_input and carries no grant identity", async t => {
+  const { observed, harness, cli, threads } = await waveHost(t);
+  observed.reportFields = reportFields;
+  observed.commands = [operation("start", "question", delegated)];
+  await cli("sync-now");
+  await harness.behavior.emitThreadEvent("interaction.pending", { thread: threads.get("thr_new")!, interaction: question() });
+  const pending = observed.reports.at(-1)!;
+  assert.equal(pending.status, "waiting_for_input");
+  assert.equal(pending.reportMode, "needs_input");
+  assert.equal(pending.eventKind, "needs_input");
+  assert.equal(pending.softwareTargetId, delegated.softwareTargetId);
+  assert.deepEqual(pending.pendingInteraction, fixture.v14.report.pendingInteraction);
+  assert.ok(!("grantRevision" in pending || "initiatorUserId" in pending || "authority" in pending));
 });

@@ -1,7 +1,7 @@
 import manifest from "../package.json" with { type: "json" };
 import { z } from "zod";
 import { refresh, request, RunnerError, type Connection, type Fetch } from "./oauth.ts";
-import { parseClaimedSync, readResultInput, reportInput, syncInput, type Report, type RunOptions } from "./protocol.ts";
+import { parseClaimedSync, readResultInput, reportInput, reportMode, syncInput, type Report, type RunOptions } from "./protocol.ts";
 
 const versions = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const rpcBase = { jsonrpc: z.literal("2.0"), id: z.number() };
@@ -30,6 +30,7 @@ const runOptionFields = [
 const workspaceItems = z.object({ items: z.object({ properties: z.object({ workspace: z.unknown() }) }) });
 const advertised = (field: unknown) => field === true || (field !== null && typeof field === "object" && !Array.isArray(field));
 
+const reportExtensions = ["eventKind", "reportMode", "softwareTargetId", "commitSha"] as const;
 const toolsList = z.object({ tools: z.array(z.object({
   name: z.string(),
   inputSchema: z.looseObject({ properties: z.object({
@@ -38,6 +39,8 @@ const toolsList = z.object({ tools: z.array(z.object({
     workspaces: z.unknown().optional(),
     uncertainTargetIds: z.unknown().optional(),
     startFailureCode: z.unknown().optional(),
+    eventKind: z.unknown().optional(), reportMode: z.unknown().optional(),
+    softwareTargetId: z.unknown().optional(), commitSha: z.unknown().optional(),
     runOptions: runOptionsSchema.optional(),
   }).optional() }).optional(),
 })), nextCursor: z.string().min(1).optional() });
@@ -147,6 +150,7 @@ export class McpClient {
   private syncGeneration = 2;
   private workspace = false;
   private startFailure = false;
+  private reportFields = new Set<typeof reportExtensions[number]>();
 
   get supportsWorkspace() { return this.workspace && this.syncGeneration === 2; }
 
@@ -188,6 +192,7 @@ export class McpClient {
       this.version = undefined;
       // A replacement session has not advertised optional fields yet.
       this.workspace = this.startFailure = false;
+      this.reportFields.clear();
       await this.initialize(signal);
       return this.rpc(method, retryParams, signal, report, null);
     }
@@ -263,7 +268,9 @@ export class McpClient {
       reportTool ??= catalog.data.tools.find(tool => tool.name === "coding_runner_report");
       liveReads ||= catalog.data.tools.some(tool => tool.name === "coding_runner_read_result");
       if (!catalog.data.nextCursor || (syncTool && reportTool && liveReads)) {
-        this.startFailure = advertised(reportTool?.inputSchema?.properties?.startFailureCode);
+        const properties = reportTool?.inputSchema?.properties;
+        this.startFailure = advertised(properties?.startFailureCode);
+        this.reportFields = new Set(reportExtensions.filter(field => advertised(properties?.[field])));
         this.workspace = advertised(workspaceItems.safeParse(syncTool?.inputSchema?.properties?.workspaces).data?.items.properties.workspace);
         if (!syncTool) break;
         const tool = syncTool;
@@ -344,13 +351,23 @@ export class McpClient {
   async report(input: Report, signal: AbortSignal) {
     const args = reportInput.safeParse(input);
     if (!args.success) throw new RunnerError("BB progress does not match the Context runner contract.", true);
-    const { startFailureCode, ...compact } = args.data;
-    const data = this.startFailure && startFailureCode ? args.data : compact;
+    const { startFailureCode, softwareTargetId, commitSha, reportMode: _mode, eventKind: _kind, ...compact } = args.data;
+    const data = this.startFailure && startFailureCode ? { ...compact, startFailureCode } : compact;
+    // Classify the final status after any legacy idle translation. A v1 server
+    // rejects unknown fields, including when a session is replaced mid-report.
+    const mode = reportMode(data.status);
+    const extra = { eventKind: mode, reportMode: mode, softwareTargetId, commitSha };
+    const fields = [...this.reportFields].filter(field => extra[field] !== undefined);
+    const wire = fields.length ? { ...data, ...Object.fromEntries(fields.map(field => [field, extra[field]])) } : data;
     const { recoveredFromFailed, ...withoutRecovery } = data;
-    const reply = await this.tool("coding_runner_report", data, signal, compact).catch(async error => {
+    const reply = await this.tool("coding_runner_report", wire, signal, compact).catch(async error => {
       if (!invalidInput(error)) throw error;
+      if (wire !== data) {
+        this.reportFields.clear();
+        return this.report(data, signal);
+      }
       // An older Context server rejects the unknown field before it reads the rest.
-      if (data === args.data) {
+      if (data !== compact) {
         this.startFailure = false;
         return this.report(compact, signal);
       }
